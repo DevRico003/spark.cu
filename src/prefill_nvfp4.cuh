@@ -1652,10 +1652,12 @@ public:
     void set_autotune_enabled(bool enabled) { autotune_enabled_ = enabled; }
     bool autotune_enabled() const { return autotune_enabled_; }
 
-    // Pre-tune the 6 canonical M=4096 trunk prefill shapes ONCE at startup with settled GPU clocks
+    // Pre-tune the canonical M=4096 & M=8192 trunk prefill shapes ONCE at startup with settled GPU clocks
     // and median-of-3 selection -> eliminates BOTH the +276 ms Run-1 cold autotune spike AND
     // boot-to-boot (+93 ms) algorithm variance on 32x GDP / 28x Shared / 4x Dense!
-    // Pass `y_scratch` (e.g. d_gdp_qkvz_, >= 4096*18432 BF16) for zero extra allocation, or nullptr.
+    // Covers both contiguous 2x9216 (`ldc=9216`), single-call `N=18432`, and legacy strided GDP `wqkv_gate`
+    // at M=4096 and M=8192, plus corrected GDP `wo` (`K=1536`), while keeping startup < 0.5s.
+    // Pass `y_scratch` (e.g. d_gdp_qkvz_) for zero extra allocation when large enough, or nullptr.
     void prewarm_common_shapes(
         cudaStream_t stream,
         __nv_bfloat16* y_scratch = nullptr,
@@ -1667,34 +1669,64 @@ public:
             return;
         }
         static constexpr struct { int M, N, K, ldc; } kShapes[] = {
-            {4096,  9216,  3072, 18432}, // 32x GDP wqkv_gate (2-split)
-            {4096,  3072,  6144,  3072}, // 24x GDP wo (WHT16_NVFP4)
+            {4096,  9216,  3072,  9216}, // 32x GDP wqkv_gate (contiguous 2-split, ldc=9216)
+            {4096,  9216,  3072, 18432}, // 32x GDP wqkv_gate (strided 2-split fallback)
+            {8192,  9216,  3072,  9216}, // 32x GDP wqkv_gate M=8192 (contiguous 2-split, ldc=9216)
+            {8192, 18432,  3072, 18432}, // 32x GDP wqkv_gate M=8192 (single-call N=18432)
+            {8192,  6144,  3072, 18432}, // 32x GDP wqkv_gate M=8192 (strided 3-split fallback)
+            {4096,  3072,  1536,  3072}, // 32x GDP wo (24 * 64 = 1536, WHT16_NVFP4)
             {4096,  4096,  3072,  4096}, // 28x Shared w1
             {4096,  3072,  4096,  3072}, // 28x Shared w2
             {4096, 12288,  3072, 12288}, // 4x Dense w1
             {4096,  3072, 12288,  3072}, // 4x Dense w2
         };
-        if (!ensure_w_cap(18432, 3072) || !ensure_w_cap(3072, 12288) || !ensure_x_cap(4096, 12288)) {
+        if (!ensure_w_cap(18432, 3072) || !ensure_w_cap(3072, 12288) ||
+            !ensure_x_cap(8192, 3072)  || !ensure_x_cap(4096, 12288)) {
             return;
         }
-        const size_t need_y = 4096ULL * 18432ULL;
+        size_t need_y = 0;
+        for (const auto& s : kShapes) {
+            const size_t ye = static_cast<size_t>(s.M) * static_cast<size_t>(s.ldc);
+            if (ye > need_y) need_y = ye;
+        }
         __nv_bfloat16* d_y_tmp = nullptr;
-        __nv_bfloat16* y_ptr = y_scratch;
-        if (!y_ptr || y_scratch_elems < need_y) {
-            if (cudaMalloc(&d_y_tmp, need_y * sizeof(__nv_bfloat16)) != cudaSuccess) {
-                return;
+        __nv_bfloat16* y_ptr   = y_scratch;
+        size_t         y_cap   = y_scratch_elems;
+        if (!y_ptr || y_cap < need_y) {
+            if (cudaMalloc(&d_y_tmp, need_y * sizeof(__nv_bfloat16)) == cudaSuccess) {
+                y_ptr = d_y_tmp;
+                y_cap = need_y;
+            } else {
+                // Memory-tight fallback: allocate 144 MiB (4096x18432 == 8192x9216) and skip larger ldc shapes
+                const size_t fallback_y = 4096ULL * 18432ULL;
+                if (!y_ptr || y_cap < fallback_y) {
+                    if (cudaMalloc(&d_y_tmp, fallback_y * sizeof(__nv_bfloat16)) != cudaSuccess) {
+                        return;
+                    }
+                    y_ptr = d_y_tmp;
+                    y_cap = fallback_y;
+                }
             }
-            y_ptr = d_y_tmp;
         }
         // Populate non-zero finite E2M1 (0x22 = +1.0), UE4M3 (0x38 = +1.0) & d_alpha_ = 1.0f
         // so epilogue writes realistic finite BF16 values during boost-clock autotuning!
         static constexpr float kAlphaOne = 1.0f;
+        const size_t x_data_fill =
+            (nvfp4_data_bytes(8192, 3072) > nvfp4_data_bytes(4096, 12288))
+                ? nvfp4_data_bytes(8192, 3072)
+                : nvfp4_data_bytes(4096, 12288);
+        const size_t x_scale_fill =
+            (nvfp4_scale_bytes(8192, 3072) > nvfp4_scale_bytes(4096, 12288))
+                ? nvfp4_scale_bytes(8192, 3072)
+                : nvfp4_scale_bytes(4096, 12288);
         cudaMemcpyAsync(d_alpha_, &kAlphaOne, sizeof(float), cudaMemcpyHostToDevice, stream);
         cudaMemsetAsync(d_w_e2m1_,   0x22, w_data_cap_,  stream);
         cudaMemsetAsync(d_w_scales_, 0x38, w_scale_cap_, stream);
-        cudaMemsetAsync(d_x_e2m1_,   0x22, nvfp4_data_bytes(4096, 12288),  stream);
-        cudaMemsetAsync(d_x_scales_, 0x38, nvfp4_scale_bytes(4096, 12288), stream);
+        cudaMemsetAsync(d_x_e2m1_,   0x22, x_data_fill,  stream);
+        cudaMemsetAsync(d_x_scales_, 0x38, x_scale_fill, stream);
         for (const auto& s : kShapes) {
+            const size_t ye = static_cast<size_t>(s.M) * static_cast<size_t>(s.ldc);
+            if (ye > y_cap) continue;
             (void)get_or_create_plan(
                 s.M, s.N, s.K, s.ldc,
                 d_w_scales_, d_x_scales_,
@@ -1835,7 +1867,8 @@ public:
         const uint8_t* X_e2m1, const __nv_fp8_e4m3* X_scales, const float* d_scale_x,
         __nv_bfloat16* Y_bf16,
         int M, int N, int K,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        bool allow_n_split = true) {
 
         if (!can_run(M, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
         if (!W_e2m1 || !W_scales || !d_scale_w || !X_e2m1 || !X_scales || !d_scale_x || !Y_bf16) {
@@ -1850,7 +1883,8 @@ public:
         //   M >  4096 -> 3 x 6144 (~298.9 TF/s)
         // Both 9216 (72*128) and 6144 (48*128) are exact multiples of 128, so both
         // W_e2m1 and 128x4 swizzled W_scales slice cleanly with zero repack!
-        if (N == 18432 && K == 3072) {
+        // Pass `allow_n_split = false` to execute single-call contiguous N=18432 (ldc=18432).
+        if (allow_n_split && N == 18432 && K == 3072) {
             const int num_splits = (M <= 4096) ? 2 : 3;
             const int N_sub      = N / num_splits;
             const size_t w_stride_bytes = static_cast<size_t>(N_sub) * (static_cast<size_t>(K) >> 1);
@@ -1871,6 +1905,37 @@ public:
             W_e2m1, W_scales, X_e2m1, X_scales, Y_bf16, M, N, K, N, stream);
     }
 
+    // V10.6 Contiguous 2-Split NVFP4 Matmul (`ldc = N/2`, e.g. 2 x [M, 9216] for GDP `wqkv_gate`):
+    // Writes lower half [0..N/2) into contiguous `Y_lo [M, N/2]` and upper half [N/2..N) into
+    // contiguous `Y_hi [M, N/2]`, eliminating strided `ldc = 18432` epilogue stalls!
+    // Requires `(N & 255) == 0` so `N/2` is an exact multiple of 128 (clean 128x4 scale slice).
+    cublasStatus_t matmul_nvfp4_split2_to_bf16(
+        const uint8_t* W_e2m1, const __nv_fp8_e4m3* W_scales, const float* d_scale_w,
+        const uint8_t* X_e2m1, const __nv_fp8_e4m3* X_scales, const float* d_scale_x,
+        __nv_bfloat16* Y_lo,
+        __nv_bfloat16* Y_hi,
+        int M, int N, int K,
+        cudaStream_t stream) {
+
+        if ((N & 255) != 0 || N > kNvfp4MaxN) return CUBLAS_STATUS_NOT_SUPPORTED;
+        const int N_half = N >> 1;
+        if (!can_run(M, N_half, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+        if (!W_e2m1 || !W_scales || !d_scale_w || !X_e2m1 || !X_scales || !d_scale_x || !Y_lo || !Y_hi) {
+            return CUBLAS_STATUS_INVALID_VALUE;
+        }
+
+        nvfp4_mul_scales_kernel<<<1, 1, 0, stream>>>(d_scale_w, d_scale_x, d_alpha_);
+
+        const size_t w_half_bytes = static_cast<size_t>(N_half) * (static_cast<size_t>(K) >> 1);
+        const size_t s_half_bytes = static_cast<size_t>(N_half) * nvfp4_pad4(K >> 4);
+        cublasStatus_t st = run_single_matmul_strided(
+            W_e2m1, W_scales, X_e2m1, X_scales, Y_lo, M, N_half, K, N_half, stream);
+        if (st != CUBLAS_STATUS_SUCCESS) return st;
+        return run_single_matmul_strided(
+            W_e2m1 + w_half_bytes, W_scales + s_half_bytes,
+            X_e2m1, X_scales, Y_hi, M, N_half, K, N_half, stream);
+    }
+
     // V9 Single-Pass Fused WHT16-NVFP4 GEMM (ZERO intermediate d_x_wht_bf16_, optional external-amax bypass!)
     cublasStatus_t gemm_nvfp4_wht16_fused_to_bf16(
         const Nvfp4PackedWeight& W,
@@ -1882,17 +1947,50 @@ public:
         bool reuse_x = false,
         float fixed_amax = 256.0f,
         const uint32_t* d_external_bf16_amax_u32 = nullptr,
-        float external_amax_mult = 4.0f) {
+        float external_amax_mult = 4.0f,
+        bool allow_n_split = true) {
         const int eff_pad = (M_pad >= M_valid) ? M_pad : M_valid;
         if (!can_run(eff_pad, W.N, W.K)) return CUBLAS_STATUS_NOT_SUPPORTED;
         if (!reuse_x) {
+            if (!ensure_x_cap(eff_pad, W.K)) return CUBLAS_STATUS_ALLOC_FAILED;
             pack_x_wht16_fused(
                 X_bf16, M_valid, eff_pad, W.K, stream, fixed_amax, d_external_bf16_amax_u32, external_amax_mult);
         }
         return matmul_nvfp4_to_bf16(
             W.w_e2m1, reinterpret_cast<const __nv_fp8_e4m3*>(W.s_ue4m3), W.d_global_scale,
             d_x_e2m1_, d_x_scales_, d_scale_x_,
-            Y_bf16, eff_pad, W.N, W.K, stream);
+            Y_bf16, eff_pad, W.N, W.K, stream, allow_n_split);
+    }
+
+    // V10.6 Contiguous 2-Split Fused WHT16-NVFP4 GEMM for GDP `wqkv_gate` (`N=18432 -> 2x9216, ldc=9216`)!
+    // Packs X once into internal NVFP4 scratch (`M_pad` up to 8192 with ZERO reallocation) and writes
+    // two contiguous `[M_pad, N/2]` buffers `Y_lo` and `Y_hi` with `ldc = N/2` (eliminates strided epilogue stalls!).
+    cublasStatus_t gemm_nvfp4_wht16_split2_to_bf16(
+        const Nvfp4PackedWeight& W,
+        const __nv_bfloat16* X_bf16,
+        __nv_bfloat16* Y_lo,
+        __nv_bfloat16* Y_hi,
+        int M_valid,
+        int M_pad,
+        cudaStream_t stream,
+        bool reuse_x = false,
+        float fixed_amax = 256.0f,
+        const uint32_t* d_external_bf16_amax_u32 = nullptr,
+        float external_amax_mult = 4.0f) {
+        const int eff_pad = (M_pad >= M_valid) ? M_pad : M_valid;
+        if (M_valid <= 0 || (W.N & 255) != 0 || W.N > kNvfp4MaxN) return CUBLAS_STATUS_NOT_SUPPORTED;
+        const int N_half = W.N >> 1;
+        if (!can_run(eff_pad, N_half, W.K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+        if (!Y_lo || !Y_hi || (!reuse_x && !X_bf16)) return CUBLAS_STATUS_INVALID_VALUE;
+        if (!reuse_x) {
+            if (!ensure_x_cap(eff_pad, W.K)) return CUBLAS_STATUS_ALLOC_FAILED;
+            pack_x_wht16_fused(
+                X_bf16, M_valid, eff_pad, W.K, stream, fixed_amax, d_external_bf16_amax_u32, external_amax_mult);
+        }
+        return matmul_nvfp4_split2_to_bf16(
+            W.w_e2m1, reinterpret_cast<const __nv_fp8_e4m3*>(W.s_ue4m3), W.d_global_scale,
+            d_x_e2m1_, d_x_scales_, d_scale_x_,
+            Y_lo, Y_hi, eff_pad, W.N, W.K, stream);
     }
 
     // V9 Single-Pass Fused ClampedReLU2 + WHT16 -> NVFP4 GEMM for Shared Expert / Dense W2!

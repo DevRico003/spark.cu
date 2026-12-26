@@ -208,6 +208,7 @@ struct EngineOptions {
     int max_mtp_depth = 0;           // V3 C1 dynamic conf-gated MTP max depth (0 = disabled, use 1-Graph Fused --mtp K!)
     float mtp_conf_thresh = 0.38f;   // V3 early-exit Top-1 softmax confidence threshold after d2 (when max_mtp_depth > --mtp)
     bool enable_prompt_lookup = false; // V3/V4 Online Suffix Automaton (sa_spec, 51 ns/step)
+    bool enable_global_sam = true;     // Cross-request global Hot Pattern SAM (--no-global-sam disables cross-request reuse)
     int spec_tree_nodes = 0;           // V4/V7 Track C: 0=off, 5=5-Node Tree (M=5: 0->1->2->3, 0->4), 6=Tree-6 Deep (M=6: 0->1->2->3->4, 0->5)
     int moe_k_min = 10;              // V3 Track 2 Adaptive MoE: 10 = exact top-10 (0.0000 KL); 6..9 = batch-union adaptive!
     float moe_mass_thresh = 1.0f;    // V3 Track 2 Adaptive MoE: per-token cumulative mass threshold (1.0 = exact)
@@ -274,8 +275,9 @@ struct EngineOptions {
     bool  fitq_w1 = true;            // --fitq-w1 0|1 (Family B MoE W1)
     bool  fitq_w2 = true;            // --fitq-w2 0|1 (Family C MoE W2)
     int   fitq_max_m = 12;           // Max decode batch M for FITQ dispatch when native prefill weights exist (1..16)
-    // Wave 5E Zero-KL Silicon, Drafting & Concurrency flags
-    bool  v10_dyn_morph = false;     // 0-Sync CUDA 13 3-Way Dynamic Morph: {Tree-5 (M=5), Chain-4 (M=5), Chain-6 (M=7)}
+    // Wave 5E / V10.6 Zero-KL Silicon, Drafting & Concurrency flags
+    bool  v10_dyn_morph = false;     // 0-Sync CUDA 13 4-Way Dynamic Morph: {Tree-5 (M=5), Chain-4 (M=5), Chain-6 (M=7), Chain-11 (M=12)}
+    bool  v10_dyn_morph_c11 = true;  // Enable 4th branch Chain-11 (M=12) on ultra-confident structured/code runs (0.0000 KL!)
     float stoch_draft_temp_scale = 0.80f; // Decoupled draft temp T_d = scale * T for Wave 5C Block/Tree5 exact T>0 verify (0.0000 KL!)
     bool  use_int8_wideres_prefill = true;  // Group-32 INT8 wide residual for T >= 1024 (-41.5 ms at 8K, verified 0.657 NLL!)
     bool verbose = true;
@@ -604,6 +606,7 @@ struct LinearWeight {
     uint8_t* w_fp8 = nullptr;          // [out_dim, in_dim] F8_E4M3 (when dtype == FP8)
     uint8_t* w_mxfp4 = nullptr;        // [out_dim, in_dim / 2] packed E2M1 (when dtype == MXFP4)
     uint8_t* s_ue8m0 = nullptr;        // [out_dim, in_dim / 32] U8 (when FP8 or MXFP4)
+    uint8_t* s_ue8m0_swiz = nullptr;   // [pad128(out_dim), pad4(in_dim / 32)] pre-swizzled 128x4 MXFP8 scales (V10.6)
     uint8_t* w_int4 = nullptr;         // [out_dim, in_dim / 2] packed LOP3 INT4 (when dtype == INT4)
     __half2* sm_int4 = nullptr;        // [out_dim, in_dim / 32] (.x=scale, .y=min) (when dtype == INT4 && !is_sym_int4)
     __half*  s_sym_int4 = nullptr;     // [out_dim, in_dim / 32] FP16 symmetric scale (when dtype == INT4 && is_sym_int4)
@@ -1205,8 +1208,8 @@ public:
         int32_t out_verify_toks[5],
         int32_t out_target[5]);
 
-    // Wave 5E: Zero-Sync CUDA 13 3-Way Renewal-Reward Dynamic Morph ({Tree-5 M=5, Chain-4 M=5, Chain-6 M=7})!
-    // Sets *out_mode (0=Chain-4 M=5, 1=Tree-5 M=5, 2=Chain-6 M=7) and *out_m_ver (5 or 7).
+    // Wave 5E / V10.6: Zero-Sync CUDA 13 4-Way Renewal-Reward Dynamic Morph ({Tree-5 M=5, Chain-4 M=5, Chain-6 M=7, Chain-11 M=12})!
+    // Sets *out_mode (0=Chain-4 M=5, 1=Tree-5 M=5, 2=Chain-6 M=7, 3=Chain-11 M=12) and *out_m_ver (5, 7, or 12).
     void step_mtp_dyn_morph_c1(
         int slot,
         const int32_t* sync_toks,
@@ -1217,8 +1220,8 @@ public:
         bool allow_shortlist,
         int* out_mode,
         int* out_m_ver,
-        int32_t out_verify_toks[7],
-        int32_t out_target[7]);
+        int32_t out_verify_toks[12],
+        int32_t out_target[12]);
 
     // Wave 5E: Pre-warm captured batch decode graphs at startup (eliminates 2.4-3.5s lazy capture storms at C16/C32!)
     void prewarm_batch_graphs(int max_b);
@@ -1635,6 +1638,7 @@ private:
     // keeps Blackwell NVFP4/FP8 GEMMs in their peak tile sweet spot while tiling d_idx_scores_ in 256-row slabs!)
     static constexpr int kPrefillChunkSize = 16384;
     static constexpr int kIdxScoreTile = 256;
+    static constexpr int kIdxStreamTile = 2048; // V10.6: 8x larger streaming indexer tile (saturates 48 SMs, 8x fewer K-cache reads!)
     static constexpr int kIdxCandCap = 8192;   // candidate arena per row (compact-select template caps at 8192)
     static constexpr int kIdxPilotStride = 3328; // round_up_64(max(256, 524288/160))
     int effective_prefill_chunk() const {
