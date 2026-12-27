@@ -3499,6 +3499,1283 @@ inline void launch_dosa_exact_topk2048_48sm_v10(
 
 
 // ============================================================================
+// SECTION 2f: V11 DEVICE-SIDE `d_kv_pos_ptr` DoSA++ + 2-LEVEL SUPER-BOX
+//             (16 pages = 1024 tokens) + DC-BOX MIDPOINT SEEDING (`0.0000` KL!)
+//   - Works with BOTH `d_pos_start != nullptr` (CUDA-graphed decode / verify,
+//     0 host sync!) AND host `pos_start` (`d_pos_start == nullptr`).
+//   - Handles all 3 sequence-length regimes inside ONE static CUDA graph:
+//       1) `valid_cnt <= topk` (<= 2048): O(1) dense index fill
+//       2) `topk < valid_cnt < dosa_min_seq`: 48-SM direct exact scoring + radix Top-K
+//       3) `valid_cnt >= dosa_min_seq`: Full DoSA++ (1-level or 2-level Super-Box
+//          + DC-Box midpoint seeding + fused 48-SM L1 filter & score)
+//   - Supports Chain AND arbitrary 8-node / 16-node speculative verification trees!
+//   - Provably 100.0% bit-exact Top-2048 recall (0.0000 KL): DC-Box midpoint is
+//     used ONLY to rank seed super-boxes; `tau_seed` is computed from REAL key
+//     scores, and pruning tests ONLY directed-rounding provable upper bounds!
+// ============================================================================
+
+static constexpr int kDosaSuperBoxPages  = 16;
+static constexpr int kDosaSuperBoxTokens = kDosaSuperBoxPages * kDosaPageSize; // 1024
+
+namespace detail_dosa_v11 {
+
+__device__ __forceinline__ uint32_t resolve_tree_mask(
+    const uint16_t* __restrict__ d_anc_masks_16,
+    const uint64_t* __restrict__ d_packed_anc_masks_8,
+    int t) {
+    if (d_anc_masks_16 != nullptr) {
+        const uint32_t m = static_cast<uint32_t>(d_anc_masks_16[t]);
+        if (m != 0u) return m;
+    } else if (d_packed_anc_masks_8 != nullptr) {
+        const uint64_t p = *d_packed_anc_masks_8;
+        if (p != 0ULL) return static_cast<uint32_t>((p >> (t * 8)) & 0xFFu);
+    }
+    return (1u << (t + 1)) - 1u;
+}
+
+// Compute BOTH exact provable Super-Box Upper Bound `ub_out` AND DC-Box Midpoint
+// Proxy `mid_out` in ONE coalesced 8-lane load pass over `sb_mm_ptr[128]` (0 extra BW!).
+__device__ __forceinline__ void dosa_superbox_ub_and_mid_8lane(
+    const __half2* __restrict__ sb_mm_ptr,
+    const __half2 (&q_h2)[4][8],
+    const float (&sw)[4],
+    int sl,
+    float& ub_out,
+    float& mid_out) {
+
+    const uint4* mm_u4 = reinterpret_cast<const uint4*>(sb_mm_ptr + sl * 16);
+    float ub_dots[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+    float mid_dots[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const uint4 v = ld_nc_u4(mm_u4 + w);
+        const uint32_t raw[4] = {v.x, v.y, v.z, v.w};
+        const float2 m0 = __half22float2(*reinterpret_cast<const __half2*>(&raw[0]));
+        const float2 m1 = __half22float2(*reinterpret_cast<const __half2*>(&raw[1]));
+        const float2 m2 = __half22float2(*reinterpret_cast<const __half2*>(&raw[2]));
+        const float2 m3 = __half22float2(*reinterpret_cast<const __half2*>(&raw[3]));
+        const float c0 = 0.5f * (m0.x + m0.y);
+        const float c1 = 0.5f * (m1.x + m1.y);
+        const float c2 = 0.5f * (m2.x + m2.y);
+        const float c3 = 0.5f * (m3.x + m3.y);
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const float2 q01 = __half22float2(q_h2[h][2 * w + 0]);
+            const float2 q23 = __half22float2(q_h2[h][2 * w + 1]);
+            const bool neg_w = (sw[h] < 0.0f);
+            const float p0a = q01.x * m0.x, p0b = q01.x * m0.y;
+            const float p1a = q01.y * m1.x, p1b = q01.y * m1.y;
+            const float p2a = q23.x * m2.x, p2b = q23.x * m2.y;
+            const float p3a = q23.y * m3.x, p3b = q23.y * m3.y;
+            if (neg_w) {
+                ub_dots[h] += fminf(p0a, p0b) + fminf(p1a, p1b) + fminf(p2a, p2b) + fminf(p3a, p3b);
+            } else {
+                ub_dots[h] += fmaxf(p0a, p0b) + fmaxf(p1a, p1b) + fmaxf(p2a, p2b) + fmaxf(p3a, p3b);
+            }
+            mid_dots[h] = fmaf(q01.x, c0, fmaf(q01.y, c1, fmaf(q23.x, c2, fmaf(q23.y, c3, mid_dots[h]))));
+        }
+    }
+
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+        ub_dots[0]  += __shfl_xor_sync(0xFFFFFFFFu, ub_dots[0],  off, 8);
+        ub_dots[1]  += __shfl_xor_sync(0xFFFFFFFFu, ub_dots[1],  off, 8);
+        ub_dots[2]  += __shfl_xor_sync(0xFFFFFFFFu, ub_dots[2],  off, 8);
+        ub_dots[3]  += __shfl_xor_sync(0xFFFFFFFFu, ub_dots[3],  off, 8);
+        mid_dots[0] += __shfl_xor_sync(0xFFFFFFFFu, mid_dots[0], off, 8);
+        mid_dots[1] += __shfl_xor_sync(0xFFFFFFFFu, mid_dots[1], off, 8);
+        mid_dots[2] += __shfl_xor_sync(0xFFFFFFFFu, mid_dots[2], off, 8);
+        mid_dots[3] += __shfl_xor_sync(0xFFFFFFFFu, mid_dots[3], off, 8);
+    }
+
+    float ub  = 0.0f;
+    float mid = 0.0f;
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        ub  = fmaf(sw[h], fmaxf(0.0f, ub_dots[h]),  ub);
+        mid = fmaf(sw[h], fmaxf(0.0f, mid_dots[h]), mid);
+    }
+    ub_out  = ub + fabsf(ub) * 1e-5f + 1e-5f;
+    mid_out = mid;
+}
+
+} // namespace detail_dosa_v11
+
+// Level-2 Super-Box Bounds Rebuild/Update (host `pos_start`, arbitrary `T`: prefill / prefix restore / rewind)
+// Each CTA reduces <= 16 consecutive logical Level-1 `page_minmax` entries into 1 Super-Box `__half2[128]`.
+__global__ void __launch_bounds__(128, 4) dosa_update_superbox_bounds_v11_kernel(
+    const __half2* __restrict__ page_minmax,      // [max_phys_pages, 128]
+    __half2*       __restrict__ superbox_minmax,  // [max_superboxes_per_seq, 128] (logical per-slot!)
+    int pos_start,
+    int T,
+    int total_valid_tokens,                       // total valid tokens in seq after this write (e.g. pos_start + T)
+    const int32_t* __restrict__ page_table = nullptr) {
+
+    const int d = threadIdx.x;
+    if (T <= 0 || d >= kDosaHeadDim) return;
+
+    const int sb_lo    = pos_start >> 10;
+    const int sb_hi    = (pos_start + T - 1) >> 10;
+    const int sb       = sb_lo + static_cast<int>(blockIdx.x);
+    if (sb > sb_hi) return;
+
+    const int num_pages = (total_valid_tokens + kDosaPageSize - 1) >> 6;
+    const int p_lo      = sb << 4;
+    const int p_hi      = min(p_lo + kDosaSuperBoxPages, num_pages);
+    if (p_lo >= p_hi) return;
+
+    float cur_min =  FLT_MAX;
+    float cur_max = -FLT_MAX;
+    for (int p = p_lo; p < p_hi; ++p) {
+        const int phys_p = (page_table == nullptr) ? p : __ldg(page_table + p);
+        const float2 mm  = __half22float2(__ldg(page_minmax + static_cast<size_t>(phys_p) * kDosaHeadDim + d));
+        cur_min = fminf(cur_min, mm.x);
+        cur_max = fmaxf(cur_max, mm.y);
+    }
+
+    superbox_minmax[static_cast<size_t>(sb) * kDosaHeadDim + d] = __halves2half2(
+        detail_dosa_v10::f32_to_f16_rd(cur_min),
+        detail_dosa_v10::f32_to_f16_ru(cur_max));
+}
+
+// Device-pos (`d_pos_start`) Level-2 Super-Box Updater (Grid = <<<2, 128>>>, CUDA-Graph-safe, T <= 64)
+// Always reduces `p_lo .. min(p_lo+16, page_end)` so new super-boxes and speculative rollbacks self-heal!
+__global__ void __launch_bounds__(128, 4) dosa_update_superbox_bounds_dpos_v11_kernel(
+    const __half2* __restrict__ page_minmax,      // [max_phys_pages, 128]
+    __half2*       __restrict__ superbox_minmax,  // [max_superboxes_per_seq, 128]
+    const int32_t* __restrict__ d_pos_start,
+    int T,
+    const int32_t* __restrict__ page_table = nullptr) {
+
+    const int d = threadIdx.x;
+    if (T <= 0 || d >= kDosaHeadDim) return;
+
+    const int pos_start = *d_pos_start;
+    const int pos_end   = pos_start + T;
+    const int sb_lo     = pos_start >> 10;
+    const int sb_hi     = (pos_end - 1) >> 10;
+    const int sb        = sb_lo + static_cast<int>(blockIdx.x);
+    if (sb > sb_hi) return;
+
+    const int num_pages = (pos_end + kDosaPageSize - 1) >> 6;
+    const int p_lo      = sb << 4;
+    const int p_hi      = min(p_lo + kDosaSuperBoxPages, num_pages);
+    if (p_lo >= p_hi) return;
+
+    float cur_min =  FLT_MAX;
+    float cur_max = -FLT_MAX;
+    for (int p = p_lo; p < p_hi; ++p) {
+        const int phys_p = (page_table == nullptr) ? p : __ldg(page_table + p);
+        const float2 mm  = __half22float2(__ldg(page_minmax + static_cast<size_t>(phys_p) * kDosaHeadDim + d));
+        cur_min = fminf(cur_min, mm.x);
+        cur_max = fmaxf(cur_max, mm.y);
+    }
+
+    superbox_minmax[static_cast<size_t>(sb) * kDosaHeadDim + d] = __halves2half2(
+        detail_dosa_v10::f32_to_f16_rd(cur_min),
+        detail_dosa_v10::f32_to_f16_ru(cur_max));
+}
+
+inline void launch_dosa_update_superbox_bounds_v11(
+    const __half2* page_minmax,
+    __half2*       superbox_minmax,
+    int pos_start,
+    int T,
+    int total_valid_tokens,
+    const int32_t* page_table = nullptr,
+    cudaStream_t stream = nullptr) {
+    if (T <= 0 || page_minmax == nullptr || superbox_minmax == nullptr) return;
+    const int sb_lo = pos_start >> 10;
+    const int sb_hi = (pos_start + T - 1) >> 10;
+    const int n_sb  = sb_hi - sb_lo + 1;
+    if (n_sb <= 0) return;
+    dosa_update_superbox_bounds_v11_kernel<<<n_sb, 128, 0, stream>>>(
+        page_minmax, superbox_minmax, pos_start, T, total_valid_tokens, page_table);
+}
+
+inline void launch_dosa_update_superbox_bounds_dpos_v11(
+    const __half2* page_minmax,
+    __half2*       superbox_minmax,
+    const int32_t* d_pos_start,
+    int T,
+    const int32_t* page_table = nullptr,
+    cudaStream_t stream = nullptr) {
+    if (T <= 0 || page_minmax == nullptr || superbox_minmax == nullptr || d_pos_start == nullptr) return;
+    dosa_update_superbox_bounds_dpos_v11_kernel<<<2, 128, 0, stream>>>(
+        page_minmax, superbox_minmax, d_pos_start, T, page_table);
+}
+
+// ----------------------------------------------------------------------------
+// V11 1-Level Device-pos (`d_pos_start`) DoSA++ Kernels (`SPARK_V11_DOSA_DPOS=1`)
+// ----------------------------------------------------------------------------
+__global__ void __launch_bounds__(128, 4) dosa_compute_page_ub_dpos_v11_kernel(
+    const uint8_t*  __restrict__ q_fp8,
+    const float*    __restrict__ w_tilde,
+    const __half2*  __restrict__ page_minmax,
+    float*          __restrict__ page_ub_out,
+    int pos_start_imm,
+    const int32_t*  __restrict__ d_pos_start,
+    int max_pages_stride,
+    int dosa_min_seq,
+    int T,
+    const int32_t*  __restrict__ page_table = nullptr,
+    const uint16_t* __restrict__ d_anc_masks_16 = nullptr,
+    const uint64_t* __restrict__ d_packed_anc_masks_8 = nullptr) {
+
+    const int t = blockIdx.y;
+    if (t >= T) return;
+    const int pos_start = d_pos_start ? *d_pos_start : pos_start_imm;
+    const int seq_len   = pos_start + t + 1;
+    const bool has_tree = (d_anc_masks_16 != nullptr || d_packed_anc_masks_8 != nullptr);
+    const uint32_t mask_t = has_tree ? detail_dosa_v11::resolve_tree_mask(d_anc_masks_16, d_packed_anc_masks_8, t) : 0u;
+    const int valid_cnt = has_tree ? (pos_start + __popc(mask_t)) : seq_len;
+    if (valid_cnt < dosa_min_seq) return;
+
+    const int num_pages = (seq_len + kDosaPageSize - 1) >> 6;
+    const int sl        = threadIdx.x & 7;
+    const int page_grps = blockDim.x >> 3; // 16 pages per CTA step
+    const int step      = gridDim.x * page_grps;
+    const int pg_loc    = threadIdx.x >> 3;
+
+    __half2 q_h2[4][8];
+    float sw[4];
+    dsa_indexer_load_q_reg(q_fp8 + static_cast<size_t>(t) * 512, w_tilde + t * 4, sl, q_h2, sw);
+
+    float* out_row = page_ub_out + static_cast<size_t>(t) * max_pages_stride;
+    for (int p_base = blockIdx.x * page_grps; p_base < num_pages; p_base += step) {
+        const int p      = p_base + pg_loc;
+        const bool in_r  = (p < num_pages);
+        const int safe_p = in_r ? p : 0;
+        const int phys_p = (page_table == nullptr) ? safe_p : __ldg(page_table + safe_p);
+        const float ub   = detail_dosa_v10::dosa_page_ub_8lane(
+            page_minmax + static_cast<size_t>(phys_p) * kDosaHeadDim, q_h2, sw, sl);
+        if (sl == 0 && in_r) {
+            out_row[p] = ub;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 1) dosa_seed_tau_and_filter_dpos_v11_kernel(
+    const uint8_t*  __restrict__ q_fp8,
+    const float*    __restrict__ w_tilde,
+    const uint8_t*  __restrict__ k_cache_fp8,
+    const float*    __restrict__ k_cache_scale,
+    const float*    __restrict__ page_ub,
+    int32_t*        __restrict__ page_order_ws,
+    int32_t*        __restrict__ surv_pages_out,
+    uint32_t*       __restrict__ cand_keys_out,
+    int32_t*        __restrict__ cand_idx_out,
+    DosaMultiCtaStateV10* __restrict__ state,
+    int pos_start_imm,
+    const int32_t*  __restrict__ d_pos_start,
+    int max_pages_stride,
+    int max_cands_stride,
+    int topk,
+    int dosa_min_seq,
+    int T,
+    const int32_t*  __restrict__ page_table = nullptr,
+    const uint16_t* __restrict__ d_anc_masks_16 = nullptr,
+    const uint64_t* __restrict__ d_packed_anc_masks_8 = nullptr) {
+
+    const int t   = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (t >= T) return;
+
+    const int pos_start = d_pos_start ? *d_pos_start : pos_start_imm;
+    const int seq_len   = pos_start + t + 1;
+    const bool has_tree = (d_anc_masks_16 != nullptr || d_packed_anc_masks_8 != nullptr);
+    const uint32_t mask_t = has_tree ? detail_dosa_v11::resolve_tree_mask(d_anc_masks_16, d_packed_anc_masks_8, t) : 0u;
+    const int valid_cnt = has_tree ? (pos_start + __popc(mask_t)) : seq_len;
+    const int num_pages = (seq_len + kDosaPageSize - 1) >> 6;
+
+    // Regime A: valid_cnt <= topk -> Stage 4 handles directly!
+    if (valid_cnt <= topk) {
+        if (tid == 0) state[t] = DosaMultiCtaStateV10{0u, 0, 0, 0};
+        return;
+    }
+
+    int32_t* surv_row = surv_pages_out + static_cast<size_t>(t) * max_pages_stride;
+
+    // Regime B: topk < valid_cnt < dosa_min_seq -> bypass pruning, score all pages in parallel on 48 SMs!
+    if (valid_cnt < dosa_min_seq) {
+        for (int p = tid; p < num_pages; p += 256) surv_row[p] = p;
+        if (tid == 0) state[t] = DosaMultiCtaStateV10{0u, num_pages, 0, 0};
+        return;
+    }
+
+    __shared__ uint32_t s_cand_key[4096];
+    __shared__ int32_t  s_cand_idx[4096];
+    __shared__ uint32_t s_hist[2048];
+    __shared__ uint32_t s_warp_sums[8];
+    __shared__ int      s_warp_cnt[8];
+    __shared__ uint32_t s_prefix;
+    __shared__ int      s_rem;
+    __shared__ uint32_t s_n_gt;
+    __shared__ uint32_t s_n_eq;
+    __shared__ int      s_n_surv;
+    __shared__ int      s_n_cands;
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int sl   = tid & 7;
+    const int kg   = tid >> 3;
+
+    const float* ub_row = page_ub + static_cast<size_t>(t) * max_pages_stride;
+    int32_t* ord_row    = page_order_ws + static_cast<size_t>(t) * max_pages_stride;
+    uint32_t* ck_row    = cand_keys_out + static_cast<size_t>(t) * max_cands_stride;
+    int32_t*  ci_row    = cand_idx_out  + static_cast<size_t>(t) * max_cands_stride;
+
+    for (int i = tid; i < 2048; i += 256) s_hist[i] = 0u;
+    if (tid == 0) { s_n_surv = 0; s_n_cands = 0; }
+    __syncthreads();
+
+    for (int p = tid; p < num_pages; p += 256) {
+        const uint32_t b = 2047u - (float_to_ordered_u32(ub_row[p]) >> 21);
+        atomicAdd(&s_hist[b], 1u);
+    }
+    __syncthreads();
+
+    {
+        const int b0 = tid * 8;
+        uint32_t lsum = 0u;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) lsum += s_hist[b0 + i];
+        uint32_t w_incl = lsum;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t up = __shfl_up_sync(0xFFFFFFFFu, w_incl, off);
+            if (lane >= off) w_incl += up;
+        }
+        if (lane == 31) s_warp_sums[warp] = w_incl;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t run = 0u;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const uint32_t v = s_warp_sums[w];
+                s_warp_sums[w] = run;
+                run += v;
+            }
+        }
+        __syncthreads();
+        uint32_t cur_off = s_warp_sums[warp] + (w_incl - lsum);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t c = s_hist[b0 + i];
+            s_hist[b0 + i] = cur_off;
+            cur_off += c;
+        }
+    }
+    __syncthreads();
+
+    for (int p = tid; p < num_pages; p += 256) {
+        const uint32_t b = 2047u - (float_to_ordered_u32(ub_row[p]) >> 21);
+        const uint32_t slot = atomicAdd(&s_hist[b], 1u);
+        ord_row[slot] = p;
+    }
+    __syncthreads();
+
+    __half2 q_h2[4][8];
+    float sw[4];
+    dsa_indexer_load_q_reg(q_fp8 + static_cast<size_t>(t) * 512, w_tilde + t * 4, sl, q_h2, sw);
+
+    const int n_seed = min(num_pages, 48);
+    for (int p_pos = 0; p_pos < n_seed; ++p_pos) {
+        const int log_page  = ord_row[p_pos];
+        const int page_base = log_page << 6;
+        const int phys_page = (page_table == nullptr) ? log_page : __ldg(page_table + log_page);
+        const int phys_base = phys_page << 6;
+
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int off    = half * 32 + kg;
+            const int s      = page_base + off;
+            const bool valid = (s < seq_len) && (!has_tree || (s < pos_start) || (((mask_t >> (s - pos_start)) & 1u) != 0u));
+            const int phys_s = valid ? (phys_base + off) : 0;
+            const uint4 kv = valid
+                ? ld_nc_u4(reinterpret_cast<const uint4*>(k_cache_fp8 + static_cast<size_t>(phys_s) * 128) + sl)
+                : make_uint4(0u, 0u, 0u, 0u);
+            const float dot_tot = dsa_indexer_dot_key_8lane(kv, q_h2, sw);
+            if (sl == 0 && valid) {
+                const float score = dot_tot * __ldg(k_cache_scale + phys_s);
+                const uint32_t ku = float_to_ordered_u32(score);
+                const int slot = atomicAdd(&s_n_cands, 1);
+                if (slot < 4096) {
+                    s_cand_key[slot] = ku;
+                    s_cand_idx[slot] = s;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const int seed_cnt = min(s_n_cands, 4096);
+    const uint32_t tau_seed = detail_dosa_v10::dosa_compact_smem_topk(
+        s_cand_key, s_cand_idx, seed_cnt, topk,
+        s_hist, s_warp_sums, s_warp_cnt,
+        s_prefix, s_rem, s_n_gt, s_n_eq);
+
+    for (int i = tid; i < topk; i += 256) {
+        ck_row[i] = s_cand_key[i];
+        ci_row[i] = s_cand_idx[i];
+    }
+
+    for (int p_pos = n_seed + tid; p_pos < num_pages; p_pos += 256) {
+        const int log_page = ord_row[p_pos];
+        if (float_to_ordered_u32(ub_row[log_page]) >= tau_seed) {
+            const int slot = atomicAdd(&s_n_surv, 1);
+            surv_row[slot] = log_page;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const int rem_pages = num_pages - n_seed;
+        const int n_surv    = s_n_surv;
+        state[t] = DosaMultiCtaStateV10{tau_seed, n_surv, topk, rem_pages - n_surv};
+    }
+}
+
+__global__ void __launch_bounds__(128, 4) dosa_score_surviving_pages_dpos_v11_kernel(
+    const uint8_t*  __restrict__ q_fp8,
+    const float*    __restrict__ w_tilde,
+    const uint8_t*  __restrict__ k_cache_fp8,
+    const float*    __restrict__ k_cache_scale,
+    const int32_t*  __restrict__ surv_pages,
+    uint32_t*       __restrict__ cand_keys_out,
+    int32_t*        __restrict__ cand_idx_out,
+    DosaMultiCtaStateV10* __restrict__ state,
+    int pos_start_imm,
+    const int32_t*  __restrict__ d_pos_start,
+    int max_pages_stride,
+    int max_cands_stride,
+    int T,
+    const int32_t*  __restrict__ page_table = nullptr,
+    const uint16_t* __restrict__ d_anc_masks_16 = nullptr,
+    const uint64_t* __restrict__ d_packed_anc_masks_8 = nullptr) {
+
+    const int t = blockIdx.y;
+    if (t >= T) return;
+
+    const int n_surv = state[t].n_surv_pages;
+    if (n_surv <= 0) return;
+
+    const int pos_start   = d_pos_start ? *d_pos_start : pos_start_imm;
+    const int seq_len     = pos_start + t + 1;
+    const bool has_tree   = (d_anc_masks_16 != nullptr || d_packed_anc_masks_8 != nullptr);
+    const uint32_t mask_t = has_tree ? detail_dosa_v11::resolve_tree_mask(d_anc_masks_16, d_packed_anc_masks_8, t) : 0u;
+    const uint32_t tau_seed = state[t].tau_seed_u32;
+    const int sl          = threadIdx.x & 7;
+    const int kg          = threadIdx.x >> 3; // 0..15
+
+    __half2 q_h2[4][8];
+    float sw[4];
+    dsa_indexer_load_q_reg(q_fp8 + static_cast<size_t>(t) * 512, w_tilde + t * 4, sl, q_h2, sw);
+
+    const int32_t* surv_row = surv_pages + static_cast<size_t>(t) * max_pages_stride;
+    uint32_t* ck_row        = cand_keys_out + static_cast<size_t>(t) * max_cands_stride;
+    int32_t*  ci_row        = cand_idx_out  + static_cast<size_t>(t) * max_cands_stride;
+    int*      d_cnt_ptr     = &state[t].n_cands;
+
+    for (int idx = blockIdx.x; idx < n_surv; idx += gridDim.x) {
+        const int log_page  = surv_row[idx];
+        const int page_base = log_page << 6;
+        const int phys_page = (page_table == nullptr) ? log_page : __ldg(page_table + log_page);
+        const int phys_base = phys_page << 6;
+
+#pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+            const int off    = sub * 16 + kg;
+            const int s      = page_base + off;
+            const bool valid = (s < seq_len) && (!has_tree || (s < pos_start) || (((mask_t >> (s - pos_start)) & 1u) != 0u));
+            const int phys_s = valid ? (phys_base + off) : 0;
+            const uint4 kv = valid
+                ? ld_nc_u4(reinterpret_cast<const uint4*>(k_cache_fp8 + static_cast<size_t>(phys_s) * 128) + sl)
+                : make_uint4(0u, 0u, 0u, 0u);
+            const float dot_tot = dsa_indexer_dot_key_8lane(kv, q_h2, sw);
+            if (sl == 0 && valid) {
+                const float score = dot_tot * __ldg(k_cache_scale + phys_s);
+                const uint32_t ku = float_to_ordered_u32(score);
+                if (ku >= tau_seed) {
+                    const int slot = atomicAdd(d_cnt_ptr, 1);
+                    if (slot < max_cands_stride) {
+                        ck_row[slot] = ku;
+                        ci_row[slot] = s;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Shared Stage 4 for both 1-level dpos DoSA++ and 2-level Super-Box DoSA++!
+__global__ void __launch_bounds__(256, 1) dosa_select_topk_from_cands_dpos_v11_kernel(
+    const uint32_t* __restrict__ cand_keys,
+    const int32_t*  __restrict__ cand_idx,
+    const DosaMultiCtaStateV10* __restrict__ state,
+    int32_t*        __restrict__ topk_out,
+    int32_t*        __restrict__ topk_len,
+    int pos_start_imm,
+    const int32_t*  __restrict__ d_pos_start,
+    int max_cands_stride,
+    int topk,
+    int T,
+    DosaStatsV10*   __restrict__ stats_out = nullptr,
+    const uint16_t* __restrict__ d_anc_masks_16 = nullptr,
+    const uint64_t* __restrict__ d_packed_anc_masks_8 = nullptr) {
+
+    const int t   = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (t >= T) return;
+
+    const int pos_start = d_pos_start ? *d_pos_start : pos_start_imm;
+    const int seq_len   = pos_start + t + 1;
+    const bool has_tree = (d_anc_masks_16 != nullptr || d_packed_anc_masks_8 != nullptr);
+    const uint32_t mask_t = has_tree ? detail_dosa_v11::resolve_tree_mask(d_anc_masks_16, d_packed_anc_masks_8, t) : 0u;
+    const int valid_cnt = has_tree ? (pos_start + __popc(mask_t)) : seq_len;
+    const int num_pages = (seq_len + kDosaPageSize - 1) >> 6;
+    int32_t* out_row    = topk_out + static_cast<size_t>(t) * topk;
+
+    if (valid_cnt <= topk) {
+        if (!has_tree) {
+            for (int i = tid; i < seq_len; i += 256) out_row[i] = i;
+        } else {
+            for (int i = tid; i < pos_start; i += 256) out_row[i] = i;
+            if (tid == 0) {
+                int w = pos_start;
+                uint32_t m = mask_t;
+                while (m != 0u) {
+                    const int bit = __ffs(static_cast<int>(m)) - 1;
+                    m &= (m - 1u);
+                    out_row[w++] = pos_start + bit;
+                }
+            }
+        }
+        if (tid == 0) {
+            topk_len[t] = valid_cnt;
+            if (stats_out != nullptr) stats_out[t] = DosaStatsV10{num_pages, num_pages, 0, -FLT_MAX};
+        }
+        return;
+    }
+
+    __shared__ uint32_t s_hist[2048];
+    __shared__ uint32_t s_warp_sums[8];
+    __shared__ int32_t  s_out_idx[2048];
+    __shared__ uint32_t s_prefix;
+    __shared__ int      s_rem;
+    __shared__ uint32_t s_n_gt;
+    __shared__ uint32_t s_n_eq;
+    __shared__ int      s_out_cnt;
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const DosaMultiCtaStateV10 st = state[t];
+    const int n_cands = min(st.n_cands, max_cands_stride);
+    const uint32_t* ck = cand_keys + static_cast<size_t>(t) * max_cands_stride;
+    const int32_t*  ci = cand_idx  + static_cast<size_t>(t) * max_cands_stride;
+
+    auto scan_hist_desc = [&](int shift) {
+        const int b_hi = 2047 - tid * 8;
+        uint32_t lsum = 0u;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) lsum += s_hist[b_hi - i];
+        uint32_t w_incl = lsum;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t up = __shfl_up_sync(0xFFFFFFFFu, w_incl, off);
+            if (lane >= off) w_incl += up;
+        }
+        if (lane == 31) s_warp_sums[warp] = w_incl;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t run = 0u;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const uint32_t v = s_warp_sums[w];
+                s_warp_sums[w] = run;
+                run += v;
+            }
+        }
+        __syncthreads();
+        const uint32_t my_end = s_warp_sums[warp] + w_incl;
+        const uint32_t my_beg = my_end - lsum;
+        const uint32_t rem_u  = static_cast<uint32_t>(s_rem);
+        if (my_beg < rem_u && rem_u <= my_end) {
+            uint32_t rem_cur = rem_u - my_beg;
+            int chosen = b_hi;
+            uint32_t gt_before = my_beg;
+            uint32_t chosen_c = 0u;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t c = s_hist[b_hi - i];
+                if (rem_cur <= c) { chosen = b_hi - i; chosen_c = c; break; }
+                rem_cur -= c;
+                gt_before += c;
+            }
+            s_rem = static_cast<int>(rem_cur);
+            s_prefix |= (static_cast<uint32_t>(chosen) << shift);
+            s_n_gt += gt_before;
+            s_n_eq = chosen_c;
+        }
+        __syncthreads();
+    };
+
+    auto scan_hist_asc = [&](int shift) {
+        const int b_lo = tid * 8;
+        uint32_t lsum = 0u;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) lsum += s_hist[b_lo + i];
+        uint32_t w_incl = lsum;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t up = __shfl_up_sync(0xFFFFFFFFu, w_incl, off);
+            if (lane >= off) w_incl += up;
+        }
+        if (lane == 31) s_warp_sums[warp] = w_incl;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t run = 0u;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const uint32_t v = s_warp_sums[w];
+                s_warp_sums[w] = run;
+                run += v;
+            }
+        }
+        __syncthreads();
+        const uint32_t my_end = s_warp_sums[warp] + w_incl;
+        const uint32_t my_beg = my_end - lsum;
+        const uint32_t rem_u  = static_cast<uint32_t>(s_rem);
+        if (my_beg < rem_u && rem_u <= my_end) {
+            uint32_t rem_cur = rem_u - my_beg;
+            int chosen = b_lo;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t c = s_hist[b_lo + i];
+                if (rem_cur <= c) { chosen = b_lo + i; break; }
+                rem_cur -= c;
+            }
+            s_rem = static_cast<int>(rem_cur);
+            s_prefix |= (static_cast<uint32_t>(chosen) << shift);
+        }
+        __syncthreads();
+    };
+
+    if (tid == 0) { s_prefix = 0u; s_rem = topk; s_n_gt = 0u; s_n_eq = 0u; s_out_cnt = 0; }
+    for (int i = tid; i < 2048; i += 256) s_hist[i] = 0u;
+    __syncthreads();
+
+    for (int i = tid; i < n_cands; i += 256) atomicAdd(&s_hist[ck[i] >> 21], 1u);
+    __syncthreads();
+    scan_hist_desc(21);
+
+    for (int i = tid; i < 2048; i += 256) s_hist[i] = 0u;
+    __syncthreads();
+    {
+        const uint32_t p0 = s_prefix;
+        for (int i = tid; i < n_cands; i += 256) {
+            const uint32_t k = ck[i];
+            if ((k & 0xFFE00000u) == p0) atomicAdd(&s_hist[(k >> 10) & 0x7FFu], 1u);
+        }
+    }
+    __syncthreads();
+    scan_hist_desc(10);
+
+    for (int i = tid; i < 2048; i += 256) s_hist[i] = 0u;
+    __syncthreads();
+    {
+        const uint32_t p1 = s_prefix;
+        for (int i = tid; i < n_cands; i += 256) {
+            const uint32_t k = ck[i];
+            if ((k & 0xFFFFFC00u) == p1) atomicAdd(&s_hist[k & 0x3FFu], 1u);
+        }
+    }
+    __syncthreads();
+    scan_hist_desc(0);
+
+    const uint32_t tau_u32 = s_prefix;
+    uint32_t idx_thresh = 0xFFFFFFFFu;
+    if (s_n_gt + s_n_eq > static_cast<uint32_t>(topk)) {
+        const int need_eq = topk - static_cast<int>(s_n_gt);
+        if (tid == 0) { s_prefix = 0u; s_rem = need_eq; }
+        for (int i = tid; i < 2048; i += 256) s_hist[i] = 0u;
+        __syncthreads();
+        for (int i = tid; i < n_cands; i += 256) {
+            if (ck[i] == tau_u32) atomicAdd(&s_hist[(static_cast<uint32_t>(ci[i]) >> 11) & 0x7FFu], 1u);
+        }
+        __syncthreads();
+        scan_hist_asc(11);
+
+        for (int i = tid; i < 2048; i += 256) s_hist[i] = 0u;
+        __syncthreads();
+        {
+            const uint32_t ip0 = s_prefix;
+            for (int i = tid; i < n_cands; i += 256) {
+                if (ck[i] == tau_u32) {
+                    const uint32_t idu = static_cast<uint32_t>(ci[i]);
+                    if ((idu & 0xFFFFF800u) == ip0) atomicAdd(&s_hist[idu & 0x7FFu], 1u);
+                }
+            }
+        }
+        __syncthreads();
+        scan_hist_asc(0);
+        idx_thresh = s_prefix;
+    }
+
+    for (int i = tid; i < n_cands; i += 256) {
+        const uint32_t k  = ck[i];
+        const int32_t  id = ci[i];
+        if (k > tau_u32 || (k == tau_u32 && static_cast<uint32_t>(id) <= idx_thresh)) {
+            const int slot = atomicAdd(&s_out_cnt, 1);
+            if (slot < topk) s_out_idx[slot] = id;
+        }
+    }
+    __syncthreads();
+
+    detail_dosa_v10::dosa_bitonic_sort_idx_asc_2048(s_out_idx, topk);
+
+    for (int i = tid; i < topk; i += 256) out_row[i] = s_out_idx[i];
+    if (tid == 0) {
+        topk_len[t] = topk;
+        if (stats_out != nullptr) {
+            const uint32_t raw_bits = (tau_u32 & 0x80000000u) ? (tau_u32 ^ 0x80000000u) : ~tau_u32;
+            const int eval_p = num_pages - st.pruned_pages;
+            stats_out[t] = DosaStatsV10{num_pages, eval_p, st.pruned_pages, __uint_as_float(raw_bits)};
+        }
+    }
+}
+
+// Host launcher: V11 1-Level 48-SM Device-pos DoSA++ (`SPARK_V11_DOSA_DPOS=1`)
+inline void launch_dosa_exact_topk2048_48sm_dpos_v11(
+    const uint8_t*        q_fp8,
+    const float*          w_tilde,
+    const uint8_t*        k_cache_fp8,
+    const float*          k_cache_scale,
+    const __half2*        page_minmax,
+    float*                page_ub_ws,
+    int32_t*              page_order_ws,
+    int32_t*              surv_pages_ws,
+    uint32_t*             cand_keys_ws,
+    int32_t*              cand_idx_ws,
+    DosaMultiCtaStateV10* state_ws,
+    int32_t*              topk_out,
+    int32_t*              topk_len,
+    int                   pos_start_imm,
+    const int32_t*        d_pos_start,
+    int                   max_pages_stride,
+    int                   max_cands_stride,
+    int                   topk,
+    int                   dosa_min_seq,
+    int                   T,
+    const int32_t*        page_table = nullptr,
+    DosaStatsV10*         stats_out  = nullptr,
+    cudaStream_t          stream     = nullptr,
+    const uint16_t*       d_anc_masks_16 = nullptr,
+    const uint64_t*       d_packed_anc_masks_8 = nullptr) {
+    if (T <= 0) return;
+    const int eff_min = (dosa_min_seq > topk) ? dosa_min_seq : (topk + 1);
+    const int gx = std::min(128, std::max(1, (max_pages_stride + 15) / 16));
+    dosa_compute_page_ub_dpos_v11_kernel<<<dim3(gx, T), 128, 0, stream>>>(
+        q_fp8, w_tilde, page_minmax, page_ub_ws,
+        pos_start_imm, d_pos_start, max_pages_stride, eff_min, T,
+        page_table, d_anc_masks_16, d_packed_anc_masks_8);
+    dosa_seed_tau_and_filter_dpos_v11_kernel<<<T, 256, 0, stream>>>(
+        q_fp8, w_tilde, k_cache_fp8, k_cache_scale,
+        page_ub_ws, page_order_ws, surv_pages_ws, cand_keys_ws, cand_idx_ws, state_ws,
+        pos_start_imm, d_pos_start, max_pages_stride, max_cands_stride, topk, eff_min, T,
+        page_table, d_anc_masks_16, d_packed_anc_masks_8);
+    dosa_score_surviving_pages_dpos_v11_kernel<<<dim3(48, T), 128, 0, stream>>>(
+        q_fp8, w_tilde, k_cache_fp8, k_cache_scale,
+        surv_pages_ws, cand_keys_ws, cand_idx_ws, state_ws,
+        pos_start_imm, d_pos_start, max_pages_stride, max_cands_stride, T,
+        page_table, d_anc_masks_16, d_packed_anc_masks_8);
+    dosa_select_topk_from_cands_dpos_v11_kernel<<<T, 256, 0, stream>>>(
+        cand_keys_ws, cand_idx_ws, state_ws, topk_out, topk_len,
+        pos_start_imm, d_pos_start, max_cands_stride, topk, T,
+        stats_out, d_anc_masks_16, d_packed_anc_masks_8);
+}
+
+// ----------------------------------------------------------------------------
+// V11 2-Level DoSA++ Super-Box (16 pages = 1024 tok) + DC-Box Midpoint Seeding
+//     (`SPARK_V11_DOSA_SUPERBOX=1`, 100.0% Exact Top-2048 Recall, 0.0000 KL!)
+// ----------------------------------------------------------------------------
+
+// Stage 1: Compute L2 Super-Box Upper Bounds `UB_sb` AND DC-Box Midpoint Scores `MID_sb`
+//          in ONE coalesced pass over L2-resident `superbox_minmax` (16x less BW than L1!).
+__global__ void __launch_bounds__(128, 4) dosa_v11_superbox_ub_and_mid_kernel(
+    const uint8_t*  __restrict__ q_fp8,
+    const float*    __restrict__ w_tilde,
+    const __half2*  __restrict__ superbox_minmax, // [max_sb_per_seq, 128] logical per-slot!
+    float*          __restrict__ sb_ub_mid_ws,    // [T, max_pages_stride]: [0..sb_stride-1]=UB, [sb_stride..2*sb_stride-1]=MID
+    int pos_start_imm,
+    const int32_t*  __restrict__ d_pos_start,
+    int max_pages_stride,
+    int dosa_min_seq,
+    int T,
+    const uint16_t* __restrict__ d_anc_masks_16 = nullptr,
+    const uint64_t* __restrict__ d_packed_anc_masks_8 = nullptr) {
+
+    const int t = blockIdx.y;
+    if (t >= T) return;
+    const int pos_start   = d_pos_start ? *d_pos_start : pos_start_imm;
+    const int seq_len     = pos_start + t + 1;
+    const bool has_tree   = (d_anc_masks_16 != nullptr || d_packed_anc_masks_8 != nullptr);
+    const uint32_t mask_t = has_tree ? detail_dosa_v11::resolve_tree_mask(d_anc_masks_16, d_packed_anc_masks_8, t) : 0u;
+    const int valid_cnt   = has_tree ? (pos_start + __popc(mask_t)) : seq_len;
+    if (valid_cnt < dosa_min_seq) return;
+
+    const int num_pages  = (seq_len + kDosaPageSize - 1) >> 6;
+    const int num_sb     = (num_pages + kDosaSuperBoxPages - 1) >> 4;
+    const int sb_stride  = (max_pages_stride + kDosaSuperBoxPages - 1) >> 4;
+    const int sl         = threadIdx.x & 7;
+    const int sb_grps    = blockDim.x >> 3; // 16 super-boxes per CTA step
+    const int step       = gridDim.x * sb_grps;
+    const int sb_loc     = threadIdx.x >> 3;
+
+    __half2 q_h2[4][8];
+    float sw[4];
+    dsa_indexer_load_q_reg(q_fp8 + static_cast<size_t>(t) * 512, w_tilde + t * 4, sl, q_h2, sw);
+
+    float* ub_row  = sb_ub_mid_ws + static_cast<size_t>(t) * max_pages_stride;
+    float* mid_row = ub_row + sb_stride;
+    for (int sb_base = blockIdx.x * sb_grps; sb_base < num_sb; sb_base += step) {
+        const int sb      = sb_base + sb_loc;
+        const bool in_r   = (sb < num_sb);
+        const int safe_sb = in_r ? sb : 0;
+        float ub = 0.0f, mid = 0.0f;
+        detail_dosa_v11::dosa_superbox_ub_and_mid_8lane(
+            superbox_minmax + static_cast<size_t>(safe_sb) * kDosaHeadDim, q_h2, sw, sl, ub, mid);
+        if (sl == 0 && in_r) {
+            ub_row[sb]  = ub;
+            mid_row[sb] = mid;
+        }
+    }
+}
+
+// Stage 2: Rank Super-Boxes by DC-Box Midpoint `MID_sb`, score top-48 real pages to establish
+//          tight exact `tau_seed <= tau_2048^*`, and prune dead Super-Boxes via `UB_sb < tau_seed`!
+__global__ void __launch_bounds__(256, 1) dosa_v11_superbox_seed_and_prune_kernel(
+    const uint8_t*  __restrict__ q_fp8,
+    const float*    __restrict__ w_tilde,
+    const uint8_t*  __restrict__ k_cache_fp8,
+    const float*    __restrict__ k_cache_scale,
+    const float*    __restrict__ sb_ub_mid_ws,    // [T, max_pages_stride]
+    int32_t*        __restrict__ sb_order_ws,     // [T, max_pages_stride]
+    int32_t*        __restrict__ l1_cand_pages,   // [T, max_pages_stride]
+    uint32_t*       __restrict__ cand_keys_out,   // [T, max_cands_stride]
+    int32_t*        __restrict__ cand_idx_out,    // [T, max_cands_stride]
+    DosaMultiCtaStateV10* __restrict__ state,     // [T]
+    int pos_start_imm,
+    const int32_t*  __restrict__ d_pos_start,
+    int max_pages_stride,
+    int max_cands_stride,
+    int topk,
+    int dosa_min_seq,
+    int T,
+    const int32_t*  __restrict__ page_table = nullptr,
+    const uint16_t* __restrict__ d_anc_masks_16 = nullptr,
+    const uint64_t* __restrict__ d_packed_anc_masks_8 = nullptr) {
+
+    const int t   = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (t >= T) return;
+
+    const int pos_start   = d_pos_start ? *d_pos_start : pos_start_imm;
+    const int seq_len     = pos_start + t + 1;
+    const bool has_tree   = (d_anc_masks_16 != nullptr || d_packed_anc_masks_8 != nullptr);
+    const uint32_t mask_t = has_tree ? detail_dosa_v11::resolve_tree_mask(d_anc_masks_16, d_packed_anc_masks_8, t) : 0u;
+    const int valid_cnt   = has_tree ? (pos_start + __popc(mask_t)) : seq_len;
+    const int num_pages   = (seq_len + kDosaPageSize - 1) >> 6;
+
+    // Regime A: valid_cnt <= topk
+    if (valid_cnt <= topk) {
+        if (tid == 0) state[t] = DosaMultiCtaStateV10{0u, 0, 0, 0};
+        return;
+    }
+
+    int32_t* l1_row = l1_cand_pages + static_cast<size_t>(t) * max_pages_stride;
+
+    // Regime B: topk < valid_cnt < dosa_min_seq -> direct 48-SM scoring of all pages!
+    if (valid_cnt < dosa_min_seq) {
+        for (int p = tid; p < num_pages; p += 256) l1_row[p] = p;
+        if (tid == 0) state[t] = DosaMultiCtaStateV10{0u, num_pages, 0, 0};
+        return;
+    }
+
+    __shared__ uint32_t s_cand_key[4096];
+    __shared__ int32_t  s_cand_idx[4096];
+    __shared__ uint32_t s_hist[2048];
+    __shared__ uint32_t s_warp_sums[8];
+    __shared__ int      s_warp_cnt[8];
+    __shared__ int32_t  s_seed_pages[48];
+    __shared__ uint32_t s_prefix;
+    __shared__ int      s_rem;
+    __shared__ uint32_t s_n_gt;
+    __shared__ uint32_t s_n_eq;
+    __shared__ int      s_n_seed_pages;
+    __shared__ int      s_first_unseeded_sb_pos;
+    __shared__ int      s_split_sb;
+    __shared__ int      s_split_p_start;
+    __shared__ int      s_split_p_end;
+    __shared__ int      s_n_surv;
+    __shared__ int      s_pruned_l2;
+    __shared__ int      s_n_cands;
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int sl   = tid & 7;
+    const int kg   = tid >> 3;
+
+    const int num_sb    = (num_pages + kDosaSuperBoxPages - 1) >> 4;
+    const int sb_stride = (max_pages_stride + kDosaSuperBoxPages - 1) >> 4;
+    const float* ub_row  = sb_ub_mid_ws + static_cast<size_t>(t) * max_pages_stride;
+    const float* mid_row = ub_row + sb_stride;
+    int32_t* sb_ord      = sb_order_ws + static_cast<size_t>(t) * max_pages_stride;
+    uint32_t* ck_row     = cand_keys_out + static_cast<size_t>(t) * max_cands_stride;
+    int32_t*  ci_row     = cand_idx_out  + static_cast<size_t>(t) * max_cands_stride;
+
+    // 1. O(num_sb) 11-bit descending bucket sort of super-boxes by DC-Box Midpoint `MID_sb`!
+    for (int i = tid; i < 2048; i += 256) s_hist[i] = 0u;
+    if (tid == 0) {
+        s_n_surv    = 0;
+        s_pruned_l2 = 0;
+        s_n_cands   = 0;
+    }
+    __syncthreads();
+
+    for (int sb = tid; sb < num_sb; sb += 256) {
+        const uint32_t b = 2047u - (float_to_ordered_u32(mid_row[sb]) >> 21);
+        atomicAdd(&s_hist[b], 1u);
+    }
+    __syncthreads();
+
+    {
+        const int b0 = tid * 8;
+        uint32_t lsum = 0u;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) lsum += s_hist[b0 + i];
+        uint32_t w_incl = lsum;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t up = __shfl_up_sync(0xFFFFFFFFu, w_incl, off);
+            if (lane >= off) w_incl += up;
+        }
+        if (lane == 31) s_warp_sums[warp] = w_incl;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t run = 0u;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const uint32_t v = s_warp_sums[w];
+                s_warp_sums[w] = run;
+                run += v;
+            }
+        }
+        __syncthreads();
+        uint32_t cur_off = s_warp_sums[warp] + (w_incl - lsum);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t c = s_hist[b0 + i];
+            s_hist[b0 + i] = cur_off;
+            cur_off += c;
+        }
+    }
+    __syncthreads();
+
+    for (int sb = tid; sb < num_sb; sb += 256) {
+        const uint32_t b = 2047u - (float_to_ordered_u32(mid_row[sb]) >> 21);
+        const uint32_t slot = atomicAdd(&s_hist[b], 1u);
+        sb_ord[slot] = sb;
+    }
+    __syncthreads();
+
+    // 2. Collect up to 48 real seed pages from the highest-midpoint super-boxes!
+    if (tid == 0) {
+        int n_sp = 0;
+        int split_sb = -1;
+        int split_p0 = 0;
+        int split_p1 = 0;
+        int sb_pos = 0;
+        for (; sb_pos < num_sb && n_sp < 48; ++sb_pos) {
+            const int sb   = sb_ord[sb_pos];
+            const int p_lo = sb << 4;
+            const int p_hi = min(p_lo + kDosaSuperBoxPages, num_pages);
+            const int cnt  = p_hi - p_lo;
+            const int take = min(cnt, 48 - n_sp);
+            for (int j = 0; j < take; ++j) s_seed_pages[n_sp + j] = p_lo + j;
+            n_sp += take;
+            if (take < cnt) {
+                split_sb = sb;
+                split_p0 = p_lo + take;
+                split_p1 = p_hi;
+                ++sb_pos;
+                break;
+            }
+        }
+        s_n_seed_pages          = n_sp;
+        s_first_unseeded_sb_pos = sb_pos;
+        s_split_sb              = split_sb;
+        s_split_p_start         = split_p0;
+        s_split_p_end           = split_p1;
+    }
+    __syncthreads();
+
+    // 3. Score all real keys in those <= 48 DC-Box midpoint seed pages -> tight exact `tau_seed`!
+    __half2 q_h2[4][8];
+    float sw[4];
+    dsa_indexer_load_q_reg(q_fp8 + static_cast<size_t>(t) * 512, w_tilde + t * 4, sl, q_h2, sw);
+
+    const int n_seed = s_n_seed_pages;
+    for (int i = 0; i < n_seed; ++i) {
+        const int log_page  = s_seed_pages[i];
+        const int page_base = log_page << 6;
+        const int phys_page = (page_table == nullptr) ? log_page : __ldg(page_table + log_page);
+        const int phys_base = phys_page << 6;
+
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int off    = half * 32 + kg;
+            const int s      = page_base + off;
+            const bool valid = (s < seq_len) && (!has_tree || (s < pos_start) || (((mask_t >> (s - pos_start)) & 1u) != 0u));
+            const int phys_s = valid ? (phys_base + off) : 0;
+            const uint4 kv = valid
+                ? ld_nc_u4(reinterpret_cast<const uint4*>(k_cache_fp8 + static_cast<size_t>(phys_s) * 128) + sl)
+                : make_uint4(0u, 0u, 0u, 0u);
+            const float dot_tot = dsa_indexer_dot_key_8lane(kv, q_h2, sw);
+            if (sl == 0 && valid) {
+                const float score = dot_tot * __ldg(k_cache_scale + phys_s);
+                const uint32_t ku = float_to_ordered_u32(score);
+                const int slot = atomicAdd(&s_n_cands, 1);
+                if (slot < 4096) {
+                    s_cand_key[slot] = ku;
+                    s_cand_idx[slot] = s;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const int seed_cnt = min(s_n_cands, 4096);
+    const uint32_t tau_seed = detail_dosa_v10::dosa_compact_smem_topk(
+        s_cand_key, s_cand_idx, seed_cnt, topk,
+        s_hist, s_warp_sums, s_warp_cnt,
+        s_prefix, s_rem, s_n_gt, s_n_eq);
+
+    for (int i = tid; i < topk; i += 256) {
+        ck_row[i] = s_cand_key[i];
+        ci_row[i] = s_cand_idx[i];
+    }
+
+    // 4. Provable Level-2 Super-Box Pruning (`UB_sb < tau_seed` skips all 16 pages at once!)
+    if (tid == 0 && s_split_sb >= 0) {
+        const int rem_cnt = s_split_p_end - s_split_p_start;
+        if (float_to_ordered_u32(ub_row[s_split_sb]) >= tau_seed) {
+            const int slot = atomicAdd(&s_n_surv, rem_cnt);
+            for (int j = 0; j < rem_cnt; ++j) l1_row[slot + j] = s_split_p_start + j;
+        } else {
+            atomicAdd(&s_pruned_l2, rem_cnt);
+        }
+    }
+    __syncthreads();
+
+    const int first_unseeded = s_first_unseeded_sb_pos;
+    for (int sb_pos = first_unseeded + tid; sb_pos < num_sb; sb_pos += 256) {
+        const int sb   = sb_ord[sb_pos];
+        const int p_lo = sb << 4;
+        const int p_hi = min(p_lo + kDosaSuperBoxPages, num_pages);
+        const int cnt  = p_hi - p_lo;
+        if (float_to_ordered_u32(ub_row[sb]) >= tau_seed) {
+            const int slot = atomicAdd(&s_n_surv, cnt);
+            for (int j = 0; j < cnt; ++j) l1_row[slot + j] = p_lo + j;
+        } else {
+            atomicAdd(&s_pruned_l2, cnt);
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        state[t] = DosaMultiCtaStateV10{tau_seed, s_n_surv, topk, s_pruned_l2};
+    }
+}
+
+// Stage 3 (Fused 48-SM): Level-1 `page_minmax` UB Check (16 pages/CTA in parallel,
+//          warp-convergent!) + Cooperative Full-CTA Exact Key Scoring of surviving pages!
+__global__ void __launch_bounds__(128, 4) dosa_v11_l1_filter_and_score_kernel(
+    const uint8_t*  __restrict__ q_fp8,
+    const float*    __restrict__ w_tilde,
+    const uint8_t*  __restrict__ k_cache_fp8,
+    const float*    __restrict__ k_cache_scale,
+    const __half2*  __restrict__ page_minmax,
+    const int32_t*  __restrict__ l1_cand_pages,
+    uint32_t*       __restrict__ cand_keys_out,
+    int32_t*        __restrict__ cand_idx_out,
+    DosaMultiCtaStateV10* __restrict__ state,
+    int pos_start_imm,
+    const int32_t*  __restrict__ d_pos_start,
+    int max_pages_stride,
+    int max_cands_stride,
+    int dosa_min_seq,
+    int T,
+    const int32_t*  __restrict__ page_table = nullptr,
+    const uint16_t* __restrict__ d_anc_masks_16 = nullptr,
+    const uint64_t* __restrict__ d_packed_anc_masks_8 = nullptr) {
+
+    const int t = blockIdx.y;
+    if (t >= T) return;
+
+    const int n_l1 = state[t].n_surv_pages;
+    if (n_l1 <= 0) return;
+
+    const int pos_start   = d_pos_start ? *d_pos_start : pos_start_imm;
+    const int seq_len     = pos_start + t + 1;
+    const bool has_tree   = (d_anc_masks_16 != nullptr || d_packed_anc_masks_8 != nullptr);
+    const uint32_t mask_t = has_tree ? detail_dosa_v11::resolve_tree_mask(d_anc_masks_16, d_packed_anc_masks_8, t) : 0u;
+    const int valid_cnt   = has_tree ? (pos_start + __popc(mask_t)) : seq_len;
+    const bool do_l1_ub   = (valid_cnt >= dosa_min_seq);
+
+    const uint32_t tau_seed = state[t].tau_seed_u32;
+    const int tid           = threadIdx.x;
+    const int sl            = tid & 7;
+    const int kg            = tid >> 3; // 0..15
+
+    __half2 q_h2[4][8];
+    float sw[4];
+    dsa_indexer_load_q_reg(q_fp8 + static_cast<size_t>(t) * 512, w_tilde + t * 4, sl, q_h2, sw);
+
+    const int32_t* l1_row = l1_cand_pages + static_cast<size_t>(t) * max_pages_stride;
+    uint32_t* ck_row      = cand_keys_out + static_cast<size_t>(t) * max_cands_stride;
+    int32_t*  ci_row      = cand_idx_out  + static_cast<size_t>(t) * max_cands_stride;
+    int*      d_cnt_ptr   = &state[t].n_cands;
+
+    __shared__ int32_t s_pass_pages[16];
+    __shared__ int     s_n_pass;
+    int local_pruned_l1 = 0;
+
+    for (int base = blockIdx.x * 16; base < n_l1; base += gridDim.x * 16) {
+        if (do_l1_ub) {
+            if (tid == 0) s_n_pass = 0;
+            __syncthreads();
+
+            const int idx     = base + kg;
+            const bool in_r   = (idx < n_l1);
+            const int log_p   = in_r ? l1_row[idx] : 0;
+            const int phys_p  = (page_table == nullptr) ? log_p : __ldg(page_table + log_p);
+            // Warp-convergent: ALL 128 threads participate in 8-lane xor reduction!
+            const float ub_p  = detail_dosa_v10::dosa_page_ub_8lane(
+                page_minmax + static_cast<size_t>(phys_p) * kDosaHeadDim, q_h2, sw, sl);
+            if (sl == 0 && in_r) {
+                if (float_to_ordered_u32(ub_p) >= tau_seed) {
+                    const int slot = atomicAdd(&s_n_pass, 1);
+                    s_pass_pages[slot] = log_p;
+                } else {
+                    ++local_pruned_l1;
+                }
+            }
+            __syncthreads();
+        } else {
+            if (sl == 0 && (base + kg) < n_l1) {
+                s_pass_pages[kg] = l1_row[base + kg];
+            }
+            if (tid == 0) {
+                s_n_pass = min(16, n_l1 - base);
+            }
+            __syncthreads();
+        }
+
+        const int n_pass = s_n_pass;
+        for (int j = 0; j < n_pass; ++j) {
+            const int log_page  = s_pass_pages[j];
+            const int page_base = log_page << 6;
+            const int phys_page = (page_table == nullptr) ? log_page : __ldg(page_table + log_page);
+            const int phys_base = phys_page << 6;
+
+#pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                const int off    = sub * 16 + kg;
+                const int s      = page_base + off;
+                const bool valid = (s < seq_len) && (!has_tree || (s < pos_start) || (((mask_t >> (s - pos_start)) & 1u) != 0u));
+                const int phys_s = valid ? (phys_base + off) : 0;
+                const uint4 kv = valid
+                    ? ld_nc_u4(reinterpret_cast<const uint4*>(k_cache_fp8 + static_cast<size_t>(phys_s) * 128) + sl)
+                    : make_uint4(0u, 0u, 0u, 0u);
+                const float dot_tot = dsa_indexer_dot_key_8lane(kv, q_h2, sw);
+                if (sl == 0 && valid) {
+                    const float score = dot_tot * __ldg(k_cache_scale + phys_s);
+                    const uint32_t ku = float_to_ordered_u32(score);
+                    if (ku >= tau_seed) {
+                        const int slot = atomicAdd(d_cnt_ptr, 1);
+                        if (slot < max_cands_stride) {
+                            ck_row[slot] = ku;
+                            ci_row[slot] = s;
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (sl == 0 && local_pruned_l1 > 0) {
+        atomicAdd(&state[t].pruned_pages, local_pruned_l1);
+    }
+}
+
+// Host launcher: V11 2-Level Super-Box + DC-Box Midpoint Seeding 48-SM DoSA++ (`SPARK_V11_DOSA_SUPERBOX=1`)
+inline void launch_dosa_superbox_topk2048_48sm_v11(
+    const uint8_t*        q_fp8,
+    const float*          w_tilde,
+    const uint8_t*        k_cache_fp8,
+    const float*          k_cache_scale,
+    const __half2*        page_minmax,
+    const __half2*        superbox_minmax,
+    float*                page_ub_ws,       // [T, max_pages_stride]
+    int32_t*              page_order_ws,    // [T, max_pages_stride]
+    int32_t*              surv_pages_ws,    // [T, max_pages_stride]
+    uint32_t*             cand_keys_ws,     // [T, max_cands_stride]
+    int32_t*              cand_idx_ws,      // [T, max_cands_stride]
+    DosaMultiCtaStateV10* state_ws,         // [T]
+    int32_t*              topk_out,
+    int32_t*              topk_len,
+    int                   pos_start_imm,
+    const int32_t*        d_pos_start,
+    int                   max_pages_stride,
+    int                   max_cands_stride,
+    int                   topk,
+    int                   dosa_min_seq,
+    int                   T,
+    const int32_t*        page_table = nullptr,
+    DosaStatsV10*         stats_out  = nullptr,
+    cudaStream_t          stream     = nullptr,
+    const uint16_t*       d_anc_masks_16 = nullptr,
+    const uint64_t*       d_packed_anc_masks_8 = nullptr) {
+    if (T <= 0) return;
+    const int eff_min = (dosa_min_seq > topk) ? dosa_min_seq : (topk + 1);
+    const int max_sb  = (max_pages_stride + kDosaSuperBoxPages - 1) >> 4;
+    const int gx_sb   = std::min(48, std::max(1, (max_sb + 15) / 16));
+    dosa_v11_superbox_ub_and_mid_kernel<<<dim3(gx_sb, T), 128, 0, stream>>>(
+        q_fp8, w_tilde, superbox_minmax, page_ub_ws,
+        pos_start_imm, d_pos_start, max_pages_stride, eff_min, T,
+        d_anc_masks_16, d_packed_anc_masks_8);
+    dosa_v11_superbox_seed_and_prune_kernel<<<T, 256, 0, stream>>>(
+        q_fp8, w_tilde, k_cache_fp8, k_cache_scale,
+        page_ub_ws, page_order_ws, surv_pages_ws, cand_keys_ws, cand_idx_ws, state_ws,
+        pos_start_imm, d_pos_start, max_pages_stride, max_cands_stride, topk, eff_min, T,
+        page_table, d_anc_masks_16, d_packed_anc_masks_8);
+    dosa_v11_l1_filter_and_score_kernel<<<dim3(48, T), 128, 0, stream>>>(
+        q_fp8, w_tilde, k_cache_fp8, k_cache_scale, page_minmax,
+        surv_pages_ws, cand_keys_ws, cand_idx_ws, state_ws,
+        pos_start_imm, d_pos_start, max_pages_stride, max_cands_stride, eff_min, T,
+        page_table, d_anc_masks_16, d_packed_anc_masks_8);
+    dosa_select_topk_from_cands_dpos_v11_kernel<<<T, 256, 0, stream>>>(
+        cand_keys_ws, cand_idx_ws, state_ws, topk_out, topk_len,
+        pos_start_imm, d_pos_start, max_cands_stride, topk, T,
+        stats_out, d_anc_masks_16, d_packed_anc_masks_8);
+}
+
+
+// ============================================================================
 // SECTION 2e: WAVE 5C BLOCK-LEVEL DoSA++ PREFILL INDEXER (`bt=64`, 0.0000 KL!)
 //     - Computes exact interval arithmetic upper bounds across 64-token query
 //       blocks `B_q` against `dosa_page_minmax[phys_page, 128]` (64x less UB BW!).

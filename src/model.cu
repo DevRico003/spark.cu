@@ -1325,6 +1325,10 @@ void NemoChonkEngine::destroy_graphs() {
                 if (g_dflash_fused_[m][ts]) { cudaGraphExecDestroy(g_dflash_fused_[m][ts]); g_dflash_fused_[m][ts] = nullptr; }
                 g_dflash_fused_key_[m][ts] = -1;
             }
+            for (int ea = 0; ea < 2; ++ea) {
+                if (g_dflash_tree_fused_[m][ea]) { cudaGraphExecDestroy(g_dflash_tree_fused_[m][ea]); g_dflash_tree_fused_[m][ea] = nullptr; }
+                g_dflash_tree_fused_key_[m][ea] = -1;
+            }
         }
         if (g_mtp_c1_sync_[m]) { cudaGraphExecDestroy(g_mtp_c1_sync_[m]); g_mtp_c1_sync_[m] = nullptr; }
         g_mtp_c1_sync_key_[m] = -1;
@@ -1699,6 +1703,8 @@ void NemoChonkEngine::free_all() {
         if (s.idx_k_fp8) { cudaFree(s.idx_k_fp8); s.idx_k_fp8 = nullptr; }
         if (s.idx_k_scale) { cudaFree(s.idx_k_scale); s.idx_k_scale = nullptr; }
         if (s.dosa_page_minmax) { cudaFree(s.dosa_page_minmax); s.dosa_page_minmax = nullptr; }
+        if (s.dosa_superbox_minmax) { cudaFree(s.dosa_superbox_minmax); s.dosa_superbox_minmax = nullptr; }
+        s.dosa_superbox_stride = 0;
         if (s.k_bf16) { cudaFree(s.k_bf16); s.k_bf16 = nullptr; }
         if (s.v_bf16) { cudaFree(s.v_bf16); s.v_bf16 = nullptr; }
     };
@@ -4485,6 +4491,23 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
     const size_t pool_tokens = static_cast<size_t>(total_kv_pages_) * kKvPageSize;
     max_pages_per_seq_ = (opts_.max_seq_len + kKvPageSize - 1) / kKvPageSize;
 
+    // V11 DoSA++ runtime gates (all default 0 so baseline is 100% unchanged until explicitly toggled ON!)
+    dosa_dpos_v11_ = []() {
+        const char* e = std::getenv("SPARK_V11_DOSA_DPOS");
+        return (e && std::atoi(e) != 0);
+    }();
+    dosa_superbox_v11_ = []() {
+        const char* e = std::getenv("SPARK_V11_DOSA_SUPERBOX");
+        return (e && std::atoi(e) != 0);
+    }();
+    dosa_min_seq_v11_ = []() {
+        const char* e = std::getenv("SPARK_V11_DOSA_MIN_SEQ");
+        if (!e) return 4096;
+        const int v = std::atoi(e);
+        return (v >= 2048) ? v : 4096;
+    }();
+    const int max_sb_per_seq = (max_pages_per_seq_ + kDosaSuperBoxPages - 1) / kDosaSuperBoxPages;
+
     // Allocate Global Paged DSA KV pools (Trunk: 528 B/tok FP8; MTP: FP8 or BF16) + FP8 Indexer K cache
     // V8: Demand-paged VmmSlab reserves contiguous VA upfront (CUDA Graph safe!) and commits 2 MiB granules on demand!
     const bool try_vmm = opts_.use_vmm_kv && VmmSlab::is_vmm_available(0);
@@ -4492,6 +4515,14 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
     const size_t vmm_init_pages = (vmm_init_toks + kKvPageSize - 1) / kKvPageSize;
     auto alloc_dsa_pool = [&](DsaLayerState& ds, bool use_fp8, bool alloc_dosa) {
         ds.fp8_kv = use_fp8;
+        auto maybe_alloc_superbox = [&]() {
+            if (alloc_dosa && dosa_superbox_v11_ && max_sb_per_seq > 0) {
+                ds.dosa_superbox_stride = max_sb_per_seq;
+                const size_t sb_bytes = static_cast<size_t>(kMaxBatchSlots) *
+                                        static_cast<size_t>(max_sb_per_seq) * 128ULL * sizeof(__half2);
+                ds.dosa_superbox_minmax = static_cast<__half2*>(gpu_alloc(sb_bytes));
+            }
+        };
         if (try_vmm && ds.fp8_kv) {
             const bool ok_kv = ds.kv_slab.reserve(pool_tokens * sizeof(Fp8KvRow528), VmmSlab::kDefaultGranuleBytes, vmm_init_toks * sizeof(Fp8KvRow528), 0);
             const bool ok_ik = ds.idx_k_slab.reserve(pool_tokens * 128ULL, VmmSlab::kDefaultGranuleBytes, vmm_init_toks * 128ULL, 0);
@@ -4507,6 +4538,7 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
                 if (alloc_dosa) ds.dosa_page_minmax = ds.dosa_mm_slab.data_as<__half2>();
                 allocated_bytes_ += ds.kv_slab.committed_bytes() + ds.idx_k_slab.committed_bytes() +
                                     ds.idx_s_slab.committed_bytes() + ds.dosa_mm_slab.committed_bytes();
+                maybe_alloc_superbox();
                 return;
             }
             ds.kv_slab.release();
@@ -4525,6 +4557,7 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
         ds.idx_k_scale = static_cast<float*>(gpu_alloc(pool_tokens * sizeof(float)));
         if (alloc_dosa) {
             ds.dosa_page_minmax = static_cast<__half2*>(gpu_alloc(static_cast<size_t>(total_kv_pages_) * 128ULL * sizeof(__half2)));
+            maybe_alloc_superbox();
         }
     };
     dsa_state_.resize(cfg_.num_dsa_layers);
@@ -5425,7 +5458,7 @@ void NemoChonkEngine::commit_gdp_batch(int B, const int* slots, const int* accep
     }
 }
 
-void NemoChonkEngine::commit_gdp_tree_slot(int slot_id, int n_steps, uint32_t packed_path, int win_node, int tree_n) {
+void NemoChonkEngine::commit_gdp_tree_slot(int slot_id, int n_steps, uint64_t packed_path, int win_node, int tree_n) {
     if (slot_id < 0 || slot_id >= kMaxBatchSlots) throw std::runtime_error("Invalid sequence slot");
     if (tree_n > 0 && n_steps > 0 && n_steps <= tree_n) {
         const int trim = tree_n - n_steps;
@@ -5447,7 +5480,7 @@ void NemoChonkEngine::commit_gdp_tree_slot(int slot_id, int n_steps, uint32_t pa
                 rb.d_cq_in, rb.d_ck_in, rb.d_cv_in,
                 rb.d_dst_cq, rb.d_dst_ck, rb.d_dst_cv,
                 rb.d_layer_caches,
-                n_steps, static_cast<uint64_t>(packed_path), nullptr, nullptr, opts_.enable_pdl, stream_));
+                n_steps, packed_path, nullptr, nullptr, opts_.enable_pdl, stream_));
         } else if (opts_.gdp_state_fp8) {
             CHONK_CUDA_CHECK(launch_gdp_catchup_32l_fp8s(
                 gdp_fp8_live_[slot_id], gdp_fp8_live_[slot_id],
@@ -5850,6 +5883,16 @@ int NemoChonkEngine::try_restore_prefix_snapshot_for_slot(
     slot_seq_len_[slot] = static_cast<int>(best_P);
     slot_mtp_pos_[slot] = ps.mtp_valid ? static_cast<int>(best_P) : 0;
     if (slot == 0) seq_len_ = static_cast<int>(best_P);
+    if (opts_.dosa_v10 && dosa_superbox_v11_ && best_P > 0) {
+        const int32_t* pt_gpu = slot_page_table_gpu(slot);
+        for (auto& ds : dsa_state_) {
+            if (ds.dosa_page_minmax != nullptr && ds.dosa_slot_superbox(slot) != nullptr) {
+                launch_dosa_update_superbox_bounds_v11(
+                    ds.dosa_page_minmax, ds.dosa_slot_superbox(slot),
+                    0, static_cast<int>(best_P), static_cast<int>(best_P), pt_gpu, stream_);
+            }
+        }
+    }
     if (out_mtp_valid) *out_mtp_valid = ps.mtp_valid;
     return static_cast<int>(best_P);
 }
@@ -7102,6 +7145,85 @@ void NemoChonkEngine::run_gdp_tree_devmask(
     }
 }
 
+void NemoChonkEngine::run_gdp_tree16_devmask(
+    int layer_slot, int seq_slot, const __nv_bfloat16* x_in, __nv_bfloat16* out,
+    int T, const uint64_t* d_packed_parents_u64, int max_branches) {
+
+    const auto& w = gdp_w_[layer_slot];
+    auto& st = gdp_slots_[seq_slot][layer_slot];
+    const bool use_fp16_s = opts_.use_gdp_v8 && opts_.gdp_state_fp16 && (gdp_fp16_live_[seq_slot].s_fp16 != nullptr);
+    const bool use_fp8_s  = opts_.use_gdp_v8 && !use_fp16_s && opts_.gdp_state_fp8 && (gdp_fp8_live_[seq_slot].s_fp8 != nullptr);
+
+    const bool use_fitq_qkvg = w.wqkv_gate.fitq_dense.loaded &&
+                               (T <= opts_.fitq_max_m || (w.wqkv_gate.w_fp8 == nullptr && w.wqkv_gate.wht16.w_e2m1 == nullptr));
+    if (use_fitq_qkvg) {
+        run_linear(w.wqkv_gate, x_in, d_gdp_qkvz_, T);
+        run_linear(w.w_decay_beta, x_in, d_gdp_ab_, T);
+    } else if (T >= 1 && T <= 16 && w.wqkv_gate.is_wht16() && w.w_decay_beta.dtype == WeightDType::BF16) {
+        CHONK_CUDA_CHECK(launch_gdp_wqkvg_ab_fused_v10(
+            w.wqkv_gate.wht16, w.w_decay_beta.w_bf16, x_in, d_fp8_x_h_,
+            d_gdp_qkvz_, d_gdp_ab_, T, 96, opts_.enable_pdl, stream_));
+    } else {
+        run_linear(w.wqkv_gate, x_in, d_gdp_qkvz_, T);
+        run_linear(w.w_decay_beta, x_in, d_gdp_ab_, T);
+    }
+
+    const bool use_fitq_wo = w.wo.fitq_dense.loaded &&
+                             (T <= opts_.fitq_max_m || (w.wo.w_fp8 == nullptr && w.wo.wht16.w_e2m1 == nullptr));
+    const bool use_fused_onorm_wo = opts_.use_gdp_v8 && (T >= 1 && T <= 16) && !use_fitq_wo &&
+                                    w.wo.dtype == WeightDType::FP8 && (w.wo.in_dim & 63) == 0;
+
+    if (use_fp16_s && seq_slot < kMaxMtpBatchSlots && gdp_fp16_shadow_[seq_slot].s_fp16 != nullptr) {
+        CHONK_CUDA_CHECK(launch_gdp_v10_fp16_rne_decode_devmask(
+            d_gdp_qkvz_, d_gdp_ab_,
+            w.q_conv1d, w.k_conv1d, w.v_conv1d, w.A_log, w.dt_bias, w.o_norm,
+            gdp_fp16_live_[seq_slot].layer_ptr(layer_slot),
+            st.conv_q, st.conv_k, st.conv_v,
+            gdp_fp16_shadow_[seq_slot].layer_ptr(layer_slot),
+            st.conv_q_shadow, st.conv_k_shadow, st.conv_v_shadow,
+            d_gdp_y_, T, d_packed_parents_u64,
+            &st.delta_cache, opts_.enable_pdl, stream_, 18432, 96,
+            use_fused_onorm_wo ? false : opts_.fuse_onorm_gated, use_fused_onorm_wo, max_branches));
+    } else if (use_fp8_s && seq_slot < kMaxMtpBatchSlots && gdp_fp8_shadow_[seq_slot].s_fp8 != nullptr) {
+        CHONK_CUDA_CHECK(launch_gdp_decode_48cta_tree16_devmask_fp8s(
+            d_gdp_qkvz_, d_gdp_ab_,
+            w.q_conv1d, w.k_conv1d, w.v_conv1d, w.A_log, w.dt_bias, w.o_norm,
+            gdp_fp8_live_[seq_slot].layer_fp8(layer_slot), gdp_fp8_live_[seq_slot].layer_scale(layer_slot),
+            st.conv_q, st.conv_k, st.conv_v,
+            gdp_fp8_shadow_[seq_slot].layer_fp8(layer_slot), gdp_fp8_shadow_[seq_slot].layer_scale(layer_slot),
+            st.conv_q_shadow, st.conv_k_shadow, st.conv_v_shadow,
+            d_gdp_y_, T, d_packed_parents_u64,
+            &st.delta_cache, opts_.enable_pdl, stream_, 18432, 96,
+            use_fused_onorm_wo ? false : opts_.fuse_onorm_gated, use_fused_onorm_wo));
+    } else {
+        CHONK_CUDA_CHECK(launch_gdp_decode_48cta_tree16_devmask(
+            d_gdp_qkvz_, d_gdp_ab_,
+            w.q_conv1d, w.k_conv1d, w.v_conv1d, w.A_log, w.dt_bias, w.o_norm,
+            st.S, st.conv_q, st.conv_k, st.conv_v,
+            st.S_shadow ? st.S_shadow : st.S,
+            st.conv_q_shadow ? st.conv_q_shadow : st.conv_q,
+            st.conv_k_shadow ? st.conv_k_shadow : st.conv_k,
+            st.conv_v_shadow ? st.conv_v_shadow : st.conv_v,
+            d_gdp_y_, T, d_packed_parents_u64,
+            &st.delta_cache, opts_.enable_pdl, stream_, 18432, 96,
+            use_fused_onorm_wo ? false : opts_.fuse_onorm_gated, use_fused_onorm_wo));
+    }
+
+    if (use_fitq_wo) {
+        run_linear(w.wo, d_gdp_y_, out, T);
+    } else if (use_fused_onorm_wo) {
+        CHONK_CUDA_CHECK(launch_gdp_onorm_gated_wo_fp8_v10<__nv_bfloat16>(
+            w.wo.w_fp8, w.wo.s_ue8m0, d_gdp_y_, d_gdp_qkvz_, w.o_norm, out,
+            T, w.wo.out_dim, w.wo.in_dim, 18432, 16896, cfg_.norm_eps, opts_.enable_pdl, stream_));
+    } else if (T >= 1 && T <= 16 && w.wo.dtype == WeightDType::FP8 && (w.wo.in_dim & 63) == 0) {
+        CHONK_CUDA_CHECK(launch_gdp_wo_fp8_v10<__nv_bfloat16>(
+            w.wo.w_fp8, w.wo.s_ue8m0, d_gdp_y_, out,
+            T, w.wo.out_dim, w.wo.in_dim, false, opts_.enable_pdl, stream_));
+    } else {
+        run_linear(w.wo, d_gdp_y_, out, T);
+    }
+}
+
 void NemoChonkEngine::run_gdp_batch(
     int layer_slot, int B, int T_per_seq,
     const __nv_bfloat16* x_in, __nv_bfloat16* out, bool save_ckpts) {
@@ -7458,6 +7580,11 @@ void NemoChonkEngine::run_dsa(
                 launch_dosa_update_page_bounds_v10(
                     st.idx_k_fp8, st.idx_k_scale, st.dosa_page_minmax, kv_pos, T,
                     /*rebuild_full_page=*/true, pt_gpu, stream_);
+                if (dosa_superbox_v11_ && st.dosa_slot_superbox(seq_slot) != nullptr) {
+                    launch_dosa_update_superbox_bounds_v11(
+                        st.dosa_page_minmax, st.dosa_slot_superbox(seq_slot),
+                        kv_pos, T, kv_pos + T, pt_gpu, stream_);
+                }
             }
             if (T_dense > 0) {
                 if (st.fp8_kv) {
@@ -7533,20 +7660,50 @@ void NemoChonkEngine::run_dsa(
             if (opts_.dosa_v10 && st.dosa_page_minmax != nullptr) {
                 dosa_update_page_bounds_dpos_v10_kernel<<<2, 128, 0, stream_>>>(
                     st.idx_k_fp8, st.idx_k_scale, st.dosa_page_minmax, d_kv_pos_ptr, T, pt_gpu);
+                if (dosa_superbox_v11_ && st.dosa_slot_superbox(seq_slot) != nullptr) {
+                    launch_dosa_update_superbox_bounds_dpos_v11(
+                        st.dosa_page_minmax, st.dosa_slot_superbox(seq_slot),
+                        d_kv_pos_ptr, T, pt_gpu, stream_);
+                }
             }
-            if (opts_.use_dsa_v8 && T >= 2 && T <= 16 && d_dsa_seq_lens_ != nullptr) {
-                build_dsa_seq_lens_single_kernel<<<1, 32, 0, stream_>>>(d_kv_pos_ptr, 0, T, d_dsa_seq_lens_);
-                launch_dsa_grouped_indexer_hmma(
-                    d_idx_q_, d_idx_w_, st.idx_k_fp8, st.idx_k_scale,
-                    pt_gpu, nullptr, d_dsa_seq_lens_, d_idx_scores_,
-                    1, T, max_pages_per_seq_, opts_.max_seq_len, stream_, /*skip_if_le_topk=*/true);
+            if (opts_.dosa_v10 && dosa_dpos_v11_ && st.dosa_page_minmax != nullptr &&
+                d_dosa_page_ub_ != nullptr && T <= 16) {
+                if (dosa_superbox_v11_ && st.dosa_slot_superbox(seq_slot) != nullptr) {
+                    launch_dosa_superbox_topk2048_48sm_v11(
+                        d_idx_q_fp8_, d_idx_w_tilde_, st.idx_k_fp8, st.idx_k_scale,
+                        st.dosa_page_minmax, st.dosa_slot_superbox(seq_slot),
+                        d_dosa_page_ub_, d_dosa_page_order_, d_dosa_surv_pages_,
+                        d_dosa_cand_keys_, d_dosa_cand_idx_,
+                        static_cast<DosaMultiCtaStateV10*>(d_dosa_state_),
+                        d_idx_topk_, d_idx_topk_len_,
+                        0, d_kv_pos_ptr, max_pages_per_seq_, dosa_max_cands_stride_,
+                        cfg_.dsa.topk, dosa_min_seq_v11_, T, pt_gpu, nullptr, stream_);
+                } else {
+                    launch_dosa_exact_topk2048_48sm_dpos_v11(
+                        d_idx_q_fp8_, d_idx_w_tilde_, st.idx_k_fp8, st.idx_k_scale,
+                        st.dosa_page_minmax,
+                        d_dosa_page_ub_, d_dosa_page_order_, d_dosa_surv_pages_,
+                        d_dosa_cand_keys_, d_dosa_cand_idx_,
+                        static_cast<DosaMultiCtaStateV10*>(d_dosa_state_),
+                        d_idx_topk_, d_idx_topk_len_,
+                        0, d_kv_pos_ptr, max_pages_per_seq_, dosa_max_cands_stride_,
+                        cfg_.dsa.topk, dosa_min_seq_v11_, T, pt_gpu, nullptr, stream_);
+                }
             } else {
-                dsa_indexer_score_dpos_kernel<<<dim3(128, T), 128, 0, stream_>>>(
-                    d_idx_q_fp8_, d_idx_w_tilde_, st.idx_k_fp8, st.idx_k_scale,
-                    d_idx_scores_, d_kv_pos_ptr, opts_.max_seq_len, cfg_.dsa.topk, T, pt_gpu);
+                if (opts_.use_dsa_v8 && T >= 2 && T <= 16 && d_dsa_seq_lens_ != nullptr) {
+                    build_dsa_seq_lens_single_kernel<<<1, 32, 0, stream_>>>(d_kv_pos_ptr, 0, T, d_dsa_seq_lens_);
+                    launch_dsa_grouped_indexer_hmma(
+                        d_idx_q_, d_idx_w_, st.idx_k_fp8, st.idx_k_scale,
+                        pt_gpu, nullptr, d_dsa_seq_lens_, d_idx_scores_,
+                        1, T, max_pages_per_seq_, opts_.max_seq_len, stream_, /*skip_if_le_topk=*/true);
+                } else {
+                    dsa_indexer_score_dpos_kernel<<<dim3(128, T), 128, 0, stream_>>>(
+                        d_idx_q_fp8_, d_idx_w_tilde_, st.idx_k_fp8, st.idx_k_scale,
+                        d_idx_scores_, d_kv_pos_ptr, opts_.max_seq_len, cfg_.dsa.topk, T, pt_gpu);
+                }
+                dsa_indexer_select_topk_dpos_kernel<<<T, 256, 0, stream_>>>(
+                    d_idx_scores_, d_idx_topk_, d_idx_topk_len_, d_kv_pos_ptr, opts_.max_seq_len, cfg_.dsa.topk, T);
             }
-            dsa_indexer_select_topk_dpos_kernel<<<T, 256, 0, stream_>>>(
-                d_idx_scores_, d_idx_topk_, d_idx_topk_len_, d_kv_pos_ptr, opts_.max_seq_len, cfg_.dsa.topk, T);
         } else {
             if (skip_idx_q) {
                 dsa_indexer_pack_k_only_kernel<<<T, 32, 0, stream_>>>(
@@ -7561,19 +7718,36 @@ void NemoChonkEngine::run_dsa(
                 launch_dosa_update_page_bounds_v10(
                     st.idx_k_fp8, st.idx_k_scale, st.dosa_page_minmax, kv_pos, T,
                     /*rebuild_full_page=*/(T >= 16), pt_gpu, stream_);
+                if (dosa_superbox_v11_ && st.dosa_slot_superbox(seq_slot) != nullptr) {
+                    launch_dosa_update_superbox_bounds_v11(
+                        st.dosa_page_minmax, st.dosa_slot_superbox(seq_slot),
+                        kv_pos, T, kv_pos + T, pt_gpu, stream_);
+                }
             }
             const int max_pos_end_all = kv_pos + T;
             if (opts_.dosa_v10 && st.dosa_page_minmax != nullptr && d_dosa_page_ub_ != nullptr &&
                 max_pos_end_all > 16384 && T <= 16) {
-                launch_dosa_exact_topk2048_48sm_v10(
-                    d_idx_q_fp8_, d_idx_w_tilde_, st.idx_k_fp8, st.idx_k_scale,
-                    st.dosa_page_minmax,
-                    d_dosa_page_ub_, d_dosa_page_order_, d_dosa_surv_pages_,
-                    d_dosa_cand_keys_, d_dosa_cand_idx_,
-                    static_cast<DosaMultiCtaStateV10*>(d_dosa_state_),
-                    d_idx_topk_, d_idx_topk_len_,
-                    kv_pos, max_pages_per_seq_, dosa_max_cands_stride_,
-                    cfg_.dsa.topk, T, pt_gpu, nullptr, stream_);
+                if (dosa_superbox_v11_ && st.dosa_slot_superbox(seq_slot) != nullptr) {
+                    launch_dosa_superbox_topk2048_48sm_v11(
+                        d_idx_q_fp8_, d_idx_w_tilde_, st.idx_k_fp8, st.idx_k_scale,
+                        st.dosa_page_minmax, st.dosa_slot_superbox(seq_slot),
+                        d_dosa_page_ub_, d_dosa_page_order_, d_dosa_surv_pages_,
+                        d_dosa_cand_keys_, d_dosa_cand_idx_,
+                        static_cast<DosaMultiCtaStateV10*>(d_dosa_state_),
+                        d_idx_topk_, d_idx_topk_len_,
+                        kv_pos, nullptr, max_pages_per_seq_, dosa_max_cands_stride_,
+                        cfg_.dsa.topk, dosa_min_seq_v11_, T, pt_gpu, nullptr, stream_);
+                } else {
+                    launch_dosa_exact_topk2048_48sm_v10(
+                        d_idx_q_fp8_, d_idx_w_tilde_, st.idx_k_fp8, st.idx_k_scale,
+                        st.dosa_page_minmax,
+                        d_dosa_page_ub_, d_dosa_page_order_, d_dosa_surv_pages_,
+                        d_dosa_cand_keys_, d_dosa_cand_idx_,
+                        static_cast<DosaMultiCtaStateV10*>(d_dosa_state_),
+                        d_idx_topk_, d_idx_topk_len_,
+                        kv_pos, max_pages_per_seq_, dosa_max_cands_stride_,
+                        cfg_.dsa.topk, T, pt_gpu, nullptr, stream_);
+                }
             } else {
                 static const int v106_idx_tile2 = []() {
                     const char* e = std::getenv("SPARK_V106_IDX_TILE");
@@ -7685,6 +7859,11 @@ void NemoChonkEngine::run_dsa_prefill_attn_on_stream(
         launch_dosa_update_page_bounds_v10(
             st.idx_k_fp8, st.idx_k_scale, st.dosa_page_minmax, kv_pos, T,
             /*rebuild_full_page=*/true, pt_gpu, s);
+        if (dosa_superbox_v11_ && st.dosa_slot_superbox(seq_slot) != nullptr) {
+            launch_dosa_update_superbox_bounds_v11(
+                st.dosa_page_minmax, st.dosa_slot_superbox(seq_slot),
+                kv_pos, T, kv_pos + T, pt_gpu, s);
+        }
     }
     if (identity_paged) {
         const int T_dense  = std::min(T, std::max(0, cfg_.dsa.topk - kv_pos));
@@ -7787,6 +7966,11 @@ void NemoChonkEngine::run_dsa_tree(
     if (opts_.dosa_v10 && st.dosa_page_minmax != nullptr) {
         dosa_update_page_bounds_dpos_v10_kernel<<<2, 128, 0, stream_>>>(
             st.idx_k_fp8, st.idx_k_scale, st.dosa_page_minmax, d_kv_pos_ptr, T, pt_gpu);
+        if (dosa_superbox_v11_ && st.dosa_slot_superbox(seq_slot) != nullptr) {
+            launch_dosa_update_superbox_bounds_dpos_v11(
+                st.dosa_page_minmax, st.dosa_slot_superbox(seq_slot),
+                d_kv_pos_ptr, T, pt_gpu, stream_);
+        }
     }
     dsa_indexer_score_tree_dpos_kernel<<<dim3(128, T), 128, 0, stream_>>>(
         d_idx_q_fp8_, d_idx_w_tilde_, st.idx_k_fp8, st.idx_k_scale,
@@ -7871,21 +8055,187 @@ void NemoChonkEngine::run_dsa_tree_devmask(
     if (opts_.dosa_v10 && st.dosa_page_minmax != nullptr) {
         dosa_update_page_bounds_dpos_v10_kernel<<<2, 128, 0, stream_>>>(
             st.idx_k_fp8, st.idx_k_scale, st.dosa_page_minmax, d_kv_pos_ptr, T, pt_gpu);
+        if (dosa_superbox_v11_ && st.dosa_slot_superbox(seq_slot) != nullptr) {
+            launch_dosa_update_superbox_bounds_dpos_v11(
+                st.dosa_page_minmax, st.dosa_slot_superbox(seq_slot),
+                d_kv_pos_ptr, T, pt_gpu, stream_);
+        }
     }
 
     const bool use_splitk_mqa = opts_.use_dsa_v8 && st.fp8_kv && T <= 64;
-    CHONK_CUDA_CHECK(launch_dsa_tree_mqa_devmask(
-        st.fp8_kv,
-        d_idx_q_fp8_, d_idx_w_tilde_, st.idx_k_fp8, st.idx_k_scale,
-        d_idx_scores_, d_idx_topk_, d_idx_topk_len_,
-        use_splitk_mqa ? nullptr : d_dsa_q_, st.kv_fp8, st.k_bf16, st.v_bf16,
-        use_splitk_mqa ? nullptr : d_dsa_o_,
-        d_kv_pos_ptr, d_packed_anc_masks,
-        opts_.max_seq_len, cfg_.dsa.topk, T, pt_gpu, stream_));
-    if (use_splitk_mqa) {
-        launch_dsa_splitk_mqa(
-            d_dsa_q_, st.kv_fp8, pt_gpu, nullptr, d_idx_topk_, d_idx_topk_len_,
-            d_dsa_o_, T, max_pages_per_seq_, cfg_.dsa.topk, 0, stream_);
+    if (opts_.dosa_v10 && dosa_dpos_v11_ && st.dosa_page_minmax != nullptr &&
+        d_dosa_page_ub_ != nullptr && T <= 16) {
+        if (dosa_superbox_v11_ && st.dosa_slot_superbox(seq_slot) != nullptr) {
+            launch_dosa_superbox_topk2048_48sm_v11(
+                d_idx_q_fp8_, d_idx_w_tilde_, st.idx_k_fp8, st.idx_k_scale,
+                st.dosa_page_minmax, st.dosa_slot_superbox(seq_slot),
+                d_dosa_page_ub_, d_dosa_page_order_, d_dosa_surv_pages_,
+                d_dosa_cand_keys_, d_dosa_cand_idx_,
+                static_cast<DosaMultiCtaStateV10*>(d_dosa_state_),
+                d_idx_topk_, d_idx_topk_len_,
+                0, d_kv_pos_ptr, max_pages_per_seq_, dosa_max_cands_stride_,
+                cfg_.dsa.topk, dosa_min_seq_v11_, T, pt_gpu, nullptr, stream_,
+                nullptr, d_packed_anc_masks);
+        } else {
+            launch_dosa_exact_topk2048_48sm_dpos_v11(
+                d_idx_q_fp8_, d_idx_w_tilde_, st.idx_k_fp8, st.idx_k_scale,
+                st.dosa_page_minmax,
+                d_dosa_page_ub_, d_dosa_page_order_, d_dosa_surv_pages_,
+                d_dosa_cand_keys_, d_dosa_cand_idx_,
+                static_cast<DosaMultiCtaStateV10*>(d_dosa_state_),
+                d_idx_topk_, d_idx_topk_len_,
+                0, d_kv_pos_ptr, max_pages_per_seq_, dosa_max_cands_stride_,
+                cfg_.dsa.topk, dosa_min_seq_v11_, T, pt_gpu, nullptr, stream_,
+                nullptr, d_packed_anc_masks);
+        }
+        if (use_splitk_mqa) {
+            launch_dsa_splitk_mqa(
+                d_dsa_q_, st.kv_fp8, pt_gpu, nullptr, d_idx_topk_, d_idx_topk_len_,
+                d_dsa_o_, T, max_pages_per_seq_, cfg_.dsa.topk, 0, stream_);
+        } else if (st.fp8_kv) {
+            dsa_sparse_mqa_kernel<true><<<T, 512, 0, stream_>>>(
+                d_dsa_q_, st.kv_fp8, nullptr, nullptr, d_idx_topk_, d_idx_topk_len_, d_dsa_o_, cfg_.dsa.topk, T, pt_gpu);
+        } else {
+            dsa_sparse_mqa_kernel<false><<<T, 512, 0, stream_>>>(
+                d_dsa_q_, nullptr, st.k_bf16, st.v_bf16, d_idx_topk_, d_idx_topk_len_, d_dsa_o_, cfg_.dsa.topk, T, pt_gpu);
+        }
+    } else {
+        CHONK_CUDA_CHECK(launch_dsa_tree_mqa_devmask(
+            st.fp8_kv,
+            d_idx_q_fp8_, d_idx_w_tilde_, st.idx_k_fp8, st.idx_k_scale,
+            d_idx_scores_, d_idx_topk_, d_idx_topk_len_,
+            use_splitk_mqa ? nullptr : d_dsa_q_, st.kv_fp8, st.k_bf16, st.v_bf16,
+            use_splitk_mqa ? nullptr : d_dsa_o_,
+            d_kv_pos_ptr, d_packed_anc_masks,
+            opts_.max_seq_len, cfg_.dsa.topk, T, pt_gpu, stream_));
+        if (use_splitk_mqa) {
+            launch_dsa_splitk_mqa(
+                d_dsa_q_, st.kv_fp8, pt_gpu, nullptr, d_idx_topk_, d_idx_topk_len_,
+                d_dsa_o_, T, max_pages_per_seq_, cfg_.dsa.topk, 0, stream_);
+        }
+    }
+
+    if ((!w.wo.fitq_dense.loaded || T > opts_.fitq_max_m) && T >= 1 && T <= 16 &&
+        w.wo.dtype == WeightDType::FP8 && w.wo.w_fp8 != nullptr && (w.wo.in_dim & 63) == 0) {
+        CHONK_CUDA_CHECK(launch_gdp_wo_fp8_v10<__nv_bfloat16>(
+            w.wo.w_fp8, w.wo.s_ue8m0, d_dsa_o_, out,
+            T, w.wo.out_dim, w.wo.in_dim, false, opts_.enable_pdl, stream_));
+    } else {
+        run_linear(w.wo, d_dsa_o_, out, T);
+    }
+}
+
+void NemoChonkEngine::run_dsa_tree16_devmask(
+    const DsaLayerWeights& w, DsaLayerState& st,
+    const __nv_bfloat16* x_in, __nv_bfloat16* out,
+    int T, int seq_slot, const int32_t* d_kv_pos_ptr, const uint16_t* d_anc_masks_16) {
+
+    const int32_t* pt_gpu = slot_page_table_gpu(seq_slot);
+
+    const bool use_dsa_qkv_idx_fused = (T >= 1 && T <= 16) &&
+        (!w.wqkv.fitq_dense.loaded || T > opts_.fitq_max_m) &&
+        (w.wqkv.dtype == WeightDType::FP8) && (w.wqkv.w_fp8 != nullptr) && ((w.wqkv.in_dim & 63) == 0) &&
+        (w.idx_wk.dtype == WeightDType::BF16) && (w.idx_weights_proj.dtype == WeightDType::BF16);
+    if (use_dsa_qkv_idx_fused) {
+        CHONK_CUDA_CHECK(launch_dsa_wqkv_idx_fused_v10(
+            w.wqkv.w_fp8, w.wqkv.s_ue8m0, w.idx_wk.w_bf16, w.idx_weights_proj.w_bf16,
+            x_in, d_dsa_q_, d_dsa_k_, d_dsa_v_, d_idx_k_raw_, d_idx_w_,
+            T, 4608, cfg_.dim, 4096, 256, 128, 4, opts_.enable_pdl, stream_));
+    } else {
+        run_linear(w.wqkv, x_in, d_dsa_qkv_, T);
+        const size_t total = static_cast<size_t>(T) * 4608;
+        split_dsa_qkv_kernel<<<(total + 255) / 256, 256, 0, stream_>>>(
+            d_dsa_qkv_, d_dsa_q_, d_dsa_k_, d_dsa_v_, T);
+    }
+
+    if (st.fp8_kv) {
+        dsa_kv_write_fp8_dpos_kernel<<<T, 128, 0, stream_>>>(d_dsa_k_, d_dsa_v_, st.kv_fp8, d_kv_pos_ptr, T, pt_gpu);
+    } else {
+        dsa_kv_write_bf16_dpos_kernel<<<T, 256, 0, stream_>>>(d_dsa_k_, d_dsa_v_, st.k_bf16, st.v_bf16, d_kv_pos_ptr, T, pt_gpu);
+    }
+
+    const int ln_tpb = (cfg_.dim == 3072) ? 384 : 256;
+    layernorm_bf16_kernel<<<T, ln_tpb, 0, stream_>>>(x_in, w.idx_q_norm_w, w.idx_q_norm_b, d_idx_qin_, cfg_.dim, cfg_.dsa.norm_eps, T);
+    if (T >= 1 && T <= 16 && w.idx_wq_b.dtype == WeightDType::FP8 && (w.idx_wq_b.in_dim & 63) == 0) {
+        CHONK_CUDA_CHECK(launch_gdp_wo_fp8_v10<__nv_bfloat16>(
+            w.idx_wq_b.w_fp8, w.idx_wq_b.s_ue8m0, d_idx_qin_, d_idx_q_,
+            T, w.idx_wq_b.out_dim, w.idx_wq_b.in_dim, false, opts_.enable_pdl, stream_));
+    } else {
+        run_linear(w.idx_wq_b, d_idx_qin_, d_idx_q_, T);
+    }
+    if (!use_dsa_qkv_idx_fused) {
+        run_linear(w.idx_wk, x_in, d_idx_k_raw_, T);
+    }
+    layernorm_bf16_kernel<<<T, 128, 0, stream_>>>(d_idx_k_raw_, w.idx_k_norm_w, w.idx_k_norm_b, d_idx_k_, 128, cfg_.dsa.norm_eps, T);
+    if (!use_dsa_qkv_idx_fused) {
+        run_linear(w.idx_weights_proj, x_in, d_idx_w_, T);
+    }
+
+    dsa_indexer_pack_qk_dpos_kernel<<<T, 160, 0, stream_>>>(
+        d_idx_q_, d_idx_k_, d_idx_w_,
+        d_idx_q_fp8_, d_idx_w_tilde_,
+        st.idx_k_fp8, st.idx_k_scale, d_kv_pos_ptr, T, pt_gpu);
+    if (opts_.dosa_v10 && st.dosa_page_minmax != nullptr) {
+        dosa_update_page_bounds_dpos_v10_kernel<<<2, 128, 0, stream_>>>(
+            st.idx_k_fp8, st.idx_k_scale, st.dosa_page_minmax, d_kv_pos_ptr, T, pt_gpu);
+        if (dosa_superbox_v11_ && st.dosa_slot_superbox(seq_slot) != nullptr) {
+            launch_dosa_update_superbox_bounds_dpos_v11(
+                st.dosa_page_minmax, st.dosa_slot_superbox(seq_slot),
+                d_kv_pos_ptr, T, pt_gpu, stream_);
+        }
+    }
+
+    const bool use_splitk_mqa = opts_.use_dsa_v8 && st.fp8_kv && T <= 64;
+    if (opts_.dosa_v10 && dosa_dpos_v11_ && st.dosa_page_minmax != nullptr &&
+        d_dosa_page_ub_ != nullptr && T <= 16) {
+        if (dosa_superbox_v11_ && st.dosa_slot_superbox(seq_slot) != nullptr) {
+            launch_dosa_superbox_topk2048_48sm_v11(
+                d_idx_q_fp8_, d_idx_w_tilde_, st.idx_k_fp8, st.idx_k_scale,
+                st.dosa_page_minmax, st.dosa_slot_superbox(seq_slot),
+                d_dosa_page_ub_, d_dosa_page_order_, d_dosa_surv_pages_,
+                d_dosa_cand_keys_, d_dosa_cand_idx_,
+                static_cast<DosaMultiCtaStateV10*>(d_dosa_state_),
+                d_idx_topk_, d_idx_topk_len_,
+                0, d_kv_pos_ptr, max_pages_per_seq_, dosa_max_cands_stride_,
+                cfg_.dsa.topk, dosa_min_seq_v11_, T, pt_gpu, nullptr, stream_,
+                d_anc_masks_16, nullptr);
+        } else {
+            launch_dosa_exact_topk2048_48sm_dpos_v11(
+                d_idx_q_fp8_, d_idx_w_tilde_, st.idx_k_fp8, st.idx_k_scale,
+                st.dosa_page_minmax,
+                d_dosa_page_ub_, d_dosa_page_order_, d_dosa_surv_pages_,
+                d_dosa_cand_keys_, d_dosa_cand_idx_,
+                static_cast<DosaMultiCtaStateV10*>(d_dosa_state_),
+                d_idx_topk_, d_idx_topk_len_,
+                0, d_kv_pos_ptr, max_pages_per_seq_, dosa_max_cands_stride_,
+                cfg_.dsa.topk, dosa_min_seq_v11_, T, pt_gpu, nullptr, stream_,
+                d_anc_masks_16, nullptr);
+        }
+        if (use_splitk_mqa) {
+            launch_dsa_splitk_mqa(
+                d_dsa_q_, st.kv_fp8, pt_gpu, nullptr, d_idx_topk_, d_idx_topk_len_,
+                d_dsa_o_, T, max_pages_per_seq_, cfg_.dsa.topk, 0, stream_);
+        } else if (st.fp8_kv) {
+            dsa_sparse_mqa_kernel<true><<<T, 512, 0, stream_>>>(
+                d_dsa_q_, st.kv_fp8, nullptr, nullptr, d_idx_topk_, d_idx_topk_len_, d_dsa_o_, cfg_.dsa.topk, T, pt_gpu);
+        } else {
+            dsa_sparse_mqa_kernel<false><<<T, 512, 0, stream_>>>(
+                d_dsa_q_, nullptr, st.k_bf16, st.v_bf16, d_idx_topk_, d_idx_topk_len_, d_dsa_o_, cfg_.dsa.topk, T, pt_gpu);
+        }
+    } else {
+        CHONK_CUDA_CHECK(launch_dsa_tree16_mqa_devmask(
+            st.fp8_kv,
+            d_idx_q_fp8_, d_idx_w_tilde_, st.idx_k_fp8, st.idx_k_scale,
+            d_idx_scores_, d_idx_topk_, d_idx_topk_len_,
+            use_splitk_mqa ? nullptr : d_dsa_q_, st.kv_fp8, st.k_bf16, st.v_bf16,
+            use_splitk_mqa ? nullptr : d_dsa_o_,
+            d_kv_pos_ptr, d_anc_masks_16,
+            opts_.max_seq_len, cfg_.dsa.topk, T, pt_gpu, stream_));
+        if (use_splitk_mqa) {
+            launch_dsa_splitk_mqa(
+                d_dsa_q_, st.kv_fp8, pt_gpu, nullptr, d_idx_topk_, d_idx_topk_len_,
+                d_dsa_o_, T, max_pages_per_seq_, cfg_.dsa.topk, 0, stream_);
+        }
     }
 
     if ((!w.wo.fitq_dense.loaded || T > opts_.fitq_max_m) && T >= 1 && T <= 16 &&
@@ -10293,6 +10643,217 @@ void NemoChonkEngine::run_trunk_tree_devmask_on_stream(
     }
 }
 
+void NemoChonkEngine::run_trunk_tree16_devmask_on_stream(
+    int seq_slot, const int32_t* d_kv_pos_ptr,
+    int T, const uint64_t* d_packed_parents_u64, const uint16_t* d_anc_masks_16,
+    int max_branches) {
+
+    embedding_to_wide_streams_kernel<<<T, 256, 0, stream_>>>(
+        d_tok_embeddings_, d_token_ids_, d_streams_, cfg_.dim, cfg_.wide_residual.num_residuals, T);
+
+    int dense_slot = 0;
+    int block40_idx = -1;
+    const bool cap_e3 = ((mtp_w_.has_3tap || eagle3_capture_taps_) && d_eagle3_taps_ != nullptr);
+    const float max_forget = cfg_.wide_residual.max_forget;
+    const int wr_tpb = (cfg_.dim == 3072) ? 384 : 256;
+    const bool do_dual_stream = opts_.dual_stream_moe && (T <= 64) &&
+                                (gdp_stream_ != nullptr) && (ev_moe_fork_ != nullptr) && (ev_moe_join_ != nullptr);
+    bool next_preread = false;
+    bool final_preread = false;
+    auto maybe_tap_e3_dm16 = [&](int b40, int ckpt_idx) {
+        if (dflash_capture_taps_ && d_dflash_taps_ && T <= dflash_tap_cap_) {
+            for (int s = 0; s < 4; ++s) {
+                const bool hit = dflash_w_.tap_by_ckpt_idx
+                    ? (dflash_w_.tap_layers[s] == ckpt_idx)
+                    : (dflash_w_.tap_layers[s] + 1 == b40);
+                if (hit) {
+                    launch_dflash_pack_tap_ring_bf16(
+                        d_normed_, d_dflash_taps_, T, cfg_.dim, 5, s, 0, nullptr, 0, stream_);
+                    break;
+                }
+            }
+        }
+        if (!cap_e3) return;
+        if (b40 == kEagle3Taps[0] + 1) {
+            eagle3_pack_tap_unit_rmsnorm_bf16_kernel<<<T, 256, 0, stream_>>>(
+                d_normed_, d_eagle3_taps_, T, cfg_.dim, 0, cfg_.norm_eps);
+        } else if (b40 == kEagle3Taps[1] + 1) {
+            eagle3_pack_tap_unit_rmsnorm_bf16_kernel<<<T, 256, 0, stream_>>>(
+                d_normed_, d_eagle3_taps_, T, cfg_.dim, 1, cfg_.norm_eps);
+        }
+    };
+
+    auto emit_block_write_and_next_read = [&](const __nv_bfloat16* update, const __nv_bfloat16* extra_update,
+                                              const WideResConnWeights& wconn, size_t bi) {
+        if (bi + 1 < cfg_.blocks.size()) {
+            const auto& nb = cfg_.blocks[bi + 1];
+            switch (nb.kind) {
+                case BlockKind::GDP: {
+                    const auto& ngw = gdp_w_[nb.gdp_slot];
+                    launch_wide_residual_write_and_read_bf16(
+                        d_streams_, update, extra_update, wconn.write_logit, wconn.retention_logit, max_forget,
+                        ngw.conn.read_logit, ngw.attention_norm, d_normed_, cfg_.dim, cfg_.norm_eps, T, stream_, opts_.enable_pdl);
+                    next_preread = true;
+                    return;
+                }
+                case BlockKind::DENSE_MLP: {
+                    const auto& ndf = dense_w_[dense_slot];
+                    launch_wide_residual_write_and_read_bf16(
+                        d_streams_, update, extra_update, wconn.write_logit, wconn.retention_logit, max_forget,
+                        ndf.conn.read_logit, ndf.ffn_norm, d_normed_, cfg_.dim, cfg_.norm_eps, T, stream_, opts_.enable_pdl);
+                    next_preread = true;
+                    return;
+                }
+                case BlockKind::SHORTCUT_MOE_DSA: {
+                    const auto& ndw = dsa_w_[nb.dsa_slot];
+                    const auto& nmw = moe_w_[nb.moe_slot];
+                    launch_wide_residual_write_and_dual_read_bf16(
+                        d_streams_, update, extra_update, wconn.write_logit, wconn.retention_logit, max_forget,
+                        nmw.shortcut_read_logit, nmw.shortcut_pre_norm, d_sc_normed_,
+                        ndw.conn.read_logit, ndw.attention_norm, d_normed_, cfg_.dim, cfg_.norm_eps, T, stream_, opts_.enable_pdl);
+                    next_preread = true;
+                    return;
+                }
+                case BlockKind::SHORTCUT_MOE_GDP: {
+                    const auto& ngw = gdp_w_[nb.gdp_slot];
+                    const auto& nmw = moe_w_[nb.moe_slot];
+                    launch_wide_residual_write_and_dual_read_bf16(
+                        d_streams_, update, extra_update, wconn.write_logit, wconn.retention_logit, max_forget,
+                        nmw.shortcut_read_logit, nmw.shortcut_pre_norm, d_sc_normed_,
+                        ngw.conn.read_logit, ngw.attention_norm, d_normed_, cfg_.dim, cfg_.norm_eps, T, stream_, opts_.enable_pdl);
+                    next_preread = true;
+                    return;
+                }
+                default: break;
+            }
+        } else {
+            launch_wide_residual_write_and_read_bf16(
+                d_streams_, update, extra_update, wconn.write_logit, wconn.retention_logit, max_forget,
+                d_readout_logit_, d_final_norm_, d_final_hidden_, cfg_.dim, cfg_.norm_eps, T, stream_, opts_.enable_pdl);
+            next_preread = false;
+            final_preread = true;
+            return;
+        }
+        wide_residual_write_bf16_kernel<<<T, wr_tpb, 0, stream_>>>(
+            d_streams_, update, extra_update, wconn.write_logit, wconn.retention_logit, max_forget, cfg_.dim, T);
+        next_preread = false;
+    };
+
+    for (size_t bi = 0; bi < cfg_.blocks.size(); ++bi) {
+        const auto& b = cfg_.blocks[bi];
+        switch (b.kind) {
+            case BlockKind::GDP: {
+                ++block40_idx;
+                const auto& gw = gdp_w_[b.gdp_slot];
+                if (!next_preread) {
+                    wide_residual_read_rmsnorm_kernel<<<T, wr_tpb, 0, stream_>>>(
+                        d_streams_, gw.conn.read_logit, gw.attention_norm, d_normed_, cfg_.dim, cfg_.norm_eps, T);
+                }
+                next_preread = false;
+                maybe_tap_e3_dm16(block40_idx, b.ckpt_layer_idx);
+                run_gdp_tree16_devmask(b.gdp_slot, seq_slot, d_normed_, d_mix_out_, T, d_packed_parents_u64, max_branches);
+                emit_block_write_and_next_read(d_mix_out_, nullptr, gw.conn, bi);
+                break;
+            }
+            case BlockKind::DENSE_MLP: {
+                const auto& df = dense_w_[dense_slot++];
+                if (!next_preread) {
+                    wide_residual_read_rmsnorm_kernel<<<T, wr_tpb, 0, stream_>>>(
+                        d_streams_, df.conn.read_logit, df.ffn_norm, d_normed_, cfg_.dim, cfg_.norm_eps, T);
+                }
+                next_preread = false;
+                run_ffn_pair(df.w1, df.w2, d_normed_, d_ffn_mid_, d_ffn_out_, T);
+                emit_block_write_and_next_read(d_ffn_out_, nullptr, df.conn, bi);
+                break;
+            }
+            case BlockKind::SHORTCUT_MOE_DSA: {
+                ++block40_idx;
+                const auto& dw = dsa_w_[b.dsa_slot];
+                const auto& mw = moe_w_[b.moe_slot];
+                if (!next_preread) {
+                    wide_residual_dual_read_rmsnorm_kernel<<<T, wr_tpb, 0, stream_>>>(
+                        d_streams_,
+                        mw.shortcut_read_logit, mw.shortcut_pre_norm, d_sc_normed_,
+                        dw.conn.read_logit, dw.attention_norm, d_normed_,
+                        cfg_.dim, cfg_.norm_eps, T);
+                }
+                next_preread = false;
+                maybe_tap_e3_dm16(block40_idx, b.ckpt_layer_idx);
+                if (do_dual_stream) {
+                    CHONK_CUDA_CHECK(cudaEventRecord(ev_moe_fork_, stream_));
+                    CHONK_CUDA_CHECK(cudaStreamWaitEvent(gdp_stream_, ev_moe_fork_, 0));
+                    run_moe(mw, d_sc_normed_, nullptr, d_routed_out_, nullptr, T, b.moe_slot, gdp_stream_);
+                    CHONK_CUDA_CHECK(cudaEventRecord(ev_moe_join_, gdp_stream_));
+
+                    run_dsa_tree16_devmask(dw, dsa_state_[b.dsa_slot], d_normed_, d_mix_out_, T, seq_slot, d_kv_pos_ptr, d_anc_masks_16);
+                    launch_wide_residual_write_and_read_bf16(
+                        d_streams_, d_mix_out_, nullptr, dw.conn.write_logit, dw.conn.retention_logit, max_forget,
+                        mw.ffn_conn.read_logit, mw.ffn_norm, d_normed_, cfg_.dim, cfg_.norm_eps, T, stream_, opts_.enable_pdl);
+                    run_ffn_pair(mw.shared_w1, mw.shared_w2, d_normed_, d_ffn_mid_, d_ffn_out_, T);
+                    CHONK_CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_moe_join_, 0));
+                } else {
+                    run_dsa_tree16_devmask(dw, dsa_state_[b.dsa_slot], d_normed_, d_mix_out_, T, seq_slot, d_kv_pos_ptr, d_anc_masks_16);
+                    launch_wide_residual_write_and_read_bf16(
+                        d_streams_, d_mix_out_, nullptr, dw.conn.write_logit, dw.conn.retention_logit, max_forget,
+                        mw.ffn_conn.read_logit, mw.ffn_norm, d_normed_, cfg_.dim, cfg_.norm_eps, T, stream_, opts_.enable_pdl);
+                    run_moe(mw, d_sc_normed_, d_normed_, d_routed_out_, d_ffn_out_, T, b.moe_slot);
+                }
+                emit_block_write_and_next_read(d_routed_out_, d_ffn_out_, mw.ffn_conn, bi);
+                break;
+            }
+            case BlockKind::SHORTCUT_MOE_GDP: {
+                ++block40_idx;
+                const auto& gw = gdp_w_[b.gdp_slot];
+                const auto& mw = moe_w_[b.moe_slot];
+                if (!next_preread) {
+                    wide_residual_dual_read_rmsnorm_kernel<<<T, wr_tpb, 0, stream_>>>(
+                        d_streams_,
+                        mw.shortcut_read_logit, mw.shortcut_pre_norm, d_sc_normed_,
+                        gw.conn.read_logit, gw.attention_norm, d_normed_,
+                        cfg_.dim, cfg_.norm_eps, T);
+                }
+                next_preread = false;
+                maybe_tap_e3_dm16(block40_idx, b.ckpt_layer_idx);
+                if (do_dual_stream) {
+                    CHONK_CUDA_CHECK(cudaEventRecord(ev_moe_fork_, stream_));
+                    CHONK_CUDA_CHECK(cudaStreamWaitEvent(gdp_stream_, ev_moe_fork_, 0));
+                    run_moe(mw, d_sc_normed_, nullptr, d_routed_out_, nullptr, T, b.moe_slot, gdp_stream_);
+                    CHONK_CUDA_CHECK(cudaEventRecord(ev_moe_join_, gdp_stream_));
+
+                    run_gdp_tree16_devmask(b.gdp_slot, seq_slot, d_normed_, d_mix_out_, T, d_packed_parents_u64, max_branches);
+                    launch_wide_residual_write_and_read_bf16(
+                        d_streams_, d_mix_out_, nullptr, gw.conn.write_logit, gw.conn.retention_logit, max_forget,
+                        mw.ffn_conn.read_logit, mw.ffn_norm, d_normed_, cfg_.dim, cfg_.norm_eps, T, stream_, opts_.enable_pdl);
+                    run_ffn_pair(mw.shared_w1, mw.shared_w2, d_normed_, d_ffn_mid_, d_ffn_out_, T);
+                    CHONK_CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_moe_join_, 0));
+                } else {
+                    run_gdp_tree16_devmask(b.gdp_slot, seq_slot, d_normed_, d_mix_out_, T, d_packed_parents_u64, max_branches);
+                    launch_wide_residual_write_and_read_bf16(
+                        d_streams_, d_mix_out_, nullptr, gw.conn.write_logit, gw.conn.retention_logit, max_forget,
+                        mw.ffn_conn.read_logit, mw.ffn_norm, d_normed_, cfg_.dim, cfg_.norm_eps, T, stream_, opts_.enable_pdl);
+                    run_moe(mw, d_sc_normed_, d_normed_, d_routed_out_, d_ffn_out_, T, b.moe_slot);
+                }
+                emit_block_write_and_next_read(d_routed_out_, d_ffn_out_, mw.ffn_conn, bi);
+                break;
+            }
+            default: break;
+        }
+    }
+
+    if (!final_preread) {
+        wide_residual_read_rmsnorm_kernel<<<T, wr_tpb, 0, stream_>>>(
+            d_streams_, d_readout_logit_, d_final_norm_, d_final_hidden_, cfg_.dim, cfg_.norm_eps, T);
+    }
+    if (dflash_capture_taps_ && d_dflash_taps_ && T <= dflash_tap_cap_) {
+        launch_dflash_pack_tap_ring_bf16(
+            d_final_hidden_, d_dflash_taps_, T, cfg_.dim, 5, 4, 0, nullptr, 0, stream_);
+    }
+    if (cap_e3) {
+        launch_dflash_pack_tap_ring_bf16(
+            d_final_hidden_, d_eagle3_taps_, T, cfg_.dim, 3, 2, 0, nullptr, 0, stream_);
+    }
+}
+
 void NemoChonkEngine::run_trunk_body_batch_on_stream(int B, int T_per_seq, bool save_gdp_verify_ckpts) {
     const int M = B * T_per_seq;
     embedding_to_wide_streams_kernel<<<M, 256, 0, stream_>>>(
@@ -10970,6 +11531,11 @@ void NemoChonkEngine::run_trunk_packed_prefill_on_stream(
                 launch_dosa_update_page_bounds_v10(
                     st.idx_k_fp8, st.idx_k_scale, st.dosa_page_minmax, 0, L,
                     /*rebuild_full_page=*/true, pt_gpu, stream_);
+                if (dosa_superbox_v11_ && st.dosa_slot_superbox(s) != nullptr) {
+                    launch_dosa_update_superbox_bounds_v11(
+                        st.dosa_page_minmax, st.dosa_slot_superbox(s),
+                        0, L, L, pt_gpu, stream_);
+                }
             }
             // All packed prompts have L <= 1024 <= topk(2048) -> exact dense causal attention!
             dsa_indexer_select_topk_kernel<<<L, 256, 0, stream_>>>(
@@ -13766,6 +14332,12 @@ void NemoChonkEngine::free_dflash2() {
     f(d_dflash_anchor_tok_); f(d_dflash_ctx_len_dev_);
     f(d_dflash_x_h_);
     if (d_dflash_sample_params_) { cudaFree(d_dflash_sample_params_); d_dflash_sample_params_ = nullptr; }
+    if (d_dflash_tree_slot_meta_) { cudaFree(d_dflash_tree_slot_meta_); d_dflash_tree_slot_meta_ = nullptr; }
+    if (d_dflash_tree_build_meta_) { cudaFree(d_dflash_tree_build_meta_); d_dflash_tree_build_meta_ = nullptr; }
+    f(d_dflash_tree_packed_parents_);
+    f(d_dflash_tree_anc_masks_16_);
+    f(d_dflash_tree_node_parents_);
+    f(d_dflash_tree_eagle_d0_);
     dflash_cache_slot_ = -1;
     dflash_cache_ctx_len_ = 0;
     dflash_max_ctx_ = 0;
@@ -13981,6 +14553,12 @@ void NemoChonkEngine::load_dflash2(const std::string& dir) {
     d_dflash_ctx_len_dev_ = static_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
     d_dflash_x_h_         = static_cast<__half*>(gpu_alloc(16ULL * 15360ULL * sizeof(__half)));
     CHONK_CUDA_CHECK(cudaMalloc(&d_dflash_sample_params_, sizeof(DFlashSampleParamsGpu)));
+    CHONK_CUDA_CHECK(cudaMalloc(&d_dflash_tree_slot_meta_, 4ULL * sizeof(DFlashTreeSlotMeta)));
+    CHONK_CUDA_CHECK(cudaMalloc(&d_dflash_tree_build_meta_, sizeof(DFlashTreeBuildMeta)));
+    d_dflash_tree_packed_parents_ = static_cast<uint64_t*>(gpu_alloc(sizeof(uint64_t)));
+    d_dflash_tree_anc_masks_16_   = static_cast<uint16_t*>(gpu_alloc(16ULL * sizeof(uint16_t)));
+    d_dflash_tree_node_parents_   = static_cast<int8_t*>(gpu_alloc(16ULL * sizeof(int8_t)));
+    d_dflash_tree_eagle_d0_       = static_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
 
     dflash_w_.loaded = true;
     dflash_cache_slot_ = -1;
@@ -14435,6 +15013,281 @@ void NemoChonkEngine::step_dflash_fused_c1(
     CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
     dflash_cache_ctx_len_ = kv_pos;
     slot_seq_len_[slot] = kv_pos + B;
+    if (slot == 0) seq_len_ = slot_seq_len_[0];
+}
+
+void NemoChonkEngine::step_dflash_tree_fused_c1(
+    int slot,
+    int32_t anchor_tok,
+    int kv_pos,
+    int T_sync_prev,
+    int block_size,
+    float temperature,
+    uint64_t rng_seed,
+    bool allow_shortlist,
+    float margin_thresh,
+    float prob_thresh,
+    int max_forks,
+    bool use_eagle_alt,
+    const int32_t* eagle_sync_toks_opt,
+    int eagle_n_sync,
+    int eagle_mtp_pos,
+    int32_t* out_verify_toks,
+    int32_t* out_target_toks,
+    int8_t* out_node_parents,
+    int* out_b_main_opt,
+    int* out_n_forks_opt,
+    int32_t* out_df_cand_ids_opt,
+    float* out_df_cand_probs_opt,
+    int32_t* out_t_cand_ids_opt,
+    float* out_t_cand_vals_opt) {
+
+    const int B = std::max(2, std::min(16, std::min(kMaxVerifySlots, block_size)));
+    const int T_sync = std::max(0, std::min(16, T_sync_prev));
+    const int M = B - 1;
+    const int D = dflash_w_.dim;
+    const int I = dflash_w_.inter_dim;
+    const int V = cfg_.vocab_size;
+
+    const int ingest_pos = kv_pos - T_sync;
+    if (!dflash_w_.loaded || slot < 0 || slot >= 4 || dflash_cache_slot_ != slot ||
+        dflash_cache_ctx_len_ != ingest_pos || kv_pos >= dflash_max_ctx_) {
+        throw std::runtime_error("step_dflash_tree_fused_c1 called when DFlash2 slot cache is not aligned");
+    }
+
+    const bool run_eagle = use_eagle_alt && mtp_w_.loaded && eagle_sync_toks_opt != nullptr &&
+                           eagle_n_sync >= 1 && eagle_n_sync <= kMaxVerifySlots &&
+                           eagle_mtp_pos >= 0 && (eagle_mtp_pos + eagle_n_sync < opts_.max_seq_len);
+
+    if (run_eagle) {
+        ensure_slot_pages_dual(slot, kv_pos, kv_pos + B, eagle_mtp_pos, eagle_mtp_pos + eagle_n_sync);
+    } else {
+        ensure_slot_pages(slot, kv_pos, kv_pos + B);
+    }
+    ensure_hidden_capacity(std::max(B, run_eagle ? eagle_n_sync : 1));
+    ensure_scratch(std::max({B, T_sync, run_eagle ? eagle_n_sync : 1}));
+
+    // 1. Async Tap Ingest from previous round's accepted tokens (zero host sync!)
+    if (T_sync > 0) {
+        dflash_ingest_taps_on_stream(d_dflash_taps_, T_sync, ingest_pos, nullptr);
+    }
+
+    // 1b. Optional Parallel EAGLE-3 d0 Alt-Arm (runs async on stream_ right before captured graph!)
+    if (run_eagle) {
+        const int v_mtp_scan = mtp_w2_scan_rows(allow_shortlist, slot);
+        sync_slot_oov_to_device(slot, v_mtp_scan);
+        CHONK_CUDA_CHECK(cudaMemcpyAsync(
+            d_mtp_sync_toks_, eagle_sync_toks_opt,
+            static_cast<size_t>(eagle_n_sync) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        CHONK_CUDA_CHECK(cudaMemcpyAsync(d_mtp_pos_, &eagle_mtp_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        copy_i32_n_kernel<<<1, 32, 0, stream_>>>(d_mtp_sync_toks_, d_token_ids_, eagle_n_sync);
+        run_mtp_body_on_stream(
+            d_slot_verify_hidden_ + static_cast<size_t>(slot) * kMaxVerifySlots * D,
+            eagle_n_sync, 0, slot, d_mtp_pos_, nullptr, mtp_w_.has_3tap,
+            mtp_w_.has_3tap ? (d_slot_verify_taps_ + static_cast<size_t>(slot) * kMaxVerifySlots * 3 * D) : nullptr);
+        emit_draft_head_argmax_on_stream(
+            d_mtp_h_out_ + static_cast<size_t>(eagle_n_sync - 1) * D, false, allow_shortlist, slot);
+        unpack_best_to_tok_kernel<<<1, 1, 0, stream_>>>(d_cs_best_, d_dflash_tree_eagle_d0_, V);
+    }
+
+    CHONK_CUDA_CHECK(cudaMemcpyAsync(d_dflash_anchor_tok_, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    CHONK_CUDA_CHECK(cudaMemcpyAsync(d_dflash_ctx_len_dev_, &kv_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    CHONK_CUDA_CHECK(cudaMemcpyAsync(d_kv_pos_, &kv_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    DFlashSampleParamsGpu sp_h{rng_seed, temperature, 0u};
+    CHONK_CUDA_CHECK(cudaMemcpyAsync(d_dflash_sample_params_, &sp_h, sizeof(DFlashSampleParamsGpu), cudaMemcpyHostToDevice, stream_));
+
+    const bool need_sample = (out_t_cand_ids_opt != nullptr && out_t_cand_vals_opt != nullptr);
+    const bool use_shortlist_lm = (d_draft_w2_w_ != nullptr && w_lm_head_.dtype == WeightDType::FP8 && opts_.fast_lm_head);
+    const bool fast_lm = can_use_fast_trunk_lm_head(B, allow_shortlist);
+    const int Vd_df = mtp_w2_scan_rows(allow_shortlist, slot);
+    const bool lat_tier = (allow_shortlist && slot_use_latin_tier_[slot]);
+    const bool b1_tier  = (allow_shortlist && slot_use_band1_tier_[slot]);
+    const int eff_forks = std::max(0, std::min(4, max_forks));
+    const int key = (slot << 9) | (eff_forks << 6) | (allow_shortlist ? 1 : 0) | (use_shortlist_lm ? 2 : 0) |
+                    (fast_lm ? 4 : 0) | (lat_tier ? 8 : 0) | (b1_tier ? 16 : 0) | (need_sample ? 32 : 0);
+
+    auto emit_tree_dflash_body = [&]() {
+        // 2. Init noise block [anchor_tok, mask, mask, ...] on GPU + embed
+        launch_dflash_init_block_ids(d_dflash_block_ids_, d_dflash_anchor_tok_, dflash_w_.mask_token_id, B, stream_);
+        embedding_lookup_bf16_kernel<<<B, 256, 0, stream_>>>(d_tok_embeddings_, d_dflash_block_ids_, d_dflash_h_, D, B);
+
+        // 3. 5L Blackwell NVFP4 DFlash2 forward (SINGLE pass, ZERO extra DFlash2 latency!)
+        for (int l = 0; l < dflash_w_.num_layers; ++l) {
+            const auto& lw = dflash_w_.layers[l];
+            const int ring = lw.window;
+            const int cap  = (lw.window > 0) ? lw.window : dflash_max_ctx_;
+
+            dflash_rmsnorm_bf16_kernel<<<B, 256, 0, stream_>>>(
+                d_dflash_h_, lw.input_layernorm, d_dflash_xn_, B, D, dflash_w_.rms_eps);
+            run_linear(lw.attn_conv_proj, d_dflash_xn_, d_dflash_dyn_, B, false);
+            launch_dflash_grouped_dynamic_conv_vec8_bf16(
+                d_dflash_xn_, d_dflash_dyn_, lw.attn_conv_base, d_dflash_xc_,
+                B, D, dflash_w_.conv_kernel, dflash_w_.conv_group, 0, stream_);
+
+            run_linear(lw.wqkv, d_dflash_xc_, d_dflash_qkv_, B, false);
+            dflash_noise_qkv_norm_rope_kernel<<<dim3(dflash_w_.n_q_heads + dflash_w_.n_kv_heads, B), 128, 0, stream_>>>(
+                d_dflash_qkv_, lw.q_norm, lw.k_norm, d_dflash_q_, d_dflash_kn_, d_dflash_vn_,
+                B, dflash_w_.n_q_heads, dflash_w_.n_kv_heads, dflash_w_.head_dim,
+                0, d_dflash_ctx_len_dev_, lw.use_rope ? 1 : 0, dflash_w_.rms_eps, dflash_w_.rope_theta, 0);
+
+            launch_dflash_gqa_attn_bf16(
+                d_dflash_q_, d_dflash_k_cache_[l], d_dflash_v_cache_[l], d_dflash_kn_, d_dflash_vn_,
+                d_dflash_ao_, B, dflash_w_.n_q_heads, dflash_w_.n_kv_heads, dflash_w_.head_dim,
+                0, d_dflash_ctx_len_dev_, ring, lw.window, 0, cap, dflash_w_.is_causal ? 1 : 0, stream_);
+
+            run_linear(lw.wo, d_dflash_ao_, d_dflash_xn_, B, false);
+            launch_dflash_grouped_dynamic_conv_add_vec8_bf16(
+                d_dflash_xn_, d_dflash_dyn_, lw.attn_conv_base, d_dflash_h_, d_dflash_xc_,
+                B, D, dflash_w_.conv_kernel, dflash_w_.conv_group, 1, stream_);
+
+            dflash_rmsnorm_bf16_kernel<<<B, 256, 0, stream_>>>(
+                d_dflash_h_, lw.post_attention_layernorm, d_dflash_xn_, B, D, dflash_w_.rms_eps);
+            run_linear(lw.mlp_conv_proj, d_dflash_xn_, d_dflash_dyn_, B, false);
+            launch_dflash_grouped_dynamic_conv_vec8_bf16(
+                d_dflash_xn_, d_dflash_dyn_, lw.mlp_conv_base, d_dflash_xc_,
+                B, D, dflash_w_.conv_kernel, dflash_w_.conv_group, 0, stream_);
+
+            run_linear(lw.wgu, d_dflash_xc_, d_dflash_gu_, B, false);
+            launch_dflash_silu_mul_vec8_bf16(d_dflash_gu_, d_dflash_mid_, B, I, stream_);
+            run_linear(lw.wdown, d_dflash_mid_, d_dflash_xn_, B, false);
+            launch_dflash_grouped_dynamic_conv_add_vec8_bf16(
+                d_dflash_xn_, d_dflash_dyn_, lw.mlp_conv_base, d_dflash_h_, d_dflash_xc_,
+                B, D, dflash_w_.conv_kernel, dflash_w_.conv_group, 1, stream_);
+        }
+
+        // 4. Draft LM head + CandidateSelector exporting Top-1/Top-2/Margin for slots 0..2!
+        const __nv_bfloat16* h_draft = d_dflash_h_ + D;
+        dflash_rmsnorm_bf16_kernel<<<M, 256, 0, stream_>>>(
+            h_draft, dflash_w_.norm, d_dflash_xn_, M, D, dflash_w_.rms_eps);
+        if (use_shortlist_lm && M <= 16) {
+            bf16_to_half_div16_and_gsum64_batch_kernel<<<dim3(D / 64, M), 32, 0, stream_>>>(
+                d_dflash_xn_, d_fp8_x_h_, d_draft_gsum_, M, D);
+            CHONK_CUDA_CHECK(launch_gemm_w2_g64_lm_head_hmma_mod256_v10(
+                d_draft_w2_w_, d_draft_w2_sm_, d_fp8_x_h_, d_draft_gsum_,
+                d_draft_tmp_v1_, d_draft_tmp_i1_, d_draft_tmp_v2_, d_draft_tmp_i2_,
+                M, Vd_df, D, nullptr, 0, stream_, 48));
+            draft_extract_mod256_batch_pass2_nb_kernel<64, 48><<<dim3(1, M), 256, 0, stream_>>>(
+                d_draft_tmp_v1_, d_draft_tmp_i1_, d_draft_tmp_v2_, d_draft_tmp_i2_,
+                d_draft_cands_, d_draft_row_to_vocab_);
+            launch_rescore_candidates_fp8_batch_v9(
+                w_lm_head_.w_fp8, w_lm_head_.s_ue8m0, d_dflash_xn_, d_draft_cands_, nullptr,
+                nullptr, nullptr, M, V, 64, 1, d_sample_vals_, stream_);
+            launch_dflash_extract_top32_from_rescored(
+                d_sample_vals_, d_draft_cands_, d_dflash_top_v_, d_dflash_top_i_, M, 64, stream_);
+        } else {
+            run_linear_f32(w_lm_head_, d_dflash_xn_, d_logits_, M);
+            dflash_topk32_pass1_kernel<<<dim3(32, M), 256, 0, stream_>>>(
+                d_logits_, d_dflash_part_v_, d_dflash_part_i_, M, V);
+            dflash_topk32_pass2_kernel<<<M, 256, 0, stream_>>>(
+                d_dflash_part_v_, d_dflash_part_i_, nullptr, d_dflash_top_v_, d_dflash_top_i_, M);
+        }
+        run_linear(dflash_w_.sel_hidden_proj, d_dflash_xn_, d_dflash_hsel_, M, false);
+        launch_dflash_candidate_selector_params(
+            d_dflash_top_v_, d_dflash_top_i_, d_dflash_hsel_,
+            dflash_w_.sel_pred_cb, dflash_w_.sel_succ_cb,
+            0, d_dflash_block_ids_,
+            d_dflash_out_toks_, d_dflash_probs_,
+            M, dflash_w_.selector_rank,
+            static_cast<const DFlashSampleParamsGpu*>(d_dflash_sample_params_),
+            nullptr, stream_,
+            static_cast<DFlashTreeSlotMeta*>(d_dflash_tree_slot_meta_));
+
+        // 4b. Build 16-Node Verification Tree on GPU -> d_token_ids_[0..B-1], packed_parents, anc_masks_16!
+        launch_dflash_build_tree_v11(
+            d_dflash_anchor_tok_,
+            d_dflash_out_toks_,
+            static_cast<const DFlashTreeSlotMeta*>(d_dflash_tree_slot_meta_),
+            run_eagle ? d_dflash_tree_eagle_d0_ : nullptr,
+            d_token_ids_,
+            d_dflash_tree_packed_parents_,
+            d_dflash_tree_anc_masks_16_,
+            d_dflash_tree_node_parents_,
+            static_cast<DFlashTreeBuildMeta*>(d_dflash_tree_build_meta_),
+            B, margin_thresh, prob_thresh, eff_forks, stream_);
+
+        // 5. Full 40-Block Trunk 16-Node Tree Verify (captures new DFlash2 taps for all B nodes!)
+        dflash_capture_taps_ = true;
+        run_trunk_tree16_devmask_on_stream(
+            slot, d_kv_pos_, B,
+            d_dflash_tree_packed_parents_,
+            d_dflash_tree_anc_masks_16_,
+            /*max_branches=*/3);
+        dflash_capture_taps_ = false;
+
+        // Save verify hidden states (+ EAGLE-3 taps) into slot verify pool!
+        const size_t n_elems = static_cast<size_t>(B) * D;
+        copy_bf16_row_kernel<<<(n_elems + 255) / 256, 256, 0, stream_>>>(
+            d_final_hidden_, d_slot_verify_hidden_ + static_cast<size_t>(slot) * kMaxVerifySlots * D, n_elems);
+        if (mtp_w_.has_3tap && d_eagle3_taps_ != nullptr && d_slot_verify_taps_ != nullptr) {
+            const size_t t_elems = static_cast<size_t>(B) * 3 * D;
+            copy_bf16_row_kernel<<<(t_elems + 255) / 256, 256, 0, stream_>>>(
+                d_eagle3_taps_, d_slot_verify_taps_ + static_cast<size_t>(slot) * kMaxVerifySlots * 3 * D, t_elems);
+        }
+
+        // 6. Exact 262K Trunk LM Head (greedy or Top-512)
+        if (fast_lm && !need_sample) {
+            emit_fast_trunk_lm_head_on_stream(d_final_hidden_, B, allow_shortlist);
+            unpack_best_mn_to_toks_kernel<<<1, 32, 0, stream_>>>(d_cs_best_, d_target_toks_, V, B);
+        } else if (fast_lm) {
+            emit_fast_trunk_lm_head_top512_on_stream(d_final_hidden_, B, allow_shortlist, nullptr, nullptr, 0, 1, 512);
+            unpack_best_mn_to_toks_kernel<<<1, 32, 0, stream_>>>(d_cs_best_, d_target_toks_, V, B);
+        } else {
+            run_linear_f32(w_lm_head_, d_final_hidden_, d_logits_, B);
+            CHONK_CUDA_CHECK(cudaMemsetAsync(d_cs_best_, 0, static_cast<size_t>(B) * sizeof(uint64_t), stream_));
+            for (int i = 0; i < B; ++i) {
+                argmax_f32_kernel<<<256, 256, 0, stream_>>>(d_logits_ + static_cast<size_t>(i) * V, V, d_cs_best_ + i);
+            }
+            unpack_best_mn_to_toks_kernel<<<1, 32, 0, stream_>>>(d_cs_best_, d_target_toks_, V, B);
+            if (need_sample) {
+                sample_extract_mod256_pass1_kernel<<<dim3(32, B), 256, 0, stream_>>>(
+                    d_logits_, d_draft_tmp_v1_, d_draft_tmp_i1_, d_draft_tmp_v2_, d_draft_tmp_i2_, V);
+                sample_extract_mod256_pass2_kernel<<<B, 256, 0, stream_>>>(
+                    d_draft_tmp_v1_, d_draft_tmp_i1_, d_draft_tmp_v2_, d_draft_tmp_i2_, d_draft_cands_, d_sample_vals_);
+            }
+        }
+    };
+
+    const int ea_idx = run_eagle ? 1 : 0;
+    if (!opts_.enable_cuda_graph) {
+        emit_tree_dflash_body();
+    } else {
+        auto& g_ref = g_dflash_tree_fused_[B][ea_idx];
+        auto& k_ref = g_dflash_tree_fused_key_[B][ea_idx];
+        if (g_ref == nullptr || k_ref != key) {
+            if (g_ref) { cudaGraphExecDestroy(g_ref); g_ref = nullptr; }
+            CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            cudaGraph_t graph = nullptr;
+            CHONK_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+            emit_tree_dflash_body();
+            CHONK_CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
+            CHONK_CUDA_CHECK(cudaGraphInstantiate(&g_ref, graph, nullptr, nullptr, 0));
+            cudaGraphDestroy(graph);
+            k_ref = key;
+        }
+        CHONK_CUDA_CHECK(cudaGraphLaunch(g_ref, stream_));
+    }
+
+    DFlashTreeBuildMeta h_bmeta{};
+    CHONK_CUDA_CHECK(cudaMemcpyAsync(out_verify_toks, d_token_ids_, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+    CHONK_CUDA_CHECK(cudaMemcpyAsync(out_target_toks, d_target_toks_, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+    CHONK_CUDA_CHECK(cudaMemcpyAsync(out_node_parents, d_dflash_tree_node_parents_, static_cast<size_t>(B) * sizeof(int8_t), cudaMemcpyDeviceToHost, stream_));
+    if (out_b_main_opt != nullptr || out_n_forks_opt != nullptr) {
+        CHONK_CUDA_CHECK(cudaMemcpyAsync(&h_bmeta, d_dflash_tree_build_meta_, sizeof(DFlashTreeBuildMeta), cudaMemcpyDeviceToHost, stream_));
+    }
+    if (out_df_cand_ids_opt && out_df_cand_probs_opt) {
+        CHONK_CUDA_CHECK(cudaMemcpyAsync(out_df_cand_ids_opt, d_dflash_top_i_, static_cast<size_t>(M) * 32 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+        CHONK_CUDA_CHECK(cudaMemcpyAsync(out_df_cand_probs_opt, d_dflash_probs_, static_cast<size_t>(M) * 32 * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+    }
+    if (need_sample) {
+        CHONK_CUDA_CHECK(cudaMemcpyAsync(out_t_cand_ids_opt, d_draft_cands_, static_cast<size_t>(B) * 512 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+        CHONK_CUDA_CHECK(cudaMemcpyAsync(out_t_cand_vals_opt, d_sample_vals_, static_cast<size_t>(B) * 512 * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+    }
+    CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    if (out_b_main_opt != nullptr) *out_b_main_opt = h_bmeta.B_main;
+    if (out_n_forks_opt != nullptr) *out_n_forks_opt = h_bmeta.n_forks;
+    dflash_cache_ctx_len_ = kv_pos;
+    slot_seq_len_[slot] = kv_pos + B;
+    if (run_eagle) slot_mtp_pos_[slot] = eagle_mtp_pos + eagle_n_sync;
     if (slot == 0) seq_len_ = slot_seq_len_[0];
 }
 
@@ -15309,6 +16162,8 @@ void NemoChonkEngine::free_dflash_v10() {
     f(s.idx_k_fp8);
     f(s.idx_k_scale);
     f(s.dosa_page_minmax);
+    f(s.dosa_superbox_minmax);
+    s.dosa_superbox_stride = 0;
     f(s.k_bf16);
     f(s.v_bf16);
     if (dflash_v10_.dspark_refiner != nullptr) {
@@ -16600,6 +17455,11 @@ void NemoChonkEngine::compact_tree_alt_branch_slot(int slot, int kv_pos, int n_c
             launch_dosa_update_page_bounds_v10(
                 st.idx_k_fp8, st.idx_k_scale, st.dosa_page_minmax,
                 kv_pos + dst_node_idx, n_copy, /*rebuild_full_page=*/true, pt_gpu, stream_);
+            if (dosa_superbox_v11_ && st.dosa_slot_superbox(slot) != nullptr) {
+                launch_dosa_update_superbox_bounds_v11(
+                    st.dosa_page_minmax, st.dosa_slot_superbox(slot),
+                    kv_pos + dst_node_idx, n_copy, kv_pos + dst_node_idx + n_copy, pt_gpu, stream_);
+            }
         }
     }
     const size_t D = static_cast<size_t>(cfg_.dim);
@@ -16616,6 +17476,70 @@ void NemoChonkEngine::compact_tree_alt_branch_slot(int slot, int kv_pos, int n_c
             cudaMemcpyDeviceToDevice, stream_));
     }
     slot_seq_len_[slot] = kv_pos + dst_node_idx + n_copy;
+    if (slot == 0) seq_len_ = slot_seq_len_[0];
+}
+
+void NemoChonkEngine::compact_tree_path_slot(
+    int slot, int kv_pos, int n_emit, uint64_t packed_path, bool compact_dflash_taps) {
+    if (n_emit <= 1 || packed_path == 0ULL) return;
+    if (slot < 0 || slot >= kMaxBatchSlots) throw std::runtime_error("Invalid slot in compact_tree_path_slot");
+    if (n_emit > 16) throw std::runtime_error("compact_tree_path_slot supports n_emit in 1..16");
+
+    int first_diff = -1;
+    for (int i = 1; i < n_emit; ++i) {
+        const int src_i = static_cast<int>((packed_path >> (i * 4)) & 0xFULL);
+        if (src_i < i || src_i >= kMaxVerifySlots) {
+            throw std::runtime_error("Invalid packed_path ordering in compact_tree_path_slot");
+        }
+        if (src_i != i && first_diff < 0) first_diff = i;
+    }
+    if (first_diff < 0) return;
+
+    const int32_t* pt_gpu = slot_page_table_gpu(slot);
+    for (auto& st : dsa_state_) {
+        launch_dsa_kv_compact_path(
+            st.fp8_kv, st.kv_fp8, st.k_bf16, st.v_bf16,
+            st.idx_k_fp8, st.idx_k_scale,
+            kv_pos, n_emit, packed_path, pt_gpu, stream_);
+        if (opts_.dosa_v10 && st.dosa_page_minmax != nullptr) {
+            launch_dosa_update_page_bounds_v10(
+                st.idx_k_fp8, st.idx_k_scale, st.dosa_page_minmax,
+                kv_pos + first_diff, n_emit - first_diff, /*rebuild_full_page=*/true, pt_gpu, stream_);
+            if (dosa_superbox_v11_ && st.dosa_slot_superbox(slot) != nullptr) {
+                launch_dosa_update_superbox_bounds_v11(
+                    st.dosa_page_minmax, st.dosa_slot_superbox(slot),
+                    kv_pos + first_diff, n_emit - first_diff, kv_pos + n_emit, pt_gpu, stream_);
+            }
+        }
+    }
+
+    const size_t D = static_cast<size_t>(cfg_.dim);
+    __nv_bfloat16* hbase = d_slot_verify_hidden_ + static_cast<size_t>(slot) * kMaxVerifySlots * D;
+    __nv_bfloat16* ebase = (mtp_w_.has_3tap && d_slot_verify_taps_ != nullptr)
+        ? (d_slot_verify_taps_ + static_cast<size_t>(slot) * kMaxVerifySlots * 3 * D) : nullptr;
+    __nv_bfloat16* dfbase = (compact_dflash_taps && dflash_w_.loaded && d_dflash_taps_ != nullptr)
+        ? d_dflash_taps_ : nullptr;
+    const size_t df_row_elems = static_cast<size_t>(5) * static_cast<size_t>(dflash_w_.dim);
+
+    // Ascending i guarantees dst (i) < src (path[i]) < future path[j], so copies never overlap!
+    for (int i = first_diff; i < n_emit; ++i) {
+        const int src_i = static_cast<int>((packed_path >> (i * 4)) & 0xFULL);
+        if (src_i == i) continue;
+        CHONK_CUDA_CHECK(cudaMemcpyAsync(
+            hbase + static_cast<size_t>(i) * D, hbase + static_cast<size_t>(src_i) * D,
+            D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
+        if (ebase != nullptr) {
+            CHONK_CUDA_CHECK(cudaMemcpyAsync(
+                ebase + static_cast<size_t>(i) * 3 * D, ebase + static_cast<size_t>(src_i) * 3 * D,
+                3 * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
+        }
+        if (dfbase != nullptr) {
+            CHONK_CUDA_CHECK(cudaMemcpyAsync(
+                dfbase + static_cast<size_t>(i) * df_row_elems, dfbase + static_cast<size_t>(src_i) * df_row_elems,
+                df_row_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
+        }
+    }
+    slot_seq_len_[slot] = kv_pos + n_emit;
     if (slot == 0) seq_len_ = slot_seq_len_[0];
 }
 
