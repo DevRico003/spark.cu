@@ -25,6 +25,7 @@ namespace chonk {
 
 namespace kernels {
 struct Fp8KvRow528;
+struct AffQ4CertState;
 
 #ifndef CHONK_WHT16_NVFP4_WEIGHT_DEFINED
 #define CHONK_WHT16_NVFP4_WEIGHT_DEFINED
@@ -1495,10 +1496,17 @@ private:
     int32_t* d_draft_row_to_vocab_ = nullptr; // [draft_vocab_size_] (null if unpermuted full 262K)
     uint8_t* d_draft_mxfp4_w_ = nullptr;      // [draft_vocab_size_, 1536]
     uint8_t* d_draft_mxfp4_s_ = nullptr;      // [draft_vocab_size_, 96]
-    uint8_t* d_draft_w2_w_ = nullptr;         // [draft_vocab_size_, 768]
-    __half2* d_draft_w2_sm_ = nullptr;        // [draft_vocab_size_, 48]
+    uint8_t* d_draft_w2_w_ = nullptr;         // [draft_vocab_size_, 768] (aliases d_affq4_w_hi2_ when AffQ4 active!)
+    __half2* d_draft_w2_sm_ = nullptr;        // [draft_vocab_size_, 48]  (aliases d_affq4_sm_g64_ when AffQ4 active!)
     uint8_t* d_draft_int4_w_ = nullptr;       // [draft_vocab_size_, 1536]
     __half2* d_draft_int4_sm_ = nullptr;      // [draft_vocab_size_, 96]
+    // Wave 2A (v11): Bijective Dual-Plane 0-ULP Certified AffQ4 LM Head (433.0 MiB total, replaces 240.0 MiB W2 -> +193 MiB net!)
+    uint8_t* d_affq4_w_hi2_ = nullptr;        // [vocab_size, 768]  Plane Hi (192.0 MiB)
+    __half2* d_affq4_sm_g64_ = nullptr;       // [vocab_size, 48]   Plane Hi (48.0 MiB)
+    __half*  d_affq4_rho_hi_ = nullptr;       // [vocab_size]       Plane Hi CS norm (0.5 MiB)
+    uint8_t* d_affq4_w_lo2_ = nullptr;        // [vocab_size, 768]  Plane Lo (192.0 MiB)
+    __half*  d_affq4_rho_4b_ = nullptr;       // [vocab_size]       Plane Lo CS norm (0.5 MiB)
+    bool     affq4_cert_ready_ = false;
 
     // Per-block weights (indexed by block slots)
     std::vector<GdpLayerWeights> gdp_w_;       // 32
@@ -1969,6 +1977,13 @@ private:
     float*   d_draft_rescore_vals_ = nullptr;  // [512]
     int32_t* d_draft_saved_ids_ = nullptr;     // [4 * 512]
     float*   d_draft_saved_probs_ = nullptr;   // [4 * 512]
+    // Wave 2A (v11): Certified AffQ4 LM Head persistent scratch (~4.5 MiB total, 100% CUDA-Graph safe!)
+    kernels::AffQ4CertState* d_affq4_state_ = nullptr;
+    int32_t* d_affq4_hi_surv_ = nullptr;       // [65536] surviving draft row indices from Stage 1
+    float*   d_affq4_hi_surv_y_ = nullptr;     // [65536 * 16] Stage 1 Plane Hi logits
+    int32_t* d_affq4_ovf_ids_ = nullptr;       // [16 * 2048] Stage 2 final overflow vocab IDs
+    float*   d_affq4_ovf_scores_ = nullptr;    // [16 * 2048] Stage 3 exact logits (for T>0 certified top-K)
+    int32_t* d_affq4_seed_cands_ = nullptr;    // [16 * 4] optional top-4 draft seed candidates per verify pos
     int32_t* d_moe_gate_done_cnt_ = nullptr; // [2] pre-zeroed scratch for fused gate+down v2 (stream_ & gdp_stream_)
     void*    spectral_w1_state_ = nullptr;   // opaque SpectralW1EngineState* (28 layers + 2 stream scratches)
     void*    peagle3_engine_ = nullptr;      // opaque chonk::peagle3_v9::PEagle3V9Engine*
@@ -2104,11 +2119,16 @@ private:
                                           const uint32_t* d_packed_parents, const uint64_t* d_packed_anc_masks);
     void emit_fast_trunk_lm_head_on_stream(const __nv_bfloat16* d_h_rows, int M, bool allow_shortlist,
                                            const int32_t* d_bias_tok = nullptr, const float* d_bias_val = nullptr,
-                                           int B = 0, int V_per = 1);
+                                           int B = 0, int V_per = 1,
+                                           const int32_t* d_verify_toks = nullptr,
+                                           const int32_t* d_seed_cands = nullptr,
+                                           bool early_reject_chain = false,
+                                           const uint32_t* d_chain_mode_flag = nullptr);
     void emit_fast_trunk_lm_head_top512_on_stream(
         const __nv_bfloat16* d_h_rows, int M, bool allow_shortlist,
         const int32_t* d_bias_tok, const float* d_bias_val, int B, int V_per,
-        int k_rescore = 512);
+        int k_rescore = 512,
+        float gamma_cut = 0.0f);
     void load_wide_conn(const SafetensorsLoader& st, const std::string& prefix, WideResConnWeights& c);
     void load_gdp_weights(const SafetensorsLoader& st, int ckpt_idx, GdpLayerWeights& w);
     void load_dsa_weights(const SafetensorsLoader& st, const std::string& prefix, bool has_wide_res, DsaLayerWeights& w, const SafetensorsLoader* overlay = nullptr);
@@ -2174,7 +2194,8 @@ private:
     void emit_draft_head_batch_on_stream(const __nv_bfloat16* d_h_rows, int B, bool allow_shortlist);
     bool can_use_fast_trunk_lm_head(int M, bool allow_shortlist) const;
     void emit_draft_head_conf_on_stream(const __nv_bfloat16* d_h_row, bool allow_shortlist,
-                                        int32_t* dst_tok, void* dst_conf, int slot = -1);
+                                        int32_t* dst_tok, void* dst_conf, int slot = -1,
+                                        int32_t* dst_top4 = nullptr);
     void run_trunk_packed_prefill_on_stream(int B, const int* slots, const int* lens, int T_sum,
                                             bool last_token_only_tail);
     void run_moe(const ShortcutMoeWeights& w, const __nv_bfloat16* x_routed, const __nv_bfloat16* x_shared,

@@ -1451,6 +1451,8 @@ void NemoChonkEngine::free_scratch() {
     if (d_draft_conf_) { cudaFree(d_draft_conf_); d_draft_conf_ = nullptr; }
     if (h_draft_conf_pinned_) { cudaFreeHost(h_draft_conf_pinned_); h_draft_conf_pinned_ = nullptr; }
     f(d_draft_rescore_vals_); f(d_draft_saved_ids_); f(d_draft_saved_probs_);
+    if (d_affq4_state_) { cudaFree(d_affq4_state_); d_affq4_state_ = nullptr; }
+    f(d_affq4_hi_surv_); f(d_affq4_hi_surv_y_); f(d_affq4_ovf_ids_); f(d_affq4_ovf_scores_); f(d_affq4_seed_cands_);
     f(d_moe_gate_done_cnt_);
     f(d_morph_mode_); f(d_morph_packed_parents_); f(d_morph_packed_parents_u64_); f(d_morph_packed_anc_masks_); f(d_morph_top4_toks_);
     if (d_morph_top4_out_) { cudaFree(d_morph_top4_out_); d_morph_top4_out_ = nullptr; }
@@ -1509,6 +1511,14 @@ void NemoChonkEngine::free_all() {
     if (d_lm_head_seg_norms_) { cudaFree(d_lm_head_seg_norms_); d_lm_head_seg_norms_ = nullptr; }
     if (d_draft_mxfp4_w_) { cudaFree(d_draft_mxfp4_w_); d_draft_mxfp4_w_ = nullptr; }
     if (d_draft_mxfp4_s_) { cudaFree(d_draft_mxfp4_s_); d_draft_mxfp4_s_ = nullptr; }
+    if (d_draft_w2_w_ && d_draft_w2_w_ == d_affq4_w_hi2_) d_draft_w2_w_ = nullptr;
+    if (d_draft_w2_sm_ && d_draft_w2_sm_ == d_affq4_sm_g64_) d_draft_w2_sm_ = nullptr;
+    if (d_affq4_w_hi2_) { cudaFree(d_affq4_w_hi2_); d_affq4_w_hi2_ = nullptr; }
+    if (d_affq4_sm_g64_) { cudaFree(d_affq4_sm_g64_); d_affq4_sm_g64_ = nullptr; }
+    if (d_affq4_rho_hi_) { cudaFree(d_affq4_rho_hi_); d_affq4_rho_hi_ = nullptr; }
+    if (d_affq4_w_lo2_) { cudaFree(d_affq4_w_lo2_); d_affq4_w_lo2_ = nullptr; }
+    if (d_affq4_rho_4b_) { cudaFree(d_affq4_rho_4b_); d_affq4_rho_4b_ = nullptr; }
+    affq4_cert_ready_ = false;
     if (d_draft_w2_w_) { cudaFree(d_draft_w2_w_); d_draft_w2_w_ = nullptr; }
     if (d_draft_w2_sm_) { cudaFree(d_draft_w2_sm_); d_draft_w2_sm_ = nullptr; }
     if (d_draft_int4_w_) { cudaFree(d_draft_int4_w_); d_draft_int4_w_ = nullptr; }
@@ -3556,64 +3566,116 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
             for (int r = 0; r < cfg_.vocab_size; ++r) vocab_to_draft_pos_[r] = r;
         }
 
-        __nv_bfloat16* tmp_out = nullptr;
-        size_t tmp_bytes = static_cast<size_t>(draft_vocab_size_) * row_bytes;
-        CHONK_CUDA_CHECK(cudaMalloc(&tmp_out, tmp_bytes));
-
-        if (use_sl) {
-            d_draft_row_to_vocab_ = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * sizeof(int32_t)));
-            CHONK_CUDA_CHECK(cudaMemcpy(d_draft_row_to_vocab_, eff_shortlist.data(),
-                                        static_cast<size_t>(draft_vocab_size_) * sizeof(int32_t), cudaMemcpyHostToDevice));
-            std::vector<uint8_t> gathered(tmp_bytes);
-            const uint8_t* src_base = static_cast<const uint8_t*>(otv.data);
-            constexpr int NT = 16;
-            std::vector<std::thread> workers;
-            int per_t = (draft_vocab_size_ + NT - 1) / NT;
-            for (int t = 0; t < NT; ++t) {
-                int r0 = t * per_t;
-                int r1 = std::min(draft_vocab_size_, r0 + per_t);
-                if (r0 >= r1) break;
-                workers.emplace_back([&, r0, r1]() {
-                    for (int r = r0; r < r1; ++r) {
-                        int vid = eff_shortlist[r];
-                        std::memcpy(gathered.data() + static_cast<size_t>(r) * row_bytes,
-                                    src_base + static_cast<size_t>(vid) * row_bytes, row_bytes);
-                    }
-                });
+        // Wave 2A (v11): Build Bijective Dual-Plane 0-ULP Certified AffQ4 LM Head directly from GPU w_lm_head_
+        // (433.0 MiB total, replacing 240.0 MiB legacy W2 -> +193.0 MiB net, ZERO 1.5 GiB host->GPU staging copy!).
+        const bool build_affq4 = (opts_.draft_head == DraftHeadMode::W2) &&
+                                 spark_v11_cert_lm_head_enabled() &&
+                                 (w_lm_head_.dtype == WeightDType::FP8 || w_lm_head_.dtype == WeightDType::BF16) &&
+                                 (draft_vocab_size_ == cfg_.vocab_size) &&
+                                 ((cfg_.dim & 63) == 0);
+        if (build_affq4) {
+            if (use_sl) {
+                d_draft_row_to_vocab_ = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * sizeof(int32_t)));
+                CHONK_CUDA_CHECK(cudaMemcpy(d_draft_row_to_vocab_, eff_shortlist.data(),
+                                            static_cast<size_t>(draft_vocab_size_) * sizeof(int32_t), cudaMemcpyHostToDevice));
+                if (opts_.verbose) {
+                    std::printf("  [DraftHead] Built 3-tier FR-Spec shortlist: %d / %d vocab rows (Tier0=%d, Tier1-Latin=%d, Band0=%d)\n",
+                                draft_vocab_size_, cfg_.vocab_size,
+                                (opts_.draft_vocab_size > 0) ? opts_.draft_vocab_size : draft_shortlist_band0_size_,
+                                draft_shortlist_latin_size_, draft_shortlist_band0_size_);
+                }
             }
-            for (auto& th : workers) th.join();
-            CHONK_CUDA_CHECK(cudaMemcpy(tmp_out, gathered.data(), tmp_bytes, cudaMemcpyHostToDevice));
+            const size_t n_v = static_cast<size_t>(draft_vocab_size_);
+            const size_t plane_bytes = n_v * static_cast<size_t>(cfg_.dim / 4);
+            const size_t sm_bytes    = n_v * static_cast<size_t>(cfg_.dim / 64) * sizeof(__half2);
+            const size_t rho_bytes   = n_v * sizeof(__half);
+            d_affq4_w_hi2_  = static_cast<uint8_t*>(gpu_alloc(plane_bytes));
+            d_affq4_sm_g64_ = static_cast<__half2*>(gpu_alloc(sm_bytes));
+            d_affq4_rho_hi_ = static_cast<__half*>(gpu_alloc(rho_bytes));
+            d_affq4_w_lo2_  = static_cast<uint8_t*>(gpu_alloc(plane_bytes));
+            d_affq4_rho_4b_ = static_cast<__half*>(gpu_alloc(rho_bytes));
+            // Plane Hi directly aliases d_draft_w2_* (0 B duplicate VRAM for MTP draft heads!)
+            d_draft_w2_w_  = d_affq4_w_hi2_;
+            d_draft_w2_sm_ = d_affq4_sm_g64_;
+            if (w_lm_head_.dtype == WeightDType::FP8) {
+                CHONK_CUDA_CHECK(launch_quantize_lm_head_to_affq4_g64_fp8(
+                    w_lm_head_.w_fp8, w_lm_head_.s_ue8m0, d_draft_row_to_vocab_, d_final_norm_,
+                    d_affq4_w_hi2_, d_affq4_sm_g64_, d_affq4_rho_hi_, d_affq4_w_lo2_, d_affq4_rho_4b_,
+                    draft_vocab_size_, cfg_.dim, stream_));
+            } else {
+                CHONK_CUDA_CHECK(launch_quantize_lm_head_to_affq4_g64_bf16(
+                    w_lm_head_.w_bf16, d_draft_row_to_vocab_, d_final_norm_,
+                    d_affq4_w_hi2_, d_affq4_sm_g64_, d_affq4_rho_hi_, d_affq4_w_lo2_, d_affq4_rho_4b_,
+                    draft_vocab_size_, cfg_.dim, stream_));
+            }
+            CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            affq4_cert_ready_ = true;
             if (opts_.verbose) {
-                std::printf("  [DraftHead] Built 3-tier FR-Spec shortlist: %d / %d vocab rows (Tier0=%d, Tier1-Latin=%d, Band0=%d -> 0.000 trunk KL across ALL UTF-8!)\n",
-                            draft_vocab_size_, cfg_.vocab_size,
-                            (opts_.draft_vocab_size > 0) ? opts_.draft_vocab_size : draft_shortlist_band0_size_,
-                            draft_shortlist_latin_size_, draft_shortlist_band0_size_);
+                const double tot_mib = static_cast<double>(2 * plane_bytes + sm_bytes + 2 * rho_bytes) / (1024.0 * 1024.0);
+                std::printf("  [AffQ4-LM] Built Bijective Dual-Plane 0-ULP Certified LM Head (%.1f MiB, ref=%s, early_reject=%d)\n",
+                            tot_mib, (w_lm_head_.dtype == WeightDType::FP8) ? "FP8" : "BF16",
+                            spark_v11_early_reject_lm_enabled() ? 1 : 0);
             }
         } else {
-            CHONK_CUDA_CHECK(cudaMemcpy(tmp_out, otv.data, otv.nbytes, cudaMemcpyHostToDevice));
-        }
+            __nv_bfloat16* tmp_out = nullptr;
+            size_t tmp_bytes = static_cast<size_t>(draft_vocab_size_) * row_bytes;
+            CHONK_CUDA_CHECK(cudaMalloc(&tmp_out, tmp_bytes));
 
-        if (opts_.draft_head == DraftHeadMode::Mxfp4) {
-            d_draft_mxfp4_w_ = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 2)));
-            d_draft_mxfp4_s_ = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 32)));
-            size_t total_blocks = static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 32);
-            quantize_bf16_to_mxfp4_kernel<<<static_cast<int>((total_blocks + 7) / 8), 256, 0, stream_>>>(
-                tmp_out, d_draft_mxfp4_w_, d_draft_mxfp4_s_, draft_vocab_size_, cfg_.dim);
-        } else if (opts_.draft_head == DraftHeadMode::W2) {
-            d_draft_w2_w_ = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 4)));
-            d_draft_w2_sm_ = static_cast<__half2*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 64) * sizeof(__half2)));
-            size_t total_groups = static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 64);
-            quantize_bf16_to_w2_g64_kernel<<<static_cast<int>((total_groups + 7) / 8), 256, 0, stream_>>>(
-                tmp_out, d_draft_w2_w_, d_draft_w2_sm_, draft_vocab_size_, cfg_.dim);
-        } else if (opts_.draft_head == DraftHeadMode::Int4) {
-            d_draft_int4_w_ = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 2)));
-            d_draft_int4_sm_ = static_cast<__half2*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 32) * sizeof(__half2)));
-            size_t total_blocks = static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 32);
-            quantize_bf16_to_int4_g32_mse_kernel<<<static_cast<int>((total_blocks + 7) / 8), 256, 0, stream_>>>(
-                tmp_out, d_draft_int4_w_, d_draft_int4_sm_, draft_vocab_size_, cfg_.dim);
+            if (use_sl) {
+                d_draft_row_to_vocab_ = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * sizeof(int32_t)));
+                CHONK_CUDA_CHECK(cudaMemcpy(d_draft_row_to_vocab_, eff_shortlist.data(),
+                                            static_cast<size_t>(draft_vocab_size_) * sizeof(int32_t), cudaMemcpyHostToDevice));
+                std::vector<uint8_t> gathered(tmp_bytes);
+                const uint8_t* src_base = static_cast<const uint8_t*>(otv.data);
+                constexpr int NT = 16;
+                std::vector<std::thread> workers;
+                int per_t = (draft_vocab_size_ + NT - 1) / NT;
+                for (int t = 0; t < NT; ++t) {
+                    int r0 = t * per_t;
+                    int r1 = std::min(draft_vocab_size_, r0 + per_t);
+                    if (r0 >= r1) break;
+                    workers.emplace_back([&, r0, r1]() {
+                        for (int r = r0; r < r1; ++r) {
+                            int vid = eff_shortlist[r];
+                            std::memcpy(gathered.data() + static_cast<size_t>(r) * row_bytes,
+                                        src_base + static_cast<size_t>(vid) * row_bytes, row_bytes);
+                        }
+                    });
+                }
+                for (auto& th : workers) th.join();
+                CHONK_CUDA_CHECK(cudaMemcpy(tmp_out, gathered.data(), tmp_bytes, cudaMemcpyHostToDevice));
+                if (opts_.verbose) {
+                    std::printf("  [DraftHead] Built 3-tier FR-Spec shortlist: %d / %d vocab rows (Tier0=%d, Tier1-Latin=%d, Band0=%d -> 0.000 trunk KL across ALL UTF-8!)\n",
+                                draft_vocab_size_, cfg_.vocab_size,
+                                (opts_.draft_vocab_size > 0) ? opts_.draft_vocab_size : draft_shortlist_band0_size_,
+                                draft_shortlist_latin_size_, draft_shortlist_band0_size_);
+                }
+            } else {
+                CHONK_CUDA_CHECK(cudaMemcpy(tmp_out, otv.data, otv.nbytes, cudaMemcpyHostToDevice));
+            }
+
+            if (opts_.draft_head == DraftHeadMode::Mxfp4) {
+                d_draft_mxfp4_w_ = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 2)));
+                d_draft_mxfp4_s_ = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 32)));
+                size_t total_blocks = static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 32);
+                quantize_bf16_to_mxfp4_kernel<<<static_cast<int>((total_blocks + 7) / 8), 256, 0, stream_>>>(
+                    tmp_out, d_draft_mxfp4_w_, d_draft_mxfp4_s_, draft_vocab_size_, cfg_.dim);
+            } else if (opts_.draft_head == DraftHeadMode::W2) {
+                d_draft_w2_w_ = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 4)));
+                d_draft_w2_sm_ = static_cast<__half2*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 64) * sizeof(__half2)));
+                size_t total_groups = static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 64);
+                quantize_bf16_to_w2_g64_kernel<<<static_cast<int>((total_groups + 7) / 8), 256, 0, stream_>>>(
+                    tmp_out, d_draft_w2_w_, d_draft_w2_sm_, draft_vocab_size_, cfg_.dim);
+            } else if (opts_.draft_head == DraftHeadMode::Int4) {
+                d_draft_int4_w_ = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 2)));
+                d_draft_int4_sm_ = static_cast<__half2*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 32) * sizeof(__half2)));
+                size_t total_blocks = static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 32);
+                quantize_bf16_to_int4_g32_mse_kernel<<<static_cast<int>((total_blocks + 7) / 8), 256, 0, stream_>>>(
+                    tmp_out, d_draft_int4_w_, d_draft_int4_sm_, draft_vocab_size_, cfg_.dim);
+            }
+            CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            cudaFree(tmp_out);
         }
-        CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
-        cudaFree(tmp_out);
     }
 
     gdp_w_.resize(cfg_.num_gdp_layers);
@@ -4855,6 +4917,14 @@ void NemoChonkEngine::ensure_scratch(int T) {
     alloc_t(d_draft_rescore_vals_, kDraftCandCap);
     alloc_t(d_draft_saved_ids_, 6ULL * 512);
     alloc_t(d_draft_saved_probs_, 6ULL * 512);
+    if (affq4_cert_ready_) {
+        CHONK_CUDA_CHECK(cudaMalloc(&d_affq4_state_, sizeof(AffQ4CertState)));
+        alloc_t(d_affq4_hi_surv_, AffQ4CertState::kDefaultStage1Cap);
+        alloc_t(d_affq4_hi_surv_y_, static_cast<size_t>(AffQ4CertState::kDefaultStage1Cap) * AffQ4CertState::kMaxM);
+        alloc_t(d_affq4_ovf_ids_, static_cast<size_t>(AffQ4CertState::kMaxM) * AffQ4CertState::kDefaultStage2Cap);
+        alloc_t(d_affq4_ovf_scores_, static_cast<size_t>(AffQ4CertState::kMaxM) * AffQ4CertState::kDefaultStage2Cap);
+        alloc_t(d_affq4_seed_cands_, static_cast<size_t>(AffQ4CertState::kMaxM) * 4);
+    }
 
     alloc_t(d_mtp_emb_, B * D);
     alloc_t(d_mtp_fused_, B * 2 * D);
@@ -12282,7 +12352,7 @@ void NemoChonkEngine::step_mtp_round_from_d0(
                     d_cs_best_ + i, nullptr, V, 4096);
             }
         } else if (fast_lm) {
-            emit_fast_trunk_lm_head_on_stream(d_final_hidden_, M_ver, allow_shortlist);
+            emit_fast_trunk_lm_head_on_stream(d_final_hidden_, M_ver, allow_shortlist, nullptr, nullptr, 0, 1, d_verify_toks_, nullptr, true);
         } else {
             CHONK_CUDA_CHECK(cudaMemsetAsync(d_cs_best_, 0, static_cast<size_t>(M_ver) * sizeof(uint64_t), stream_));
             run_linear_f32(w_lm_head_, d_final_hidden_, d_logits_, M_ver);
@@ -12391,7 +12461,7 @@ void NemoChonkEngine::step_mtp_round_fused(
                     d_cs_best_ + i, nullptr, V, 4096);
             }
         } else if (fast_lm) {
-            emit_fast_trunk_lm_head_on_stream(d_final_hidden_, M_ver, allow_shortlist);
+            emit_fast_trunk_lm_head_on_stream(d_final_hidden_, M_ver, allow_shortlist, nullptr, nullptr, 0, 1, d_verify_toks_, nullptr, true);
         } else {
             CHONK_CUDA_CHECK(cudaMemsetAsync(d_cs_best_, 0, static_cast<size_t>(M_ver) * sizeof(uint64_t), stream_));
             run_linear_f32(w_lm_head_, d_final_hidden_, d_logits_, M_ver);
@@ -12695,13 +12765,50 @@ bool NemoChonkEngine::can_use_fast_trunk_lm_head(int M, bool allow_shortlist) co
 
 void NemoChonkEngine::emit_fast_trunk_lm_head_on_stream(
     const __nv_bfloat16* d_h_rows, int M, bool allow_shortlist,
-    const int32_t* d_bias_tok, const float* d_bias_val, int B, int V_per) {
+    const int32_t* d_bias_tok, const float* d_bias_val, int B, int V_per,
+    const int32_t* d_verify_toks, const int32_t* d_seed_cands,
+    bool early_reject_chain, const uint32_t* d_chain_mode_flag) {
 
     const int V = cfg_.vocab_size;
     const int D = cfg_.dim;
     const int Vd = trunk_w2_scan_rows(allow_shortlist);
     const bool use_draft = (allow_shortlist || draft_has_full_vocab());
     const bool has_bias_ptrs = (d_bias_tok != nullptr && d_bias_val != nullptr && B > 0);
+
+    // Wave 2A (v11): 3-Stage 0-ULP Mathematically Certified Bijective Dual-Plane AffQ4 LM Head!
+    if (affq4_cert_ready_ && spark_v11_cert_lm_head_enabled() && d_affq4_state_ != nullptr &&
+        (w_lm_head_.dtype == WeightDType::FP8 || w_lm_head_.dtype == WeightDType::BF16)) {
+        const bool is_fp8 = (w_lm_head_.dtype == WeightDType::FP8);
+        const bool er_en  = early_reject_chain && spark_v11_early_reject_lm_enabled() && (M <= AffQ4CertState::kMaxM);
+        for (int off = 0; off < M; off += AffQ4CertState::kMaxM) {
+            const int chunk = std::min(AffQ4CertState::kMaxM, M - off);
+            const __nv_bfloat16* h_sub = d_h_rows + static_cast<size_t>(off) * D;
+            CHONK_CUDA_CHECK(launch_affq4_cert_lm_head_v11(
+                is_fp8,
+                is_fp8 ? nullptr : w_lm_head_.w_bf16,
+                is_fp8 ? w_lm_head_.w_fp8 : nullptr,
+                is_fp8 ? w_lm_head_.s_ue8m0 : nullptr,
+                d_affq4_w_hi2_, d_affq4_sm_g64_, d_affq4_rho_hi_,
+                d_affq4_w_lo2_, d_affq4_rho_4b_,
+                d_draft_row_to_vocab_, d_final_norm_,
+                h_sub, d_fp8_x_h_, d_draft_gsum_,
+                d_affq4_state_, d_affq4_hi_surv_, d_affq4_hi_surv_y_,
+                d_affq4_ovf_ids_, nullptr, d_cs_best_ + off,
+                chunk, V, D, 0.0f,
+                (off == 0) ? d_verify_toks : nullptr,
+                (off == 0) ? d_seed_cands  : nullptr,
+                (off == 0) && er_en,
+                (off == 0) ? d_chain_mode_flag : nullptr,
+                has_bias_ptrs ? d_bias_tok : nullptr,
+                has_bias_ptrs ? d_bias_val : nullptr,
+                has_bias_ptrs ? B : 0,
+                std::max(1, V_per), off,
+                AffQ4CertState::kDefaultStage1Cap, AffQ4CertState::kDefaultStage2Cap,
+                nullptr, nullptr, 0, nullptr, nullptr, nullptr, nullptr, nullptr, stream_));
+        }
+        return;
+    }
+
     CHONK_CUDA_CHECK(cudaMemsetAsync(d_cs_best_, 0, static_cast<size_t>(M) * sizeof(uint64_t), stream_));
 
     auto rescore_chunk = [&](const __nv_bfloat16* h_sub, int off, int chunk, int stride_v) {
@@ -12842,7 +12949,7 @@ void NemoChonkEngine::emit_fast_trunk_lm_head_on_stream(
 void NemoChonkEngine::emit_fast_trunk_lm_head_top512_on_stream(
     const __nv_bfloat16* d_h_rows, int M, bool allow_shortlist,
     const int32_t* d_bias_tok, const float* d_bias_val, int B, int V_per,
-    int k_rescore) {
+    int k_rescore, float gamma_cut) {
 
     const int V = cfg_.vocab_size;
     const int D = cfg_.dim;
@@ -12851,6 +12958,34 @@ void NemoChonkEngine::emit_fast_trunk_lm_head_top512_on_stream(
     if (d_bias_tok != nullptr && d_bias_val != nullptr && B > 0) k_rescore = 512;
     const int kr = (k_rescore <= 128) ? 128 : ((k_rescore <= 256) ? 256 : 512);
     const int rblocks = (kr + 3) / 4;
+
+    // Wave 2A (v11): Certified T > 0 top-K/top-P support when gamma_cut > 0 (provably includes all v: y >= y_max - gamma_cut!)
+    if (affq4_cert_ready_ && spark_v11_cert_lm_head_enabled() && d_affq4_state_ != nullptr &&
+        gamma_cut > 0.0f && gamma_cut <= 8.0f && M >= 1 && M <= AffQ4CertState::kMaxM &&
+        (w_lm_head_.dtype == WeightDType::FP8 || w_lm_head_.dtype == WeightDType::BF16)) {
+        const bool is_fp8 = (w_lm_head_.dtype == WeightDType::FP8);
+        const bool has_bias = (d_bias_tok != nullptr && d_bias_val != nullptr && B > 0);
+        CHONK_CUDA_CHECK(launch_affq4_cert_lm_head_v11(
+            is_fp8,
+            is_fp8 ? nullptr : w_lm_head_.w_bf16,
+            is_fp8 ? w_lm_head_.w_fp8 : nullptr,
+            is_fp8 ? w_lm_head_.s_ue8m0 : nullptr,
+            d_affq4_w_hi2_, d_affq4_sm_g64_, d_affq4_rho_hi_,
+            d_affq4_w_lo2_, d_affq4_rho_4b_,
+            d_draft_row_to_vocab_, d_final_norm_,
+            d_h_rows, d_fp8_x_h_, d_draft_gsum_,
+            d_affq4_state_, d_affq4_hi_surv_, d_affq4_hi_surv_y_,
+            d_affq4_ovf_ids_, d_affq4_ovf_scores_, d_cs_best_,
+            M, V, D, gamma_cut,
+            nullptr, nullptr, false, nullptr,
+            has_bias ? d_bias_tok : nullptr,
+            has_bias ? d_bias_val : nullptr,
+            has_bias ? B : 0, std::max(1, V_per), 0,
+            AffQ4CertState::kDefaultStage1Cap, AffQ4CertState::kDefaultStage2Cap,
+            d_draft_cands_, d_sample_vals_, kr,
+            d_logits_, d_draft_tmp_v1_, d_draft_tmp_i1_, d_draft_tmp_v2_, d_draft_tmp_i2_, stream_));
+        return;
+    }
 
     auto rescore_top512_and_bias = [&](int stride_v) {
         draft_extract_mod256_batch_pass1_kernel<<<dim3(32, M), 256, 0, stream_>>>(
@@ -13006,7 +13141,8 @@ void NemoChonkEngine::emit_fast_trunk_lm_head_top512_on_stream(
 }
 
 void NemoChonkEngine::emit_draft_head_conf_on_stream(
-    const __nv_bfloat16* d_h_row, bool allow_shortlist, int32_t* dst_tok, void* dst_conf, int slot) {
+    const __nv_bfloat16* d_h_row, bool allow_shortlist, int32_t* dst_tok, void* dst_conf, int slot,
+    int32_t* dst_top4) {
 
     const int V = cfg_.vocab_size;
     const int Vd = trunk_w2_scan_rows(allow_shortlist);
@@ -13030,7 +13166,7 @@ void NemoChonkEngine::emit_draft_head_conf_on_stream(
                 w_lm_head_.w_fp8, w_lm_head_.s_ue8m0, d_h_row, d_draft_cands_, nullptr,
                 nullptr, nullptr, 1, V, K_rescore, 1, d_draft_rescore_vals_, stream_);
             draft_top1_conf_kernel<<<1, 256, 0, stream_>>>(
-                d_draft_cands_, d_draft_rescore_vals_, dst_tok, conf_out, K_rescore);
+                d_draft_cands_, d_draft_rescore_vals_, dst_tok, conf_out, K_rescore, dst_top4);
             return;
         }
         draft_extract_mod256_pass1_kernel<<<32, 256, 0, stream_>>>(
@@ -13048,7 +13184,7 @@ void NemoChonkEngine::emit_draft_head_conf_on_stream(
             rescore_candidates_bf16_kernel<<<128, 128, 0, stream_>>>(
                 w_lm_head_.w_bf16, d_h_row, d_draft_cands_, nullptr, V, 512, d_draft_rescore_vals_);
         }
-        draft_top1_conf_kernel<<<1, 256, 0, stream_>>>(d_draft_cands_, d_draft_rescore_vals_, dst_tok, conf_out, 512);
+        draft_top1_conf_kernel<<<1, 256, 0, stream_>>>(d_draft_cands_, d_draft_rescore_vals_, dst_tok, conf_out, 512, dst_top4);
     };
 
     if (draft_usable && opts_.draft_head == DraftHeadMode::W2 && d_draft_w2_w_ != nullptr) {
@@ -13075,7 +13211,7 @@ void NemoChonkEngine::emit_draft_head_conf_on_stream(
                 w_lm_head_.w_fp8, w_lm_head_.s_ue8m0, d_h_row, d_draft_cands_, nullptr,
                 nullptr, nullptr, 1, V, K_rescore, 1, d_draft_rescore_vals_, stream_);
             draft_top1_conf_kernel<<<1, 256, 0, stream_>>>(
-                d_draft_cands_, d_draft_rescore_vals_, dst_tok, conf_out, K_rescore);
+                d_draft_cands_, d_draft_rescore_vals_, dst_tok, conf_out, K_rescore, dst_top4);
             return;
         }
         gemv_w2_g64_draft_lm_head_h2_kernel<<<(Vd_mtp + 7) / 8, 128, 0, stream_>>>(
@@ -13674,7 +13810,7 @@ void NemoChonkEngine::step_trunk_verify_c1(
                 cudaMemcpyDeviceToDevice, stream_));
         }
         if (fast_lm && !need_sample) {
-            emit_fast_trunk_lm_head_on_stream(d_final_hidden_, M_ver, allow_shortlist);
+            emit_fast_trunk_lm_head_on_stream(d_final_hidden_, M_ver, allow_shortlist, nullptr, nullptr, 0, 1, d_token_ids_, nullptr, true);
             unpack_best_mn_to_toks_kernel<<<1, 32, 0, stream_>>>(d_cs_best_, d_target_toks_, V, M_ver);
         } else if (fast_lm) {
             emit_fast_trunk_lm_head_top512_on_stream(d_final_hidden_, M_ver, allow_shortlist, nullptr, nullptr, 0, 0);
@@ -14509,7 +14645,7 @@ void NemoChonkEngine::step_mtp_fused_c1(
                 cudaMemcpyDeviceToDevice, stream_));
         }
         if (fast_lm) {
-            emit_fast_trunk_lm_head_on_stream(d_final_hidden_, M_ver, allow_shortlist);
+            emit_fast_trunk_lm_head_on_stream(d_final_hidden_, M_ver, allow_shortlist, nullptr, nullptr, 0, 1, d_verify_toks_, nullptr, true);
         } else {
             CHONK_CUDA_CHECK(cudaMemsetAsync(d_cs_best_, 0, static_cast<size_t>(M_ver) * sizeof(uint64_t), stream_));
             run_linear_f32(w_lm_head_, d_final_hidden_, d_logits_, M_ver);
@@ -15702,7 +15838,7 @@ void NemoChonkEngine::step_dflash_v10_c1(
                 cudaMemcpyDeviceToDevice, stream_));
         }
         if (fast_lm) {
-            emit_fast_trunk_lm_head_on_stream(d_final_hidden_, M_ver, allow_shortlist);
+            emit_fast_trunk_lm_head_on_stream(d_final_hidden_, M_ver, allow_shortlist, nullptr, nullptr, 0, 1, d_verify_toks_, nullptr, true);
             unpack_best_mn_to_toks_kernel<<<1, 32, 0, stream_>>>(d_cs_best_, d_target_toks_, V, M_ver);
         } else {
             CHONK_CUDA_CHECK(cudaMemsetAsync(d_cs_best_, 0, static_cast<size_t>(M_ver) * sizeof(uint64_t), stream_));
@@ -16006,7 +16142,7 @@ void NemoChonkEngine::step_mtp_morph_c1(
                 cudaMemcpyDeviceToDevice, stream_));
         }
         if (fast_lm) {
-            emit_fast_trunk_lm_head_on_stream(d_final_hidden_, M_ver, allow_shortlist);
+            emit_fast_trunk_lm_head_on_stream(d_final_hidden_, M_ver, allow_shortlist, nullptr, nullptr, 0, 1, d_verify_toks_, nullptr, true, d_morph_mode_);
         } else {
             CHONK_CUDA_CHECK(cudaMemsetAsync(d_cs_best_, 0, static_cast<size_t>(M_ver) * sizeof(uint64_t), stream_));
             run_linear_f32(w_lm_head_, d_final_hidden_, d_logits_, M_ver);
@@ -16410,7 +16546,7 @@ void NemoChonkEngine::step_mtp_tree5_c1(
                 cudaMemcpyDeviceToDevice, stream_));
         }
         if (fast_lm) {
-            emit_fast_trunk_lm_head_on_stream(d_final_hidden_, M_ver, allow_shortlist);
+            emit_fast_trunk_lm_head_on_stream(d_final_hidden_, M_ver, allow_shortlist, nullptr, nullptr, 0, 1, d_verify_toks_, nullptr, false);
         } else {
             CHONK_CUDA_CHECK(cudaMemsetAsync(d_cs_best_, 0, static_cast<size_t>(M_ver) * sizeof(uint64_t), stream_));
             run_linear_f32(w_lm_head_, d_final_hidden_, d_logits_, M_ver);
@@ -19020,6 +19156,10 @@ void NemoChonkEngine::step_mtp_dyn_morph_c1(
     auto* d_d0_out    = static_cast<DraftTop4ConfOut*>(d_morph_top4_out_);
 
     auto emit_pre_drafts = [&](cudaGraphConditionalHandle h_if_chain, bool set_cond) {
+        if (d_affq4_seed_cands_ != nullptr) {
+            CHONK_CUDA_CHECK(cudaMemsetAsync(d_affq4_seed_cands_, 0xFF,
+                static_cast<size_t>(AffQ4CertState::kMaxM) * 4 * sizeof(int32_t), stream_));
+        }
         // 0. Sync T_sync tokens -> extract d0 Top-4 + {p0, p_b0}
         copy_i32_n_kernel<<<1, 32, 0, stream_>>>(d_mtp_sync_toks_, d_token_ids_, T_sync);
         run_mtp_body_on_stream(
@@ -19033,20 +19173,25 @@ void NemoChonkEngine::step_mtp_dyn_morph_c1(
             d_draft_cands_, d_draft_rescore_vals_, n_d0_cands, 1.0f, opts_.mtp_morph_tau,
             d_morph_top4_toks_, nullptr, d_d0_out, 0, false, stream_);
         copy_i32_n_kernel<<<1, 1, 0, stream_>>>(d_morph_top4_toks_, d_verify_toks_ + 1, 1);
+        if (d_affq4_seed_cands_ != nullptr) {
+            copy_i32_n_kernel<<<1, 32, 0, stream_>>>(d_morph_top4_toks_, d_affq4_seed_cands_ + 0 * 4, 4);
+        }
 
         // 1. Unconditional draft 1: a0 -> a1 ([2]) + exact confidence p1 (zero overhead over argmax!)
         inc_i32_kernel<<<1, 1, 0, stream_>>>(d_mtp_pos_, T_sync);
         copy_bf16_row_kernel<<<1, 256, 0, stream_>>>(d_mtp_h_alt_, d_mtp_h_in_, D);
         copy_i32_n_kernel<<<1, 1, 0, stream_>>>(d_verify_toks_ + 1, d_token_ids_, 1);
         run_mtp_body_on_stream(d_mtp_h_in_, 1, 0, slot, d_mtp_pos_);
-        emit_draft_head_conf_on_stream(d_mtp_h_out_, allow_shortlist, d_verify_toks_ + 2, d_conf_base + 1, slot);
+        emit_draft_head_conf_on_stream(d_mtp_h_out_, allow_shortlist, d_verify_toks_ + 2, d_conf_base + 1, slot,
+            d_affq4_seed_cands_ ? (d_affq4_seed_cands_ + 1 * 4) : nullptr);
 
         // 2. Unconditional draft 2: a1 -> a2 ([3]) + exact confidence p2 (zero overhead over argmax!)
         inc_i32_kernel<<<1, 1, 0, stream_>>>(d_mtp_pos_, 1);
         copy_bf16_row_kernel<<<1, 256, 0, stream_>>>(d_mtp_h_out_, d_mtp_h_in_, D);
         copy_i32_n_kernel<<<1, 1, 0, stream_>>>(d_verify_toks_ + 2, d_token_ids_, 1);
         run_mtp_body_on_stream(d_mtp_h_in_, 1, 0, slot, d_mtp_pos_);
-        emit_draft_head_conf_on_stream(d_mtp_h_out_, allow_shortlist, d_verify_toks_ + 3, d_conf_base + 2, slot);
+        emit_draft_head_conf_on_stream(d_mtp_h_out_, allow_shortlist, d_verify_toks_ + 3, d_conf_base + 2, slot,
+            d_affq4_seed_cands_ ? (d_affq4_seed_cands_ + 2 * 4) : nullptr);
 
         // 3. Wave 7B Renewal-Reward Step-2 Gate: chooses Tree-5 vs Chain using exact {p0, p_b0, p1, p2, P3}!
         v10_dyn_morph_step2_gate_kernel<<<1, 1, 0, stream_>>>(
@@ -19061,7 +19206,8 @@ void NemoChonkEngine::step_mtp_dyn_morph_c1(
         copy_bf16_row_kernel<<<1, 256, 0, stream_>>>(d_mtp_h_out_, d_mtp_h_in_, D);
         copy_i32_n_kernel<<<1, 1, 0, stream_>>>(d_verify_toks_ + 3, d_token_ids_, 1);
         run_mtp_body_on_stream(d_mtp_h_in_, 1, 0, slot, d_mtp_pos_);
-        emit_draft_head_conf_on_stream(d_mtp_h_out_, allow_shortlist, d_verify_toks_ + 4, d_conf_base + 0, slot);
+        emit_draft_head_conf_on_stream(d_mtp_h_out_, allow_shortlist, d_verify_toks_ + 4, d_conf_base + 0, slot,
+            d_affq4_seed_cands_ ? (d_affq4_seed_cands_ + 3 * 4) : nullptr);
     };
 
     auto emit_chain_step4_5 = [&]() {
@@ -19070,13 +19216,15 @@ void NemoChonkEngine::step_mtp_dyn_morph_c1(
         copy_bf16_row_kernel<<<1, 256, 0, stream_>>>(d_mtp_h_out_, d_mtp_h_in_, D);
         copy_i32_n_kernel<<<1, 1, 0, stream_>>>(d_verify_toks_ + 4, d_token_ids_, 1);
         run_mtp_body_on_stream(d_mtp_h_in_, 1, 0, slot, d_mtp_pos_);
-        emit_draft_head_conf_on_stream(d_mtp_h_out_, allow_shortlist, d_verify_toks_ + 5, d_conf_base + 1, slot);
+        emit_draft_head_conf_on_stream(d_mtp_h_out_, allow_shortlist, d_verify_toks_ + 5, d_conf_base + 1, slot,
+            d_affq4_seed_cands_ ? (d_affq4_seed_cands_ + 4 * 4) : nullptr);
 
         inc_i32_kernel<<<1, 1, 0, stream_>>>(d_mtp_pos_, 1);
         copy_bf16_row_kernel<<<1, 256, 0, stream_>>>(d_mtp_h_out_, d_mtp_h_in_, D);
         copy_i32_n_kernel<<<1, 1, 0, stream_>>>(d_verify_toks_ + 5, d_token_ids_, 1);
         run_mtp_body_on_stream(d_mtp_h_in_, 1, 0, slot, d_mtp_pos_);
-        emit_draft_head_conf_on_stream(d_mtp_h_out_, allow_shortlist, d_verify_toks_ + 6, d_conf_base + 2, slot);
+        emit_draft_head_conf_on_stream(d_mtp_h_out_, allow_shortlist, d_verify_toks_ + 6, d_conf_base + 2, slot,
+            d_affq4_seed_cands_ ? (d_affq4_seed_cands_ + 5 * 4) : nullptr);
     };
 
     auto emit_chain_step6_10 = [&]() {
@@ -19106,7 +19254,7 @@ void NemoChonkEngine::step_mtp_dyn_morph_c1(
                 d_eagle3_taps_, static_cast<size_t>(5) * 3 * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
         }
         if (fast_lm5) {
-            emit_fast_trunk_lm_head_on_stream(d_final_hidden_, 5, allow_shortlist);
+            emit_fast_trunk_lm_head_on_stream(d_final_hidden_, 5, allow_shortlist, nullptr, nullptr, 0, 1, d_verify_toks_, d_affq4_seed_cands_, true, d_morph_mode_);
         } else {
             CHONK_CUDA_CHECK(cudaMemsetAsync(d_cs_best_, 0, 5 * sizeof(uint64_t), stream_));
             run_linear_f32(w_lm_head_, d_final_hidden_, d_logits_, 5);
@@ -19130,7 +19278,7 @@ void NemoChonkEngine::step_mtp_dyn_morph_c1(
                 d_eagle3_taps_, static_cast<size_t>(7) * 3 * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
         }
         if (fast_lm7) {
-            emit_fast_trunk_lm_head_on_stream(d_final_hidden_, 7, allow_shortlist);
+            emit_fast_trunk_lm_head_on_stream(d_final_hidden_, 7, allow_shortlist, nullptr, nullptr, 0, 1, d_verify_toks_, d_affq4_seed_cands_, true, nullptr);
         } else {
             CHONK_CUDA_CHECK(cudaMemsetAsync(d_cs_best_, 0, 7 * sizeof(uint64_t), stream_));
             run_linear_f32(w_lm_head_, d_final_hidden_, d_logits_, 7);
@@ -19154,7 +19302,7 @@ void NemoChonkEngine::step_mtp_dyn_morph_c1(
                 d_eagle3_taps_, static_cast<size_t>(12) * 3 * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
         }
         if (fast_lm12) {
-            emit_fast_trunk_lm_head_on_stream(d_final_hidden_, 12, allow_shortlist);
+            emit_fast_trunk_lm_head_on_stream(d_final_hidden_, 12, allow_shortlist, nullptr, nullptr, 0, 1, d_verify_toks_, d_affq4_seed_cands_, true, nullptr);
         } else {
             CHONK_CUDA_CHECK(cudaMemsetAsync(d_cs_best_, 0, 12 * sizeof(uint64_t), stream_));
             run_linear_f32(w_lm_head_, d_final_hidden_, d_logits_, 12);
