@@ -7238,7 +7238,7 @@ void NemoChonkEngine::launch_dsa_indexer_tile(
                 pt_gpu,
                 IdxStreamSelBufs{d_idx_pilot_, kIdxPilotStride, d_idx_tau_ord_, d_idx_repair_,
                                  d_idx_cand_, kIdxCandCap, d_idx_cand_cnt_, nullptr, kIdxScoreTile},
-                topk_out, topk_len, 0, s, nullptr);
+                topk_out, topk_len, 0, s, opts_.dosa_v10 ? st.dosa_page_minmax : nullptr);
             return;
         }
         static const int v106_dosa_pf = []() { const char* e = std::getenv("SPARK_V106_DOSA_PF"); return e ? std::atoi(e) : 1; }();
@@ -7270,7 +7270,8 @@ void NemoChonkEngine::launch_dsa_indexer_tile(
                 sub_q, sub_w, st.idx_k_fp8, st.idx_k_scale,
                 d_idx_scores_, sub_stride, sub_pos, sub_T, topk,
                 pt_gpu, sub_out, sub_len,
-                g_use_shortlist ? d_idx_blockmax_ : nullptr, bm_stride, s);
+                g_use_shortlist ? d_idx_blockmax_ : nullptr, bm_stride, s,
+                opts_.dosa_v10 ? st.dosa_page_minmax : nullptr);
         } else {
             launch_dsa_indexer_score_tc_prefill(
                 sub_q, sub_w, st.idx_k_fp8, st.idx_k_scale,
