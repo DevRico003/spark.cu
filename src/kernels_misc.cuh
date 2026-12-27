@@ -5518,6 +5518,729 @@ __global__ void rescore_candidates_int4_g32_batch_kernel(
 }
 
 // ============================================================================
+// 9c. Wave 2A (v11): 3-Stage 0-ULP Certified AffQ4 LM Head + Speculative Prefix Early-Rejection
+//     - Env-var toggles (both default ON):
+//         SPARK_V11_CERT_LM_HEAD=1     (0 reverts to legacy W2-64 uncertified fast LM head)
+//         SPARK_V11_EARLY_REJECT_LM=1  (0 disables speculative prefix early-rejection j_max)
+//     - Stage 0: Exact Seed on {verify_toks[m+1]} U top-3 draft cands U bias_tok + Early-Reject j_max
+//     - Stage 1: Plane Hi HMMA Scan (kernels_mxfp4.cuh) -> d_hi_surv
+//     - Stage 2: Plane Lo HMMA Refinement (kernels_mxfp4.cuh) -> d_ovf_ids (O_m)
+//     - Stage 3: Exact w_lm_head_ (BF16 or FP8) Overflow Refinement + Certified Top-K Compaction
+//     - Fallback: 100% CUDA-Graph-safe deterministic exact scan if overflow_flag != 0
+// ============================================================================
+inline bool spark_v11_cert_lm_head_enabled() {
+    static const bool en = []() {
+        const char* e = std::getenv("SPARK_V11_CERT_LM_HEAD");
+        return (e == nullptr) ? true : (std::atoi(e) != 0);
+    }();
+    return en;
+}
+
+inline bool spark_v11_early_reject_lm_enabled() {
+    static const bool en = []() {
+        const char* e = std::getenv("SPARK_V11_EARLY_REJECT_LM");
+        return (e == nullptr) ? true : (std::atoi(e) != 0);
+    }();
+    return en;
+}
+
+// Exact FP32 warp-cooperative dot product for 1 vocabulary row vid against h_row[0..K-1] (K % 64 == 0).
+template <bool IS_FP8>
+__device__ __forceinline__ float affq4_exact_dot_warp(
+    const __nv_bfloat16* __restrict__ W_bf16,
+    const uint8_t*       __restrict__ W_fp8,
+    const uint8_t*       __restrict__ S_ue8m0,
+    const __nv_bfloat16* __restrict__ h_row,
+    int                               vid,
+    int                               K,
+    int                               lane)
+{
+    float acc = 0.0f;
+    const uint4* h8 = reinterpret_cast<const uint4*>(h_row);
+    if constexpr (IS_FP8) {
+        (void)W_bf16;
+        const int k_blocks = K >> 5;
+        const uint4* w_row = reinterpret_cast<const uint4*>(W_fp8 + static_cast<size_t>(vid) * K);
+        const uint8_t* s_row = S_ue8m0 + static_cast<size_t>(vid) * k_blocks;
+        for (int blk = lane; blk < k_blocks; blk += 32) {
+            const uint4 lo = ld_mxfp4_cs_l2_256b_u4(w_row + 2 * blk);
+            const uint4 hi = ld_mxfp4_cs_l2_256b_u4(w_row + 2 * blk + 1);
+            const float scale = ue8m0_to_f32(__ldg(s_row + blk));
+            const uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+            float bdot = 0.0f;
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const uint32_t wa = words[2 * g], wb = words[2 * g + 1];
+                const float2 w0 = unpack_fp8x2(static_cast<uint16_t>(wa & 0xFFFFu));
+                const float2 w1 = unpack_fp8x2(static_cast<uint16_t>(wa >> 16));
+                const float2 w2 = unpack_fp8x2(static_cast<uint16_t>(wb & 0xFFFFu));
+                const float2 w3 = unpack_fp8x2(static_cast<uint16_t>(wb >> 16));
+                const uint4 xv = ld_nc_u4(h8 + blk * 4 + g);
+                const float2 x0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
+                const float2 x1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
+                const float2 x2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
+                const float2 x3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
+                bdot = fmaf(w0.x, x0.x, bdot); bdot = fmaf(w0.y, x0.y, bdot);
+                bdot = fmaf(w1.x, x1.x, bdot); bdot = fmaf(w1.y, x1.y, bdot);
+                bdot = fmaf(w2.x, x2.x, bdot); bdot = fmaf(w2.y, x2.y, bdot);
+                bdot = fmaf(w3.x, x3.x, bdot); bdot = fmaf(w3.y, x3.y, bdot);
+            }
+            acc = fmaf(bdot, scale, acc);
+        }
+    } else {
+        (void)W_fp8;
+        (void)S_ue8m0;
+        const int n_u4 = K >> 3;
+        const uint4* w_row = reinterpret_cast<const uint4*>(W_bf16 + static_cast<size_t>(vid) * K);
+        for (int idx = lane; idx < n_u4; idx += 32) {
+            const uint4 wv = ld_mxfp4_cs_l2_256b_u4(w_row + idx);
+            const uint4 xv = ld_nc_u4(h8 + idx);
+            const float2 w0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
+            const float2 w1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
+            const float2 w2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
+            const float2 w3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
+            const float2 x0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
+            const float2 x1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
+            const float2 x2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
+            const float2 x3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
+            acc = fmaf(w0.x, x0.x, acc); acc = fmaf(w0.y, x0.y, acc);
+            acc = fmaf(w1.x, x1.x, acc); acc = fmaf(w1.y, x1.y, acc);
+            acc = fmaf(w2.x, x2.x, acc); acc = fmaf(w2.y, x2.y, acc);
+            acc = fmaf(w3.x, x3.x, acc); acc = fmaf(w3.y, x3.y, acc);
+        }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, offset);
+    }
+    return acc;
+}
+
+// Pre-Stage: Converts h_rows[M, K] -> X_h (1/16 prescaled FP16), X_gsum[M, K/64], eta[M] = ||h_m / alpha||_2,
+// and resets AffQ4CertState + packed_best[0..M-1] in a single kernel launch (0 cudaMemsetAsync nodes!).
+// Grid = (M), Block = 256 (8 warps/CTA).
+__global__ void affq4_prep_input_kernel(
+    const __nv_bfloat16* __restrict__ h_rows,      // [M, K]
+    const __nv_bfloat16* __restrict__ final_norm,  // optional [K]
+    __half*              __restrict__ X_h,         // [M, K]
+    float*               __restrict__ X_gsum,      // [M, K/64]
+    AffQ4CertState*      __restrict__ state,
+    uint64_t*            __restrict__ packed_best, // optional [M]
+    int                               M,
+    int                               K)
+{
+    const int m = blockIdx.x;
+    if (m >= M) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int k_groups = K >> 6;
+
+    const __nv_bfloat16* h_m = h_rows + static_cast<size_t>(m) * K;
+    __half* xh_m = X_h + static_cast<size_t>(m) * K;
+    float* gs_m  = X_gsum + static_cast<size_t>(m) * k_groups;
+
+    float eta_sq_local = 0.0f;
+    unsigned int bad_local = 0u;
+
+    for (int g = warp; g < k_groups; g += 8) {
+        const int j0 = (g << 6) + (lane << 1);
+        const int j1 = j0 + 1;
+        const float v0 = __bfloat162float(__ldg(h_m + j0));
+        const float v1 = __bfloat162float(__ldg(h_m + j1));
+        if (!isfinite(v0) || !isfinite(v1) || fabsf(v0) > 500000.0f || fabsf(v1) > 500000.0f) {
+            bad_local = 1u;
+        }
+        xh_m[j0] = __float2half_rn(v0 * 0.0625f);
+        xh_m[j1] = __float2half_rn(v1 * 0.0625f);
+
+        float gs = v0 + v1;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) gs += __shfl_xor_sync(0xFFFFFFFFu, gs, off);
+        if (lane == 0) gs_m[g] = gs;
+
+        const float a0 = (final_norm != nullptr) ? fmaxf(fabsf(__bfloat162float(__ldg(final_norm + j0))), 1e-3f) : 1.0f;
+        const float a1 = (final_norm != nullptr) ? fmaxf(fabsf(__bfloat162float(__ldg(final_norm + j1))), 1e-3f) : 1.0f;
+        const float r0 = v0 / a0;
+        const float r1 = v1 / a1;
+        eta_sq_local = fmaf(r0, r0, fmaf(r1, r1, eta_sq_local));
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        eta_sq_local += __shfl_xor_sync(0xFFFFFFFFu, eta_sq_local, off);
+        bad_local    |= __shfl_xor_sync(0xFFFFFFFFu, bad_local, off);
+    }
+
+    __shared__ float s_warp_eta[8];
+    __shared__ unsigned int s_warp_bad[8];
+    if (lane == 0) {
+        s_warp_eta[warp] = eta_sq_local;
+        s_warp_bad[warp] = bad_local;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float tot_sq = 0.0f;
+        unsigned int any_bad = 0u;
+        for (int w = 0; w < 8; ++w) {
+            tot_sq += s_warp_eta[w];
+            any_bad |= s_warp_bad[w];
+        }
+        // Negative sentinel signals Stage 0 to set overflow_flag without cross-CTA write race during init.
+        state->eta[m] = (any_bad != 0u || !isfinite(tot_sq))
+                            ? -1.0f
+                            : fmaf(sqrtf(tot_sq), 1.0002f, 1e-6f);
+        state->tau_u32[m] = 0u;
+        state->stage2_ovf_cnt[m] = 0u;
+        if (packed_best != nullptr) packed_best[m] = 0ULL;
+        if (m == 0) {
+            state->stage1_surv_cnt = 0u;
+            state->j_max = M - 1;
+            state->overflow_flag = 0u;
+            state->last_stage1_surv = 0u;
+            state->last_stage2_ovf_total = 0u;
+            state->last_early_reject_jmax = static_cast<uint32_t>(M - 1);
+            state->last_fallback_triggered = 0u;
+        }
+    }
+}
+
+// Stage 0: Exact Seed on {verify_toks[m+1]} U top-3 draft candidates U bias_tok + Speculative Prefix Early-Rejection!
+// Grid = (M), Block = 192 (6 warps/CTA -> 1 warp per seed candidate for token m).
+template <bool IS_FP8>
+__global__ void affq4_stage0_seed_early_reject_kernel(
+    const __nv_bfloat16* __restrict__ W_bf16,
+    const uint8_t*       __restrict__ W_fp8,
+    const uint8_t*       __restrict__ S_ue8m0,
+    const __nv_bfloat16* __restrict__ h_rows,           // [M, K]
+    const int32_t*       __restrict__ row_to_vocab,     // optional [V]
+    const int32_t*       __restrict__ d_verify_toks,    // optional [M]
+    const int32_t*       __restrict__ d_seed_cands,     // optional [M, 4]
+    const int32_t*       __restrict__ d_bias_tok,       // optional [B]
+    const float*         __restrict__ d_bias_val,       // optional [B]
+    const uint32_t*      __restrict__ d_chain_mode_flag,// optional [1]: if non-null & == 1 (Tree-5), skip early reject
+    AffQ4CertState*      __restrict__ state,
+    uint64_t*            __restrict__ packed_best,      // optional [M]
+    int                               M,
+    int                               V,
+    int                               K,
+    bool                              early_reject_chain,
+    int                               bias_B,
+    int                               bias_V_per,
+    int                               bias_base_row)
+{
+    const int m = blockIdx.x;
+    if (m >= M) return;
+
+    const int tid = threadIdx.x;
+    const int s = tid >> 5;   // 0..5 (6 warps)
+    const int lane = tid & 31;
+
+    if (tid == 0 && state->eta[m] < 0.0f) {
+        atomicOr(&state->overflow_flag, 4u);
+    }
+
+    int32_t bt = -1;
+    float bv = 0.0f;
+    if (d_bias_tok != nullptr && d_bias_val != nullptr && bias_B > 0) {
+        const int b = (bias_V_per > 1) ? ((bias_base_row + m) / bias_V_per) : (bias_base_row + m);
+        if (b < bias_B) {
+            bt = __ldg(d_bias_tok + b);
+            bv = __ldg(d_bias_val + b);
+        }
+    }
+
+    const int32_t v_ver = (d_verify_toks != nullptr && (m + 1) < M) ? __ldg(d_verify_toks + m + 1) : -1;
+    auto default_hot = [&](int r) -> int32_t {
+        if (r >= V) return -1;
+        return (row_to_vocab != nullptr) ? __ldg(row_to_vocab + r) : r;
+    };
+
+    int32_t vid = -1;
+    if (s == 0) {
+        vid = (v_ver >= 0 && v_ver < V) ? v_ver : default_hot(0);
+    } else if (s <= 4) {
+        const int idx = s - 1;
+        int32_t cand = (d_seed_cands != nullptr) ? __ldg(d_seed_cands + m * 4 + idx) : -1;
+        if (cand < 0 || cand >= V || cand == v_ver) {
+            cand = default_hot(s);
+            if (cand == v_ver) cand = default_hot(s + 4);
+        }
+        vid = cand;
+    } else {
+        vid = (bt >= 0 && bt < V) ? bt : -1;
+    }
+
+    __shared__ int32_t  s_vid[6];
+    __shared__ float    s_score[6];
+    __shared__ uint64_t s_key[6];
+
+    if (vid >= 0 && vid < V) {
+        const __nv_bfloat16* h_m = h_rows + static_cast<size_t>(m) * K;
+        float acc = affq4_exact_dot_warp<IS_FP8>(W_bf16, W_fp8, S_ue8m0, h_m, vid, K, lane);
+        if (lane == 0) {
+            if (bt >= 0 && vid == bt) acc += bv;
+            const uint32_t u = affq4_float_to_ordered_u32(acc);
+            const uint64_t key = (static_cast<uint64_t>(u) << 32) | static_cast<uint64_t>(V - 1 - vid);
+            s_vid[s]   = vid;
+            s_score[s] = acc;
+            s_key[s]   = key;
+        }
+    } else if (lane == 0) {
+        s_vid[s]   = -1;
+        s_score[s] = -INFINITY;
+        s_key[s]   = 0ULL;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        uint64_t best_key = 0ULL;
+        float best_score = -INFINITY;
+        for (int i = 0; i < 6; ++i) {
+            if (s_vid[i] >= 0 && s_key[i] > best_key) {
+                best_key = s_key[i];
+                best_score = s_score[i];
+            }
+        }
+        if (best_key != 0ULL) {
+            if (packed_best != nullptr) {
+                atomicMax(reinterpret_cast<unsigned long long*>(packed_best + m),
+                          static_cast<unsigned long long>(best_key));
+            }
+            if (isfinite(best_score)) {
+                atomicMax(&state->tau_u32[m], affq4_float_to_ordered_u32(best_score));
+            }
+        }
+
+        // Speculative Prefix Early-Rejection: if ANY runner-up strictly beats verify_toks[m+1]
+        // under the exact w_lm_head_ weights, position m is provably rejected -> skip m' > m!
+        const bool chain_ok = early_reject_chain &&
+            (d_chain_mode_flag == nullptr || __ldg(d_chain_mode_flag) != 1u);
+        if (chain_ok && v_ver >= 0 && v_ver < V && s_vid[0] == v_ver) {
+            const uint64_t ver_key = s_key[0];
+            bool beaten = false;
+            for (int i = 1; i < 6; ++i) {
+                if (s_vid[i] >= 0 && s_vid[i] != v_ver && s_key[i] > ver_key) {
+                    beaten = true;
+                }
+            }
+            if (beaten) {
+                atomicMin(&state->j_max, m);
+            }
+        }
+    }
+}
+
+// Stage 3: Exact w_lm_head_ Overflow Refinement on all v in O_m (d_ovf_ids[m, 0..n_ovf-1]).
+// Fixed grid = dim3(32, M_act), Block = 128 (4 warps/CTA = 128 warps/token).
+template <bool IS_FP8>
+__global__ void __launch_bounds__(128, 4) affq4_stage3_exact_overflow_kernel(
+    const __nv_bfloat16* __restrict__ W_bf16,
+    const uint8_t*       __restrict__ W_fp8,
+    const uint8_t*       __restrict__ S_ue8m0,
+    const __nv_bfloat16* __restrict__ h_rows,        // [M, K]
+    const int32_t*       __restrict__ d_ovf_ids,     // [M, stage2_cap]
+    const int32_t*       __restrict__ d_bias_tok,    // optional [B]
+    const float*         __restrict__ d_bias_val,    // optional [B]
+    AffQ4CertState*      __restrict__ state,
+    uint64_t*            __restrict__ packed_best,   // optional [M]
+    float*               __restrict__ d_ovf_scores,  // optional [M, stage2_cap]
+    int                               M_act,
+    int                               V,
+    int                               K,
+    uint32_t                          stage2_cap,
+    int                               bias_B,
+    int                               bias_V_per,
+    int                               bias_base_row)
+{
+    const int m = blockIdx.y;
+    if (m >= M_act) return;
+
+    const uint32_t ovf_flag = state->overflow_flag;
+    const int j_max = state->j_max;
+    if (blockIdx.x == 0 && m == 0 && threadIdx.x == 0) {
+        state->last_stage1_surv = state->stage1_surv_cnt;
+        state->last_early_reject_jmax = static_cast<uint32_t>(max(0, j_max));
+        state->last_fallback_triggered = (ovf_flag != 0u) ? 1u : 0u;
+        uint32_t tot = 0u;
+        for (int i = 0; i < M_act; ++i) {
+            if (i <= j_max) tot += state->stage2_ovf_cnt[i];
+        }
+        state->last_stage2_ovf_total = tot;
+    }
+
+    if (ovf_flag != 0u || m > j_max) return;
+    const uint32_t n_ovf = min(state->stage2_ovf_cnt[m], stage2_cap);
+    if (n_ovf == 0u) return;
+
+    int32_t bt = -1;
+    float bv = 0.0f;
+    if (d_bias_tok != nullptr && d_bias_val != nullptr && bias_B > 0) {
+        const int b = (bias_V_per > 1) ? ((bias_base_row + m) / bias_V_per) : (bias_base_row + m);
+        if (b < bias_B) {
+            bt = __ldg(d_bias_tok + b);
+            bv = __ldg(d_bias_val + b);
+        }
+    }
+
+    const int lane = threadIdx.x & 31;
+    const uint32_t warp_id = static_cast<uint32_t>(blockIdx.x * 4 + (threadIdx.x >> 5));
+    const uint32_t warp_stride = static_cast<uint32_t>(gridDim.x * 4);
+    const __nv_bfloat16* h_m = h_rows + static_cast<size_t>(m) * K;
+    const int32_t* ids_m = d_ovf_ids + static_cast<size_t>(m) * stage2_cap;
+    float* scores_m = (d_ovf_scores != nullptr) ? (d_ovf_scores + static_cast<size_t>(m) * stage2_cap) : nullptr;
+
+    for (uint32_t c = warp_id; c < n_ovf; c += warp_stride) {
+        const int32_t vid = __ldg(ids_m + c);
+        if (vid < 0 || vid >= V) {
+            if (lane == 0 && scores_m != nullptr) scores_m[c] = -INFINITY;
+            continue;
+        }
+        float acc = affq4_exact_dot_warp<IS_FP8>(W_bf16, W_fp8, S_ue8m0, h_m, vid, K, lane);
+        if (lane == 0) {
+            if (bt >= 0 && vid == bt) acc += bv;
+            if (packed_best != nullptr) atomic_max_logit_row(packed_best + m, acc, vid, V);
+            if (scores_m != nullptr) scores_m[c] = acc;
+        }
+    }
+}
+
+// Stage 3B (T > 0 certified top-K/top-P): Bitonic top-k_out compaction of O_m into (out_cand_ids, out_cand_vals).
+// Grid = (M_act), Block = 256. Skipped immediately if overflow_flag != 0 (handled by exact fallback).
+__global__ void affq4_compact_topk_kernel(
+    const int32_t*        __restrict__ d_ovf_ids,      // [M, stage2_cap]
+    const float*          __restrict__ d_ovf_scores,   // [M, stage2_cap]
+    const AffQ4CertState* __restrict__ state,
+    int32_t*              __restrict__ out_cand_ids,   // [M, k_out]
+    float*                __restrict__ out_cand_vals,  // [M, k_out]
+    int                                M_act,
+    int                                k_out,
+    uint32_t                           stage2_cap)
+{
+    if (state->overflow_flag != 0u) return;
+    const int m = blockIdx.x;
+    if (m >= M_act || k_out <= 0 || k_out > 2048) return;
+
+    const int tid = threadIdx.x;
+    const uint32_t n_ovf = min(state->stage2_ovf_cnt[m], min(stage2_cap, 2048u));
+    const int sort_n = (n_ovf <= 512u && k_out <= 512) ? 512 : 2048;
+
+    __shared__ float   s_v[2048];
+    __shared__ int32_t s_id[2048];
+
+    const int32_t* ids_m = d_ovf_ids + static_cast<size_t>(m) * stage2_cap;
+    const float*   val_m = d_ovf_scores + static_cast<size_t>(m) * stage2_cap;
+    for (int i = tid; i < sort_n; i += 256) {
+        if (static_cast<uint32_t>(i) < n_ovf) {
+            s_v[i]  = val_m[i];
+            s_id[i] = ids_m[i];
+        } else {
+            s_v[i]  = -INFINITY;
+            s_id[i] = -1;
+        }
+    }
+    __syncthreads();
+
+    auto better = [](float va, int32_t ia, float vb, int32_t ib) -> bool {
+        if (va != vb) return va > vb;
+        if (ia < 0) return false;
+        if (ib < 0) return true;
+        return ia < ib;
+    };
+
+    for (int k = 2; k <= sort_n; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int p = tid; p < (sort_n >> 1); p += 256) {
+                const int lo = ((p & ~(j - 1)) << 1) | (p & (j - 1));
+                const int hi = lo | j;
+                const bool desc = ((lo & k) == 0);
+                const float vlo = s_v[lo], vhi = s_v[hi];
+                const int32_t ilo = s_id[lo], ihi = s_id[hi];
+                const bool hi_wins = better(vhi, ihi, vlo, ilo);
+                if (desc ? hi_wins : !hi_wins) {
+                    s_v[lo] = vhi; s_v[hi] = vlo;
+                    s_id[lo] = ihi; s_id[hi] = ilo;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    int32_t* dst_ids = out_cand_ids + static_cast<size_t>(m) * k_out;
+    float*   dst_val = out_cand_vals + static_cast<size_t>(m) * k_out;
+    for (int i = tid; i < k_out; i += 256) {
+        dst_ids[i] = s_id[i];
+        dst_val[i] = s_v[i];
+    }
+}
+
+// Deterministic Overflow Fallback (100% CUDA-Graph Safe!):
+// Exits in 1 cycle (~2 us) whenever overflow_flag == 0.
+// If overflow_flag != 0, performs an exact full-vocab FP32 scan over all V rows so 0-ULP parity NEVER breaks.
+// Grid = dim3(192, M_act), Block = 128 (4 warps/CTA).
+template <bool IS_FP8>
+__global__ void __launch_bounds__(128, 4) affq4_fallback_exact_scan_kernel(
+    const __nv_bfloat16* __restrict__ W_bf16,
+    const uint8_t*       __restrict__ W_fp8,
+    const uint8_t*       __restrict__ S_ue8m0,
+    const __nv_bfloat16* __restrict__ h_rows,            // [M, K]
+    const int32_t*       __restrict__ d_bias_tok,        // optional [B]
+    const float*         __restrict__ d_bias_val,        // optional [B]
+    const AffQ4CertState* __restrict__ state,
+    uint64_t*            __restrict__ packed_best,       // optional [M]
+    float*               __restrict__ d_logits_fallback, // optional [M, V] (for T>0 top-K fallback)
+    int                               M_act,
+    int                               V,
+    int                               K,
+    int                               bias_B,
+    int                               bias_V_per,
+    int                               bias_base_row)
+{
+    if (state->overflow_flag == 0u) return;
+    const int m = blockIdx.y;
+    if (m >= M_act || m > state->j_max) return;
+
+    int32_t bt = -1;
+    float bv = 0.0f;
+    if (d_bias_tok != nullptr && d_bias_val != nullptr && bias_B > 0) {
+        const int b = (bias_V_per > 1) ? ((bias_base_row + m) / bias_V_per) : (bias_base_row + m);
+        if (b < bias_B) {
+            bt = __ldg(d_bias_tok + b);
+            bv = __ldg(d_bias_val + b);
+        }
+    }
+
+    const int lane = threadIdx.x & 31;
+    const int warp_id = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int warp_stride = gridDim.x * 4;
+    const __nv_bfloat16* h_m = h_rows + static_cast<size_t>(m) * K;
+    float* log_m = (d_logits_fallback != nullptr) ? (d_logits_fallback + static_cast<size_t>(m) * V) : nullptr;
+
+    for (int row = warp_id; row < V; row += warp_stride) {
+        float acc = affq4_exact_dot_warp<IS_FP8>(W_bf16, W_fp8, S_ue8m0, h_m, row, K, lane);
+        if (lane == 0) {
+            if (bt >= 0 && row == bt) acc += bv;
+            if (packed_best != nullptr) atomic_max_logit_row(packed_best + m, acc, row, V);
+            if (log_m != nullptr) log_m[row] = acc;
+        }
+    }
+}
+
+// Guarded T > 0 overflow fallback top-K extractor (exits in 1 cycle when overflow_flag == 0).
+__global__ void affq4_fallback_mod256_pass1_kernel(
+    const float*          __restrict__ d_logits,
+    const AffQ4CertState* __restrict__ state,
+    float*                __restrict__ tmp_v1,
+    int32_t*              __restrict__ tmp_i1,
+    float*                __restrict__ tmp_v2,
+    int32_t*              __restrict__ tmp_i2,
+    int                                V)
+{
+    if (state->overflow_flag == 0u) return;
+    const int cta = blockIdx.x;
+    const int m   = blockIdx.y;
+    const int tid = threadIdx.x;
+    const float* row = d_logits + static_cast<size_t>(m) * V;
+    float b1 = -INFINITY, b2 = -INFINITY;
+    int32_t i1 = tid, i2 = tid;
+    for (int i = cta * 256 + tid; i < V; i += 8192) {
+        const float v = row[i];
+        if (v > b1) { b2 = b1; i2 = i1; b1 = v; i1 = i; }
+        else if (v > b2) { b2 = v; i2 = i; }
+    }
+    const size_t out_idx = static_cast<size_t>(m) * 8192 + cta * 256 + tid;
+    tmp_v1[out_idx] = b1; tmp_i1[out_idx] = i1;
+    tmp_v2[out_idx] = b2; tmp_i2[out_idx] = i2;
+}
+
+__global__ void affq4_fallback_mod256_pass2_kernel(
+    const float*          __restrict__ tmp_v1,
+    const int32_t*        __restrict__ tmp_i1,
+    const float*          __restrict__ tmp_v2,
+    const int32_t*        __restrict__ tmp_i2,
+    const AffQ4CertState* __restrict__ state,
+    int32_t*              __restrict__ out_cand_ids,
+    float*                __restrict__ out_cand_vals,
+    int                                k_out)
+{
+    if (state->overflow_flag == 0u) return;
+    const int m = blockIdx.x;
+    const int tid = threadIdx.x;
+    const size_t base_in = static_cast<size_t>(m) * 8192;
+    float b1 = -INFINITY, b2 = -INFINITY;
+    int32_t i1 = tid, i2 = tid;
+    for (int cta = 0; cta < 32; ++cta) {
+        const size_t idx = base_in + cta * 256 + tid;
+        const float v1 = tmp_v1[idx], v2 = tmp_v2[idx];
+        const int32_t id1 = tmp_i1[idx], id2 = tmp_i2[idx];
+        if (v1 > b1) { b2 = b1; i2 = i1; b1 = v1; i1 = id1; }
+        else if (v1 > b2 && id1 != i1) { b2 = v1; i2 = id1; }
+        if (v2 > b1) { b2 = b1; i2 = i1; b1 = v2; i1 = id2; }
+        else if (v2 > b2 && id2 != i1) { b2 = v2; i2 = id2; }
+    }
+    __shared__ float   sv[512];
+    __shared__ int32_t si[512];
+    sv[2 * tid]     = b1; si[2 * tid]     = i1;
+    sv[2 * tid + 1] = b2; si[2 * tid + 1] = i2;
+    __syncthreads();
+
+    for (int k = 2; k <= 512; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const int lo = ((tid & ~(j - 1)) << 1) | (tid & (j - 1));
+            const int hi = lo | j;
+            const bool desc = ((lo & k) == 0);
+            const float vlo = sv[lo], vhi = sv[hi];
+            if (desc ? (vlo < vhi) : (vlo > vhi)) {
+                sv[lo] = vhi; sv[hi] = vlo;
+                const int32_t ti = si[lo]; si[lo] = si[hi]; si[hi] = ti;
+            }
+            __syncthreads();
+        }
+    }
+    int32_t* dst_ids = out_cand_ids + static_cast<size_t>(m) * k_out;
+    float*   dst_val = out_cand_vals + static_cast<size_t>(m) * k_out;
+    for (int i = tid; i < k_out; i += 256) {
+        dst_ids[i] = si[i];
+        dst_val[i] = sv[i];
+    }
+}
+
+// Unified Host Launcher for the 3-Stage 0-ULP Certified AffQ4 LM Head Pipeline (M = 1..16, 100% CUDA-Graph Safe!)
+inline cudaError_t launch_affq4_cert_lm_head_v11(
+    bool                 is_fp8,
+    const __nv_bfloat16* W_bf16,
+    const uint8_t*       W_fp8,
+    const uint8_t*       S_ue8m0,
+    const uint8_t*       W_hi2,
+    const __half2*       SM_g64,
+    const __half*        rho_hi,
+    const uint8_t*       W_lo2,
+    const __half*        rho_4b,
+    const int32_t*       row_to_vocab,
+    const __nv_bfloat16* final_norm,
+    const __nv_bfloat16* h_rows,
+    __half*              d_x_h,
+    float*               d_x_gsum,
+    AffQ4CertState*      d_state,
+    int32_t*             d_hi_surv,
+    float*               d_hi_surv_y,
+    int32_t*             d_ovf_ids,
+    float*               d_ovf_scores,
+    uint64_t*            d_packed_best,
+    int                  M_act,
+    int                  V,
+    int                  K,
+    float                gamma_cut         = 0.0f,
+    const int32_t*       d_verify_toks     = nullptr,
+    const int32_t*       d_seed_cands      = nullptr,
+    bool                 early_reject_chain = false,
+    const uint32_t*      d_chain_mode_flag = nullptr,
+    const int32_t*       d_bias_tok        = nullptr,
+    const float*         d_bias_val        = nullptr,
+    int                  bias_B            = 0,
+    int                  bias_V_per        = 1,
+    int                  bias_base_row     = 0,
+    uint32_t             stage1_cap        = AffQ4CertState::kDefaultStage1Cap,
+    uint32_t             stage2_cap        = AffQ4CertState::kDefaultStage2Cap,
+    int32_t*             out_cand_ids      = nullptr,
+    float*               out_cand_vals     = nullptr,
+    int                  k_out             = 0,
+    float*               d_logits_fallback = nullptr,
+    float*               d_tmp_v1          = nullptr,
+    int32_t*             d_tmp_i1          = nullptr,
+    float*               d_tmp_v2          = nullptr,
+    int32_t*             d_tmp_i2          = nullptr,
+    cudaStream_t         stream            = nullptr)
+{
+    if (M_act <= 0 || M_act > AffQ4CertState::kMaxM || V <= 0 || K <= 0 || (K & 63) != 0 ||
+        !W_hi2 || !SM_g64 || !rho_hi || !W_lo2 || !rho_4b || !h_rows ||
+        !d_x_h || !d_x_gsum || !d_state || !d_hi_surv || !d_hi_surv_y || !d_ovf_ids) {
+        return cudaErrorInvalidValue;
+    }
+    if (is_fp8 && (!W_fp8 || !S_ue8m0)) return cudaErrorInvalidValue;
+    if (!is_fp8 && !W_bf16) return cudaErrorInvalidValue;
+
+    const bool want_topk = (out_cand_ids != nullptr && out_cand_vals != nullptr && k_out > 0);
+    const bool er_en = early_reject_chain && !want_topk && (gamma_cut <= 0.0f);
+
+    // Pre-Stage: X_h + X_gsum + channel-preconditioned eta_m + state reset
+    affq4_prep_input_kernel<<<M_act, 256, 0, stream>>>(
+        h_rows, final_norm, d_x_h, d_x_gsum, d_state, d_packed_best, M_act, K);
+
+    // Stage 0: Exact Seed + Speculative Prefix Early-Rejection
+    if (is_fp8) {
+        affq4_stage0_seed_early_reject_kernel<true><<<M_act, 192, 0, stream>>>(
+            nullptr, W_fp8, S_ue8m0, h_rows, row_to_vocab, d_verify_toks, d_seed_cands,
+            d_bias_tok, d_bias_val, d_chain_mode_flag, d_state, d_packed_best,
+            M_act, V, K, er_en, bias_B, bias_V_per, bias_base_row);
+    } else {
+        affq4_stage0_seed_early_reject_kernel<false><<<M_act, 192, 0, stream>>>(
+            W_bf16, nullptr, nullptr, h_rows, row_to_vocab, d_verify_toks, d_seed_cands,
+            d_bias_tok, d_bias_val, d_chain_mode_flag, d_state, d_packed_best,
+            M_act, V, K, er_en, bias_B, bias_V_per, bias_base_row);
+    }
+
+    // Stage 1: Plane Hi HMMA Scan
+    cudaError_t err = launch_affq4_stage1_plane_hi(
+        W_hi2, SM_g64, rho_hi, d_x_h, d_x_gsum, row_to_vocab,
+        d_bias_tok, d_bias_val, d_state, d_hi_surv, d_hi_surv_y,
+        M_act, V, K, gamma_cut, stage1_cap, bias_B, bias_V_per, bias_base_row, stream);
+    if (err != cudaSuccess) return err;
+
+    // Stage 2: Plane Lo Refinement
+    err = launch_affq4_stage2_plane_lo(
+        W_lo2, SM_g64, rho_4b, d_x_h, d_x_gsum, row_to_vocab,
+        d_state, d_hi_surv, d_hi_surv_y, d_ovf_ids,
+        M_act, K, gamma_cut, stage1_cap, stage2_cap, stream);
+    if (err != cudaSuccess) return err;
+
+    // Stage 3: Exact Overflow Refinement
+    const dim3 s3_grid(32, M_act);
+    if (is_fp8) {
+        affq4_stage3_exact_overflow_kernel<true><<<s3_grid, 128, 0, stream>>>(
+            nullptr, W_fp8, S_ue8m0, h_rows, d_ovf_ids, d_bias_tok, d_bias_val,
+            d_state, d_packed_best, want_topk ? d_ovf_scores : nullptr,
+            M_act, V, K, stage2_cap, bias_B, bias_V_per, bias_base_row);
+    } else {
+        affq4_stage3_exact_overflow_kernel<false><<<s3_grid, 128, 0, stream>>>(
+            W_bf16, nullptr, nullptr, h_rows, d_ovf_ids, d_bias_tok, d_bias_val,
+            d_state, d_packed_best, want_topk ? d_ovf_scores : nullptr,
+            M_act, V, K, stage2_cap, bias_B, bias_V_per, bias_base_row);
+    }
+
+    if (want_topk && d_ovf_scores != nullptr) {
+        affq4_compact_topk_kernel<<<M_act, 256, 0, stream>>>(
+            d_ovf_ids, d_ovf_scores, d_state, out_cand_ids, out_cand_vals,
+            M_act, k_out, stage2_cap);
+    }
+
+    // Deterministic Overflow Fallback (exits in 1 cycle when overflow_flag == 0!)
+    const dim3 fb_grid(192, M_act);
+    if (is_fp8) {
+        affq4_fallback_exact_scan_kernel<true><<<fb_grid, 128, 0, stream>>>(
+            nullptr, W_fp8, S_ue8m0, h_rows, d_bias_tok, d_bias_val,
+            d_state, d_packed_best, want_topk ? d_logits_fallback : nullptr,
+            M_act, V, K, bias_B, bias_V_per, bias_base_row);
+    } else {
+        affq4_fallback_exact_scan_kernel<false><<<fb_grid, 128, 0, stream>>>(
+            W_bf16, nullptr, nullptr, h_rows, d_bias_tok, d_bias_val,
+            d_state, d_packed_best, want_topk ? d_logits_fallback : nullptr,
+            M_act, V, K, bias_B, bias_V_per, bias_base_row);
+    }
+
+    if (want_topk && d_logits_fallback != nullptr && d_tmp_v1 && d_tmp_i1 && d_tmp_v2 && d_tmp_i2) {
+        affq4_fallback_mod256_pass1_kernel<<<dim3(32, M_act), 256, 0, stream>>>(
+            d_logits_fallback, d_state, d_tmp_v1, d_tmp_i1, d_tmp_v2, d_tmp_i2, V);
+        affq4_fallback_mod256_pass2_kernel<<<M_act, 256, 0, stream>>>(
+            d_tmp_v1, d_tmp_i1, d_tmp_v2, d_tmp_i2, d_state, out_cand_ids, out_cand_vals, k_out);
+    }
+
+    return cudaGetLastError();
+}
+
+// ============================================================================
 // 10. Zero-Sync CUDA-Graph Glue Kernels for Fused 1-Graph MTP-3 Speculative Round
 // ============================================================================
 __global__ void unpack_best_to_tok_kernel(
@@ -6020,7 +6743,8 @@ __global__ void draft_top1_conf_kernel(
     const float* __restrict__ cand_vals,    // [num_cands] exact rescored logits
     int32_t* __restrict__ dst_tok,          // [1] optional device token target (e.g. d_token_ids_)
     DraftConfOut* __restrict__ dst_out,     // [1] writes {tok, p_top1}
-    int num_cands = 512) {
+    int num_cands = 512,
+    int32_t* __restrict__ dst_top4 = nullptr) { // optional [4] top-4 draft candidates for AffQ4 Stage-0 seed!
 
     const int tid = threadIdx.x; // 0..255
     const int warp = tid >> 5;
@@ -6063,6 +6787,26 @@ __global__ void draft_top1_conf_kernel(
         }
         s_max_v = gbv;
         s_best_id = gbid;
+        if (dst_top4 != nullptr) {
+            // Capture top-4 distinct rescored draft candidates (scan top-32 W2-ordered cands + all 8 warp winners!)
+            float tv[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+            int32_t ti[4] = {-1, -1, -1, -1};
+            auto ins = [&](float vw, int32_t iw) {
+                if (!isfinite(vw) || iw < 0 || iw == 0x7FFFFFFF) return;
+                for (int k = 0; k < 4; ++k) if (ti[k] == iw) return;
+                for (int k = 0; k < 4; ++k) {
+                    if (vw > tv[k] || (vw == tv[k] && (ti[k] < 0 || iw < ti[k]))) {
+                        for (int j = 3; j > k; --j) { tv[j] = tv[j - 1]; ti[j] = ti[j - 1]; }
+                        tv[k] = vw; ti[k] = iw;
+                        return;
+                    }
+                }
+            };
+            const int lim = (num_cands < 32) ? num_cands : 32;
+            for (int i = 0; i < lim; ++i) ins(cand_vals[i], cand_ids[i]);
+            for (int w = 0; w < 8; ++w) ins(s_warp_v[w], s_warp_id[w]);
+            for (int k = 0; k < 4; ++k) dst_top4[k] = ti[k];
+        }
     }
     __syncthreads();
 

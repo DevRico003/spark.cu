@@ -58,7 +58,7 @@ KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DI
 
 .PHONY: all host cuda bench engine spark-cu test_host test_loader test_tekken test_http_server \
         test_spec_tree test_suffix_automaton test_sparse_w2 test_nvfp4_wht16 test_gdp_v8 test_prefill_v8 \
-        test_topk_equiv test_v107_wr_race test_draft_context test_batched_suffix test_mtp_adaptive bench_indexer clean
+        test_topk_equiv test_v107_wr_race test_affq4_lm_head test_draft_context test_batched_suffix test_mtp_adaptive bench_indexer clean
 
 all: engine
 
@@ -83,6 +83,7 @@ test_prefix_plan: $(BUILD_DIR)/test_prefix_plan
 test_scheduler: $(BUILD_DIR)/test_scheduler
 test_kv_headroom: $(BUILD_DIR)/test_kv_headroom
 test_v107_wr_race: $(BUILD_DIR)/test_v107_wr_race
+test_affq4_lm_head: $(BUILD_DIR)/test_affq4_lm_head
 test_draft_context: $(BUILD_DIR)/test_draft_context
 	./$(BUILD_DIR)/test_draft_context
 test_batched_suffix: $(BUILD_DIR)/test_batched_suffix
@@ -171,6 +172,9 @@ $(BUILD_DIR)/test_topk_equiv: $(TEST_DIR)/test_topk_equiv.cu $(KERNEL_HDRS) | $(
 	$(NVCC) $(NVCCFLAGS) $< -o $@
 
 $(BUILD_DIR)/test_v107_wr_race: $(TEST_DIR)/test_v107_wr_race.cu $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $< -o $@
+
+$(BUILD_DIR)/test_affq4_lm_head: $(TEST_DIR)/test_affq4_lm_head.cu $(KERNEL_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@
 
 clean:
