@@ -821,6 +821,17 @@ struct DFlashLayerWeights {
     bool use_rope = true;                              // false for no_rope_layers (L4)
 };
 
+#ifndef CHONK_DFLASH_CONF_OUT_DEFINED
+#define CHONK_DFLASH_CONF_OUT_DEFINED
+struct DFlashConfOut {
+    float e_acc        = 0.0f; // Cumulative expected acceptance sum_{p=0}^{M-1} prod_{j<=p} q_j
+    float tail_surv    = 0.0f; // Survival probability at last drafted slot prod_{j=0}^{M-1} q_j
+    float mean_q       = 0.0f; // Mean calibrated per-slot acceptance probability
+    float e_acc_proj15 = 0.0f; // Geometric-tail projected expected acceptance up to M=15
+};
+static_assert(sizeof(DFlashConfOut) == 16, "DFlashConfOut must be 16 bytes");
+#endif
+
 struct DFlashWeights {
     bool loaded = false;
     int num_layers = 5;
@@ -1097,7 +1108,8 @@ public:
         bool allow_shortlist,
         int32_t* out_verify_toks,
         int32_t* out_cand_ids_opt = nullptr,
-        float* out_cand_probs_opt = nullptr);
+        float* out_cand_probs_opt = nullptr,
+        DFlashConfOut* out_conf_opt = nullptr);
     // V10.4 Zero-Sync 1-Graph Fused [Ingest(T_sync) -> DFlash2 Draft(B) -> Trunk Verify(B)] for BOTH T=0 and T>0!
     void step_dflash_fused_c1(
         int slot,
@@ -1113,7 +1125,8 @@ public:
         int32_t* out_df_cand_ids_opt = nullptr,
         float* out_df_cand_probs_opt = nullptr,
         int32_t* out_t_cand_ids_opt = nullptr,
-        float* out_t_cand_vals_opt = nullptr);
+        float* out_t_cand_vals_opt = nullptr,
+        DFlashConfOut* out_conf_opt = nullptr);
 
     // V3 C1 Zero-Sync 1-Graph Fused MTP-3/4/5/6 Speculative Round for any active slot (0..7)!
     //   - Reads verify hiddens from slot pool [slot, 0..T_sync-1], runs T_sync MTP sync + (K-1) chained drafts
@@ -1923,8 +1936,14 @@ private:
     bool dflash_capture_taps_ = false;
     int  dflash_tap_row_start_ = 0;
     __nv_bfloat16* d_dflash_taps_ = nullptr;        // [dflash_tap_cap_, 5 * 3072] packed trunk block_readout taps
-    __nv_bfloat16* d_dflash_k_cache_[5] = {};       // L0..L3: [4096, 1024], L4: [dflash_max_ctx_, 1024]
+    __nv_bfloat16* d_dflash_k_cache_[5] = {};       // L0..L3: [4096, 1024], L4: [dflash_max_ctx_, 1024] (BF16 path)
     __nv_bfloat16* d_dflash_v_cache_[5] = {};
+    uint8_t*       d_dflash_k_cache_fp8_[5] = {};   // Wave 1A: FP8 E4M3 DFlash2 KV cache (SPARK_V11_DFLASH_FP8_KV=1)
+    uint8_t*       d_dflash_v_cache_fp8_[5] = {};
+    float2*        d_dflash_kv_scale_[5] = {};      // Wave 1A: exact per-(token, kv_head) FP32 (.x=k_sc, .y=v_sc)
+    bool           dflash_fast_enabled_ = false;    // Wave 1A: SPARK_V11_DFLASH_FAST=1 (fc WHT16-NVFP4 + 384t RMSNorm)
+    bool           dflash_fp8_kv_ = false;          // Wave 1A: SPARK_V11_DFLASH_FP8_KV=1
+    DFlashConfOut* d_dflash_conf_ = nullptr;        // Wave 1A: [1] zero-extra-sync forward-looking confidence summary
     __nv_bfloat16* d_dflash_ctx_c_ = nullptr;       // [dflash_tap_cap_, 3072] projected context
     __nv_bfloat16* d_dflash_ctx_kv_ = nullptr;      // [dflash_tap_cap_, 2048]
     __nv_bfloat16* d_dflash_h_ = nullptr;           // [16, 3072]
