@@ -351,8 +351,8 @@ __global__ void __launch_bounds__(192, 4) moe_w2_sparse_v10_m4_12_kernel(
     const int d0      = warp_id * 128 + (lane << 2);   // 4 outputs/lane -> 0..764
     const uint64_t l2_pol = sw2_l2_evict_first_policy();
 
-    // Compact in-CTA LPT chunk list + exact D'Hondt per-chunk SPLIT_K schedule (supports up to 224 chunks -> M <= 16+)
-    static constexpr int kMaxChunks = 224;
+    // Compact in-CTA LPT chunk list + exact D'Hondt per-chunk SPLIT_K schedule (supports up to 256 chunks -> M=16 x k=16!)
+    static constexpr int kMaxChunks = 256;
     __shared__ uint8_t  s_u_cnt_tmp[kMaxChunks];
     __shared__ uint8_t  s_ch_u[kMaxChunks];
     __shared__ uint8_t  s_ch_off[kMaxChunks];
@@ -2333,7 +2333,7 @@ __global__ void __launch_bounds__(128, 6) moe_w1_mxfp4_v10_m9_16_list_kernel(
     const int t     = wlane & 3;                     // 0..3 (TC col/k lane)
     const int sh    = t << 3;                        // 0, 8, 16, 24
 
-    static constexpr int kMaxW1Chunks = 224;
+    static constexpr int kMaxW1Chunks = 256;
     static constexpr int kHalf        = 384;
     static constexpr int kBlocks      = 24;
 

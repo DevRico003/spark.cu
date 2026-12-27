@@ -2746,8 +2746,8 @@ __global__ void __launch_bounds__(192, 5) moe_w2_left_wht64_colsp_v11_kernel(
     const int kg4_stride = (KG + 3) >> 2;              // 32 for N_mid=4096
     const uint64_t l2_pol = v11_l2_evict_policy();
 
-    // Compact in-CTA LPT chunk list (0 separate task-builder launch!)
-    static constexpr int kMaxChunks = 160;
+    // Compact in-CTA LPT chunk list (0 separate task-builder launch! 256 supports up to M=16 x k=16!)
+    static constexpr int kMaxChunks = 256;
     __shared__ uint8_t  s_ch_u[kMaxChunks];
     __shared__ uint8_t  s_ch_off[kMaxChunks];
     __shared__ uint8_t  s_ch_cnt[kMaxChunks];
@@ -2782,7 +2782,7 @@ __global__ void __launch_bounds__(192, 5) moe_w2_left_wht64_colsp_v11_kernel(
                 ++n;
             }
         } else {
-            const int u_lim = (U < 160) ? U : 160;
+            const int u_lim = (U < kMaxChunks) ? U : kMaxChunks;
             for (int target = 4; target >= 1; --target) {
                 for (int u = 0; u < u_lim && n < kMaxChunks; ++u) {
                     const int cnt_tot = IS_MASK
@@ -3662,7 +3662,7 @@ __global__ void __launch_bounds__(192, 5) moe_w2_left_wht64_colsp_mixed_v11_kern
     const int kg4_stride = (KG + 3) >> 2;
     const uint64_t l2_pol = v11_l2_evict_policy();
 
-    static constexpr int kMaxChunks = 160;
+    static constexpr int kMaxChunks = 256;
     __shared__ uint8_t  s_ch_u[kMaxChunks];
     __shared__ uint8_t  s_ch_off[kMaxChunks];
     __shared__ uint8_t  s_ch_cnt[kMaxChunks];
@@ -3692,7 +3692,7 @@ __global__ void __launch_bounds__(192, 5) moe_w2_left_wht64_colsp_mixed_v11_kern
                 ++n;
             }
         } else {
-            const int u_lim = (U < 160) ? U : 160;
+            const int u_lim = (U < kMaxChunks) ? U : kMaxChunks;
             for (int target = 4; target >= 1; --target) {
                 for (int u = 0; u < u_lim && n < kMaxChunks; ++u) {
                     const int cnt_tot = IS_MASK

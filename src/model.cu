@@ -56,6 +56,38 @@ static const bool g_stream_idx = (std::getenv("SPARK_LEGACY_INDEXER") == nullptr
 // Row-based path only: use the block-bound shortlist select instead of the fast select.
 static const bool g_use_shortlist = (std::getenv("SPARK_SHORTLIST") != nullptr);
 
+// V11 Entropy-Routed Dynamic Expert Compute (`k in [4..16]`), default OFF (0) for clean A/B isolation.
+struct V11EntropyK16Config {
+    bool  enabled = false;
+    int   k_min = 4;
+    int   k_max = 16;
+    float h_lo = 0.28f;
+    float h_hi = 0.62f;
+    int   edge_k_min = 6; // Early (0..3) and late (L-4..L-1) MoE layers keep k >= edge_k_min (0 disables)
+};
+
+static const V11EntropyK16Config& v11_entropy_k16_cfg() {
+    static const V11EntropyK16Config cfg = []() {
+        V11EntropyK16Config c{};
+        auto get_i = [](const char* name, int def) {
+            const char* e = std::getenv(name);
+            return (e != nullptr && *e != '\0') ? std::atoi(e) : def;
+        };
+        auto get_f = [](const char* name, float def) {
+            const char* e = std::getenv(name);
+            return (e != nullptr && *e != '\0') ? static_cast<float>(std::atof(e)) : def;
+        };
+        c.enabled = (get_i("SPARK_V11_MOE_ENTROPY_K16", 0) != 0);
+        c.k_min = std::max(1, std::min(16, get_i("SPARK_V11_MOE_K_MIN", 4)));
+        c.k_max = std::max(c.k_min, std::min(16, get_i("SPARK_V11_MOE_K_MAX", 16)));
+        c.h_lo = get_f("SPARK_V11_MOE_K_H_LO", 0.28f);
+        c.h_hi = get_f("SPARK_V11_MOE_K_H_HI", 0.62f);
+        c.edge_k_min = std::max(0, std::min(16, get_i("SPARK_V11_MOE_K_EDGE_MIN", 6)));
+        return c;
+    }();
+    return cfg;
+}
+
 using namespace chonk::kernels;
 
 #define CHONK_CUDA_CHECK(call)                                                           \
@@ -4175,8 +4207,9 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
         auto t_sw0 = std::chrono::steady_clock::now();
         auto* sw = new SpectralW1EngineState();
         sw->layers.resize(moe_w_.size());
-        CHONK_CUDA_CHECK(sw->scratch_main.allocate(8, cfg_.moe.num_experts_per_tok, cfg_.moe.expert_hidden_dim));
-        CHONK_CUDA_CHECK(sw->scratch_moe.allocate(8, cfg_.moe.num_experts_per_tok, cfg_.moe.expert_hidden_dim));
+        const int k_alloc = std::max(16, cfg_.moe.num_experts_per_tok);
+        CHONK_CUDA_CHECK(sw->scratch_main.allocate(8, k_alloc, cfg_.moe.expert_hidden_dim));
+        CHONK_CUDA_CHECK(sw->scratch_moe.allocate(8, k_alloc, cfg_.moe.expert_hidden_dim));
 
         // Map moe_slot -> ckpt_layer_idx
         std::vector<int> moe_slot_to_ckpt(moe_w_.size(), -1);
@@ -4902,8 +4935,9 @@ void NemoChonkEngine::ensure_scratch(int T) {
     alloc_t(d_int4_gsum_, B * (cfg_.hidden_dim / 32));
     alloc_t(d_fp8_x_h_moe_, static_cast<size_t>(kMaxBatchSlots) * cfg_.hidden_dim);
     alloc_t(d_int4_gsum_moe_, static_cast<size_t>(kMaxBatchSlots) * (cfg_.hidden_dim / 32));
-    alloc_t(d_moe_w2_tmp_, 50ULL * 5 * 768);
-    alloc_t(d_moe_h_nz_mask_, static_cast<size_t>(kMaxVerifySlots) * 10 * 128);
+    // V11 MoE decode/verify scratch sized for up to k_max=16 dynamic entropy routing (+~6.3 MiB total)
+    alloc_t(d_moe_w2_tmp_, 80ULL * 5 * 768);
+    alloc_t(d_moe_h_nz_mask_, static_cast<size_t>(kMaxVerifySlots) * 16 * 128);
     if (!opts_.fitq_eora_file.empty()) {
         for (int si = 0; si < 2; ++si) {
             alloc_t(d_fitq_dense_z_[si],    16ULL * 64);
@@ -4973,21 +5007,21 @@ void NemoChonkEngine::ensure_scratch(int T) {
     alloc_t(d_idx_topk_len_, B);
 
     alloc_t(d_router_logits_, B * 512 * 3); // Wave 5A: 3x for GATE_SPLIT_K=3 partials!
-    alloc_t(d_topk_ids_, B * 10);
-    alloc_t(d_topk_w_, B * 10);
+    alloc_t(d_topk_ids_, B * 16);
+    alloc_t(d_topk_w_, B * 16);
     alloc_t(d_lat_in_bf16_, B * 768);
     alloc_t(d_lat_in_f32_, B * 768);
     alloc_t(d_lat_in_h_, B * 768);
-    alloc_t(d_moe_h_mid_, 16ULL * 10 * 4096); // FP32 fallback only used for T<=16!
-    alloc_t(d_moe_h_mid_h_, 64ULL * 10 * 4096); // FP16 used for T<=64 v8 sparse decode!
+    alloc_t(d_moe_h_mid_, 16ULL * 16 * 4096); // FP32 fallback only used for T<=16!
+    alloc_t(d_moe_h_mid_h_, 64ULL * 16 * 4096); // FP16 used for T<=64 v8 sparse decode (supports k_max=16)!
     alloc_t(d_lat_out_f32_, B * 768);
     alloc_t(d_lat_out_bf16_, B * 768);
     alloc_t(d_lat_normed_, B * 768);
     alloc_t(d_moe_num_unique_, 1);
     alloc_t(d_moe_unique_exp_, 512);
-    alloc_t(d_moe_unique_mask_, 80);
-    alloc_t(d_moe_unique_slot_, 80 * 8);
-    alloc_t(d_moe_unique_rw_, 80 * 8);
+    alloc_t(d_moe_unique_mask_, 128);
+    alloc_t(d_moe_unique_slot_, 128 * 8);
+    alloc_t(d_moe_unique_rw_, 128 * 8);
     alloc_t(d_moe_gate_done_cnt_, 2);
     CHONK_CUDA_CHECK(cudaMemset(d_moe_gate_done_cnt_, 0, 2 * sizeof(int32_t)));
     alloc_t(d_morph_mode_, 1);
@@ -5052,7 +5086,7 @@ void NemoChonkEngine::ensure_scratch(int T) {
     CHONK_CUDA_CHECK(cudaMalloc(&d_leviathan_res_, sizeof(LeviathanResult)));
     CHONK_CUDA_CHECK(cudaMalloc(&d_tree5_res_v10_, sizeof(Tree5VerifyResultV10)));
     alloc_t(d_lev_draft_toks_, kMaxVerifySlots);
-    alloc_t(d_moe_w2_det_partials_, 64ULL * 10 * 768);
+    alloc_t(d_moe_w2_det_partials_, 64ULL * 16 * 768);
     if (opts_.dosa_v10 && max_pages_per_seq_ > 0) {
         constexpr size_t kDosaMaxT = 16;
         dosa_max_cands_stride_ = std::min(std::max(opts_.max_seq_len, 4096), 131072);
@@ -8697,7 +8731,15 @@ void NemoChonkEngine::run_moe(
         return;
     }
 
-    // 1. Router (forced FP32 logits + score-space normalized sigmoid top-10)
+    // 1. Router (forced FP32 logits + score-space normalized sigmoid top-10 or V11 Entropy-Routed k in [4..16])
+    const V11EntropyK16Config& k16_cfg = v11_entropy_k16_cfg();
+    const bool entropy_k16_active = k16_cfg.enabled && !is_mtp && !has_wht64 &&
+        (T >= 1 && T <= 16) && (w.has_w2_col || use_fitq_w1 || use_fitq_w2 || opts_.use_h2_moe);
+    const int k_stride = entropy_k16_active ? k16_cfg.k_max : TOP_K;
+    const int k16_layer_min = entropy_k16_active
+        ? compute_entropy_layer_k_min(moe_slot, k16_cfg.k_min, k16_cfg.k_max, k16_cfg.edge_k_min, cfg_.num_moe_layers)
+        : TOP_K;
+
     //    V4/V7/V9 LExI / V9EdgeProtected Layer-Wise k_min[28] Schedule + mass_thresh + ratio_thresh + MTP k_min!
     const int layer_k_min = is_mtp
         ? std::max(1, std::min(TOP_K, opts_.mtp_moe_k))
@@ -8710,7 +8752,7 @@ void NemoChonkEngine::run_moe(
     const float layer_ratio = (!is_mtp && opts_.moe_adaptive_ratio > 0.0f)
         ? opts_.moe_adaptive_ratio : 0.0f;
     const int max_decode_T = w.has_w2_col ? 64 : 16;
-    const bool adaptive_moe = (is_mtp
+    const bool adaptive_moe = (!entropy_k16_active) && (is_mtp
         ? (layer_k_min < TOP_K)
         : (layer_k_min < TOP_K || opts_.moe_k_schedule > 0 || layer_mass > 0.0f || layer_ratio > 0.0f)) &&
         (opts_.use_h2_moe || has_wht64) &&
@@ -8738,7 +8780,7 @@ void NemoChonkEngine::run_moe(
     const bool will_use_mask_dedup = has_sparse_or_fitq && (T >= 2) &&
         ((T <= 6) || (T <= 8 && (use_fitq_w1 || use_fitq_w2 || use_qtip_eora_w1 || use_bp_w1 || sw1_layer != nullptr)));
     const bool will_use_list_dedup = has_sparse_or_fitq && (T >= 7 && T <= 16) && !will_use_mask_dedup;
-    const bool do_fused_dedup = fused_gate_down_fp8 &&
+    const bool do_fused_dedup = fused_gate_down_fp8 && (!entropy_k16_active) &&
         ((!adaptive_moe && (will_use_mask_dedup || will_use_list_dedup)) ||
          (adaptive_moe && (will_use_list_dedup || (will_use_mask_dedup && v11_fused_mask_dedup_enabled()))));
 
@@ -8831,8 +8873,8 @@ void NemoChonkEngine::run_moe(
         lat_in_h_ready     = ok;
     } else if (fused_gate_down_fp8) {
         const bool also_write_h = (w.has_w2_col || opts_.use_h2_moe);
-        // For T==1 adaptive we need moe_router_topk10_adaptive_kernel (or sorted); for non-adaptive or T>=2 adaptive sorted, fuse_topk works directly!
-        const bool do_fuse_topk = !(adaptive_moe && T == 1);
+        // For T==1 adaptive or V11 entropy k16 we run the dedicated router kernel after fused gate+down_proj
+        const bool do_fuse_topk = !entropy_k16_active && !(adaptive_moe && T == 1);
         int32_t* done_cnt_ptr = (strm == stream_) ? (d_moe_gate_done_cnt_ + 0) : (d_moe_gate_done_cnt_ + 1);
         bool ok = false;
         if (w.gate.dtype == WeightDType::FP8) {
@@ -8928,7 +8970,13 @@ void NemoChonkEngine::run_moe(
     }
 
     if (!topk_already_done) {
-        if (adaptive_moe && T == 1) {
+        if (entropy_k16_active) {
+            CHONK_CUDA_CHECK(launch_moe_route_entropy_k16(
+                d_router_logits_, w.router_biases, d_topk_ids_, d_topk_w_,
+                cfg_.moe.routed_scale, cfg_.moe.num_experts, k_stride, T,
+                k16_layer_min, k16_cfg.k_max, k16_cfg.h_lo, k16_cfg.h_hi,
+                nullptr, nullptr, strm));
+        } else if (adaptive_moe && T == 1) {
             moe_router_topk10_adaptive_kernel<<<1, 256, 0, strm>>>(
                 d_router_logits_, w.router_biases, d_topk_ids_, d_topk_w_,
                 cfg_.moe.routed_scale, cfg_.moe.num_experts, TOP_K, 1,
@@ -9138,32 +9186,32 @@ void NemoChonkEngine::run_moe(
         if (T == 1) {
             bool wrote_nz = false;
             if (use_fitq_w1) {
-                dispatch_fitq_w1(nullptr, d_topk_ids_, nullptr, nullptr, nullptr, nullptr, nullptr, TOP_K);
+                dispatch_fitq_w1(nullptr, d_topk_ids_, nullptr, nullptr, nullptr, nullptr, nullptr, k_stride);
                 wrote_nz = true;
             } else if (use_qtip_eora_w1) {
                 CHONK_CUDA_CHECK(spark_v10::qtip_eora_w1::launch_moe_w1_qtip_eora_v10_t1(
                     w.qtip_eora.w_qtip_ptrs, w.qtip_eora.u16_hyb_ptrs, w.qtip_eora.v16_shared,
                     d_topk_ids_, d_lat_in_h_, d_moe_h_mid_h_,
-                    TOP_K, N_mid, K_lat, opts_.qtip_eora_c, 0.0f,
+                    k_stride, N_mid, K_lat, opts_.qtip_eora_c, 0.0f,
                     cfg_.squared_relu_tanh_clamp_scale,
                     w.qtip_eora.s_g64_ptrs, w.qtip_eora.u_col_sc_ptrs,
                     w.w1_alive_mask, nullptr, w.qtip_eora.project_x_perp, strm));
             } else if (use_bp_w1) {
                 CHONK_CUDA_CHECK(spark_v10::bitplane_w1::launch_moe_w1_bitplane_v10_t1(
                     w.d_w1_bp_ptrs, w.d_s1_ptrs, d_topk_ids_, d_lat_in_h_, d_moe_h_mid_h_,
-                    TOP_K, N_mid, K_lat, opts_.w1_bitplane_c, opts_.w1_bitplane_csign, 0.0f,
+                    k_stride, N_mid, K_lat, opts_.w1_bitplane_c, opts_.w1_bitplane_csign, 0.0f,
                     cfg_.squared_relu_tanh_clamp_scale, w.d_s1_s2_ptrs, w.w1_alive_mask, nullptr, strm,
                     w.w1_bp_is_split_plane, w.d_n_mid_alive, d_moe_h_nz_mask_, opts_.enable_pdl));
                 wrote_nz = true;
             } else {
                 // T=1 dense MXFP4-S2 W1 beats 3-pass Spectral W1 at lossless c>=3.5 (-0.5 ms & 0.000 KL on T=1!)
-                dim3 g1((N_mid + 31) / 32, TOP_K);
+                dim3 g1((N_mid + 31) / 32, k_stride);
                 moe_mxfp4_w1_t1_s2_kernel<10><<<g1, 128, 0, strm>>>(
                     w.d_w1_ptrs, w.d_s1_ptrs, d_topk_ids_,
                     d_lat_in_h_, d_moe_h_mid_h_, N_mid, K_lat, w.d_s1_s2_ptrs, w.w1_alive_mask);
             }
             if (use_fitq_w2) {
-                dispatch_fitq_w2(nullptr, d_topk_ids_, nullptr, nullptr, nullptr, nullptr, d_topk_w_, TOP_K,
+                dispatch_fitq_w2(nullptr, d_topk_ids_, nullptr, nullptr, nullptr, nullptr, d_topk_w_, k_stride,
                                  wrote_nz ? d_moe_h_nz_mask_ : nullptr);
             } else if (w.has_w2_col_t128) {
                 CHONK_CUDA_CHECK(launch_moe_w2_sparse_v11_t128_t1<__half>(
@@ -9173,11 +9221,11 @@ void NemoChonkEngine::run_moe(
             } else if (opts_.w2_cluster4) {
                 CHONK_CUDA_CHECK(launch_moe_w2_sparse_t1_cluster4<__half>(
                     w.exp_w2_slab, w.s2_col_s2, d_topk_ids_, d_topk_w_, d_moe_h_mid_h_, d_lat_out_f32_,
-                    TOP_K, K_lat, N_mid, opts_.relu2_tau, 4.0f, true, strm, d_moe_w2_tmp_, true));
+                    k_stride, K_lat, N_mid, opts_.relu2_tau, 4.0f, true, strm, d_moe_w2_tmp_, true));
             } else {
                 launch_moe_w2_sparse_t1<__half, 8>(
                     w.exp_w2_slab, w.s2_col_s2, d_topk_ids_, d_topk_w_, d_moe_h_mid_h_, d_lat_out_f32_,
-                    TOP_K, K_lat, N_mid, opts_.relu2_tau, 4.0f, true, strm);
+                    k_stride, K_lat, N_mid, opts_.relu2_tau, 4.0f, true, strm);
             }
         } else if (T <= 4) {
             if (!dedup_already_done) {
@@ -9189,7 +9237,7 @@ void NemoChonkEngine::run_moe(
                 } else {
                     build_moe_dedup_kernel<4><<<1, 32, 0, strm>>>(
                         d_topk_ids_, d_topk_w_,
-                        d_moe_num_unique_, d_moe_unique_exp_, d_moe_unique_mask_, d_moe_unique_slot_, d_moe_unique_rw_, T);
+                        d_moe_num_unique_, d_moe_unique_exp_, d_moe_unique_mask_, d_moe_unique_slot_, d_moe_unique_rw_, T, k_stride);
                 }
             }
             bool wrote_nz = false;
@@ -9218,7 +9266,7 @@ void NemoChonkEngine::run_moe(
                 spark_v9::spectral_w1::launch_spectral_w1_m2_8(
                     *sw1_layer, w.d_w1_ptrs, w.d_s1_ptrs, w.d_s1_s2_ptrs,
                     d_moe_num_unique_, d_moe_unique_exp_, d_moe_unique_mask_, d_moe_unique_slot_,
-                    d_lat_in_h_, d_moe_h_mid_h_, *sw1_scratch, T, 4, TOP_K,
+                    d_lat_in_h_, d_moe_h_mid_h_, *sw1_scratch, T, 4, k_stride,
                     opts_.w1_spectral_c, opts_.w1_spectral_tau,
                     cfg_.squared_relu_tanh_clamp_scale, opts_.w1_spectral_r1, true, strm);
             } else {
@@ -9259,7 +9307,7 @@ void NemoChonkEngine::run_moe(
                 } else {
                     build_moe_dedup_kernel<5><<<1, 32, 0, strm>>>(
                         d_topk_ids_, d_topk_w_,
-                        d_moe_num_unique_, d_moe_unique_exp_, d_moe_unique_mask_, d_moe_unique_slot_, d_moe_unique_rw_, T);
+                        d_moe_num_unique_, d_moe_unique_exp_, d_moe_unique_mask_, d_moe_unique_slot_, d_moe_unique_rw_, T, k_stride);
                 }
             }
             bool wrote_nz = false;
@@ -9288,7 +9336,7 @@ void NemoChonkEngine::run_moe(
                 spark_v9::spectral_w1::launch_spectral_w1_m2_8(
                     *sw1_layer, w.d_w1_ptrs, w.d_s1_ptrs, w.d_s1_s2_ptrs,
                     d_moe_num_unique_, d_moe_unique_exp_, d_moe_unique_mask_, d_moe_unique_slot_,
-                    d_lat_in_h_, d_moe_h_mid_h_, *sw1_scratch, T, 5, TOP_K,
+                    d_lat_in_h_, d_moe_h_mid_h_, *sw1_scratch, T, 5, k_stride,
                     opts_.w1_spectral_c, opts_.w1_spectral_tau,
                     cfg_.squared_relu_tanh_clamp_scale, opts_.w1_spectral_r1, true, strm);
             } else {
@@ -9324,7 +9372,7 @@ void NemoChonkEngine::run_moe(
                 } else {
                     build_moe_dedup_kernel<6><<<1, 32, 0, strm>>>(
                         d_topk_ids_, d_topk_w_,
-                        d_moe_num_unique_, d_moe_unique_exp_, d_moe_unique_mask_, d_moe_unique_slot_, d_moe_unique_rw_, T);
+                        d_moe_num_unique_, d_moe_unique_exp_, d_moe_unique_mask_, d_moe_unique_slot_, d_moe_unique_rw_, T, k_stride);
                 }
             }
             bool wrote_nz = false;
@@ -9353,7 +9401,7 @@ void NemoChonkEngine::run_moe(
                 spark_v9::spectral_w1::launch_spectral_w1_m2_8(
                     *sw1_layer, w.d_w1_ptrs, w.d_s1_ptrs, w.d_s1_s2_ptrs,
                     d_moe_num_unique_, d_moe_unique_exp_, d_moe_unique_mask_, d_moe_unique_slot_,
-                    d_lat_in_h_, d_moe_h_mid_h_, *sw1_scratch, T, 6, TOP_K,
+                    d_lat_in_h_, d_moe_h_mid_h_, *sw1_scratch, T, 6, k_stride,
                     opts_.w1_spectral_c, opts_.w1_spectral_tau,
                     cfg_.squared_relu_tanh_clamp_scale, opts_.w1_spectral_r1, true, strm);
             } else {
@@ -9389,7 +9437,7 @@ void NemoChonkEngine::run_moe(
                 } else {
                     build_moe_dedup_kernel<8><<<1, 32, 0, strm>>>(
                         d_topk_ids_, d_topk_w_,
-                        d_moe_num_unique_, d_moe_unique_exp_, d_moe_unique_mask_, d_moe_unique_slot_, d_moe_unique_rw_, T);
+                        d_moe_num_unique_, d_moe_unique_exp_, d_moe_unique_mask_, d_moe_unique_slot_, d_moe_unique_rw_, T, k_stride);
                 }
             }
             bool wrote_nz = false;
@@ -9418,7 +9466,7 @@ void NemoChonkEngine::run_moe(
                 spark_v9::spectral_w1::launch_spectral_w1_m2_8(
                     *sw1_layer, w.d_w1_ptrs, w.d_s1_ptrs, w.d_s1_s2_ptrs,
                     d_moe_num_unique_, d_moe_unique_exp_, d_moe_unique_mask_, d_moe_unique_slot_,
-                    d_lat_in_h_, d_moe_h_mid_h_, *sw1_scratch, T, 8, TOP_K,
+                    d_lat_in_h_, d_moe_h_mid_h_, *sw1_scratch, T, 8, k_stride,
                     opts_.w1_spectral_c, opts_.w1_spectral_tau,
                     cfg_.squared_relu_tanh_clamp_scale, opts_.w1_spectral_r1, true, strm);
             } else {
@@ -9456,7 +9504,7 @@ void NemoChonkEngine::run_moe(
                     build_moe_dedup_m16_kernel<<<1, 32, 0, strm>>>(
                         d_topk_ids_, d_topk_w_,
                         d_moe_num_unique_, d_moe_unique_exp_, d_moe_u_cnt_, d_moe_u_toks_, d_moe_u_slots_, d_moe_u_rws_,
-                        T, max_cnt_stride);
+                        T, max_cnt_stride, k_stride);
                 }
             }
             bool wrote_nz_mask = false;
@@ -9586,7 +9634,7 @@ void NemoChonkEngine::run_moe(
         } else {
             build_moe_dedup_m16_kernel<<<1, 32, 0, strm>>>(
                 d_topk_ids_, d_topk_w_,
-                d_moe_num_unique_, d_moe_unique_exp_, d_moe_u_cnt_, d_moe_u_toks_, d_moe_u_slots_, d_moe_u_rws_, T);
+                d_moe_num_unique_, d_moe_unique_exp_, d_moe_u_cnt_, d_moe_u_toks_, d_moe_u_slots_, d_moe_u_rws_, T, 16, k_stride);
         }
         launch_moe_mxfp4_m16_split(
             w.d_w1_ptrs, w.d_s1_ptrs, w.d_w2_ptrs, w.d_s2_ptrs,
@@ -9597,7 +9645,7 @@ void NemoChonkEngine::run_moe(
             d_moe_w2_tmp_, d_moe_num_unique_, d_moe_u_cnt_, d_moe_u_toks_, d_moe_u_slots_,
             w.latent_norm, d_lat_normed_, K_lat, cfg_.norm_eps);
         fused_norm_done = true;
-    } else if (opts_.use_h2_moe && w.expert_lora_rank == 0 && ((T == 1 && (adaptive_moe || w.d_s1_s2_ptrs != nullptr)) || (T >= 2 && T <= 5))) {
+    } else if (opts_.use_h2_moe && w.expert_lora_rank == 0 && ((T == 1 && (adaptive_moe || entropy_k16_active || w.d_s1_s2_ptrs != nullptr)) || (T >= 2 && T <= 5))) {
         if (!lat_in_h_ready) {
             bf16_to_half_kernel<<<(lat_elems + 255) / 256, 256, 0, strm>>>(d_lat_in_bf16_, d_lat_in_h_, lat_elems);
         }
@@ -9610,7 +9658,7 @@ void NemoChonkEngine::run_moe(
             } else {
                 build_moe_dedup_kernel<4><<<1, 32, 0, strm>>>(
                     d_topk_ids_, d_topk_w_,
-                    d_moe_num_unique_, d_moe_unique_exp_, d_moe_unique_mask_, d_moe_unique_slot_, d_moe_unique_rw_, T);
+                    d_moe_num_unique_, d_moe_unique_exp_, d_moe_unique_mask_, d_moe_unique_slot_, d_moe_unique_rw_, T, k_stride);
             }
             moe_mxfp4_w1_dedup_h2_kernel<8, 2, T1, 4><<<384, T1, 0, strm>>>(
                 w.d_w1_ptrs, w.d_s1_ptrs,
@@ -9632,7 +9680,7 @@ void NemoChonkEngine::run_moe(
             } else {
                 build_moe_dedup_kernel<5><<<1, 32, 0, strm>>>(
                     d_topk_ids_, d_topk_w_,
-                    d_moe_num_unique_, d_moe_unique_exp_, d_moe_unique_mask_, d_moe_unique_slot_, d_moe_unique_rw_, T);
+                    d_moe_num_unique_, d_moe_unique_exp_, d_moe_unique_mask_, d_moe_unique_slot_, d_moe_unique_rw_, T, k_stride);
             }
             moe_mxfp4_w1_dedup_h2_kernel<8, 2, T1, 5><<<384, T1, 0, strm>>>(
                 w.d_w1_ptrs, w.d_s1_ptrs,
@@ -17607,17 +17655,24 @@ void NemoChonkEngine::run_profile_breakdown(const std::vector<int32_t>& prompt_i
             const int K_lat = cfg_.moe.expert_latent_dim, N_mid = cfg_.moe.expert_hidden_dim, TOP_K = cfg_.moe.num_experts_per_tok;
             size_t lat_elems = static_cast<size_t>(T) * K_lat;
             const bool has_wht64 = (mw.d_wht64_w1_mag_ptrs != nullptr);
-            const int layer_k_min = compute_layer_k_min(moe_slot, opts_.moe_k_min, opts_.moe_k_schedule, cfg_.num_moe_layers);
-            const float layer_tail = compute_layer_tail_thresh(moe_slot, opts_.moe_tail_thresh, opts_.moe_k_schedule, cfg_.num_moe_layers);
-            const float layer_mass = (opts_.moe_mass_thresh > 0.0f && opts_.moe_mass_thresh < 1.0f) ? opts_.moe_mass_thresh : 0.0f;
-            const float layer_ratio = (opts_.moe_adaptive_ratio > 0.0f && opts_.moe_adaptive_ratio < 1.0f) ? opts_.moe_adaptive_ratio : 0.0f;
-            const bool adaptive_moe = (layer_k_min < TOP_K || opts_.moe_k_schedule > 0 || layer_mass > 0.0f || layer_ratio > 0.0f) && (opts_.use_h2_moe || has_wht64) && (T >= 2 && T <= 16);
+            const V11EntropyK16Config& k16_cfg = v11_entropy_k16_cfg();
             const bool prof_use_fitq_w1 = (mw.fitq_w1.loaded && mw.fitq_w1.w_trellis_ptrs != nullptr &&
                                            mw.fitq_w1.u16_hyb_ptrs != nullptr && mw.fitq_w1.v16_shared != nullptr &&
                                            (T <= opts_.fitq_max_m || mw.exp_w1_slab == nullptr));
             const bool prof_use_fitq_w2 = (mw.fitq_w2.loaded && mw.fitq_w2.w2_col_ptrs != nullptr &&
                                            mw.fitq_w2.s2_col_ptrs != nullptr &&
                                            (T <= opts_.fitq_max_m || !mw.has_w2_col));
+            const bool prof_entropy_k16 = k16_cfg.enabled && !has_wht64 && (T >= 1 && T <= 16) &&
+                                          (mw.has_w2_col || prof_use_fitq_w1 || prof_use_fitq_w2 || opts_.use_h2_moe);
+            const int k_stride = prof_entropy_k16 ? k16_cfg.k_max : TOP_K;
+            const int k16_layer_min = prof_entropy_k16
+                ? compute_entropy_layer_k_min(moe_slot, k16_cfg.k_min, k16_cfg.k_max, k16_cfg.edge_k_min, cfg_.num_moe_layers)
+                : TOP_K;
+            const int layer_k_min = compute_layer_k_min(moe_slot, opts_.moe_k_min, opts_.moe_k_schedule, cfg_.num_moe_layers);
+            const float layer_tail = compute_layer_tail_thresh(moe_slot, opts_.moe_tail_thresh, opts_.moe_k_schedule, cfg_.num_moe_layers);
+            const float layer_mass = (opts_.moe_mass_thresh > 0.0f && opts_.moe_mass_thresh < 1.0f) ? opts_.moe_mass_thresh : 0.0f;
+            const float layer_ratio = (opts_.moe_adaptive_ratio > 0.0f && opts_.moe_adaptive_ratio < 1.0f) ? opts_.moe_adaptive_ratio : 0.0f;
+            const bool adaptive_moe = (!prof_entropy_k16) && (layer_k_min < TOP_K || opts_.moe_k_schedule > 0 || layer_mass > 0.0f || layer_ratio > 0.0f) && (opts_.use_h2_moe || has_wht64) && (T >= 2 && T <= 16);
             const bool use_qtip_eora_w1 = (!prof_use_fitq_w1 && mw.qtip_eora.loaded && mw.qtip_eora.w_qtip_ptrs != nullptr &&
                                            mw.qtip_eora.u16_hyb_ptrs != nullptr && mw.qtip_eora.v16_shared != nullptr);
             const bool use_bp_w1 = (!prof_use_fitq_w1 && !use_qtip_eora_w1 && opts_.w1_bitplane_c > 0.0f && mw.has_w1_bitplane && mw.d_w1_bp_ptrs != nullptr);
@@ -17645,7 +17700,7 @@ void NemoChonkEngine::run_profile_breakdown(const std::vector<int32_t>& prompt_i
             const bool prof_will_mask = prof_has_sp_fitq && (T >= 2) &&
                 ((T <= 6) || (T <= 8 && (prof_use_fitq_w1 || prof_use_fitq_w2 || prof_use_qtip_eff || use_bp_w1 || sw1_layer != nullptr)));
             const bool prof_will_list = prof_has_sp_fitq && (T >= 7 && T <= 16) && !prof_will_mask;
-            const bool prof_fused_dedup = prof_fused_gd_fp8 &&
+            const bool prof_fused_dedup = prof_fused_gd_fp8 && (!prof_entropy_k16) &&
                 ((!adaptive_moe && (prof_will_mask || prof_will_list)) ||
                  (adaptive_moe && (prof_will_list || (prof_will_mask && v11_fused_mask_dedup_enabled()))));
             t_moe_router_lat += measure([&]() {
@@ -17716,6 +17771,7 @@ void NemoChonkEngine::run_profile_breakdown(const std::vector<int32_t>& prompt_i
                     prof_lat_h_ready = ok;
                 } else if (prof_fused_gd_fp8) {
                     const bool also_h = (mw.has_w2_col || opts_.use_h2_moe);
+                    const bool do_prof_fuse_topk = !prof_entropy_k16;
                     bool ok = false;
                     if (mw.gate.dtype == WeightDType::FP8) {
                         ok = launch_fused_moe_router_and_latent_down_v10<true>(
@@ -17724,7 +17780,7 @@ void NemoChonkEngine::run_profile_breakdown(const std::vector<int32_t>& prompt_i
                             d_router_logits_, d_lat_in_bf16_, also_h ? d_lat_in_h_ : nullptr,
                             d_topk_ids_, d_topk_w_, d_moe_gate_done_cnt_,
                             T, cfg_.moe.num_experts, K_lat, cfg_.dim, cfg_.moe.routed_scale,
-                            true, adaptive_moe, opts_.enable_pdl, stream_);
+                            do_prof_fuse_topk, adaptive_moe, opts_.enable_pdl, stream_);
                     } else {
                         ok = launch_fused_moe_router_and_latent_down_v10<false>(
                             mw.gate.w_bf16, nullptr, mw.down_proj.w_fp8, mw.down_proj.s_ue8m0,
@@ -17732,9 +17788,9 @@ void NemoChonkEngine::run_profile_breakdown(const std::vector<int32_t>& prompt_i
                             d_router_logits_, d_lat_in_bf16_, also_h ? d_lat_in_h_ : nullptr,
                             d_topk_ids_, d_topk_w_, d_moe_gate_done_cnt_,
                             T, cfg_.moe.num_experts, K_lat, cfg_.dim, cfg_.moe.routed_scale,
-                            true, adaptive_moe, opts_.enable_pdl, stream_);
+                            do_prof_fuse_topk, adaptive_moe, opts_.enable_pdl, stream_);
                     }
-                    prof_topk_done = ok;
+                    prof_topk_done = ok && do_prof_fuse_topk;
                     prof_lat_h_ready = ok && also_h;
                 } else if (prof_fused_gd) {
                     const bool also_h = (!has_wht64) && (mw.has_w2_col || opts_.use_h2_moe);
@@ -17747,7 +17803,13 @@ void NemoChonkEngine::run_profile_breakdown(const std::vector<int32_t>& prompt_i
                     run_linear_f32(mw.gate, d_sc_normed_, d_router_logits_, T);
                 }
                 if (!prof_topk_done) {
-                    if (adaptive_moe) {
+                    if (prof_entropy_k16) {
+                        CHONK_CUDA_CHECK(launch_moe_route_entropy_k16(
+                            d_router_logits_, mw.router_biases, d_topk_ids_, d_topk_w_,
+                            cfg_.moe.routed_scale, cfg_.moe.num_experts, k_stride, T,
+                            k16_layer_min, k16_cfg.k_max, k16_cfg.h_lo, k16_cfg.h_hi,
+                            nullptr, nullptr, stream_));
+                    } else if (adaptive_moe) {
                         moe_router_topk10_sorted_kernel<<<T, 256, 0, stream_>>>(
                             d_router_logits_, mw.router_biases, d_topk_ids_, d_topk_w_, cfg_.moe.routed_scale, cfg_.moe.num_experts, TOP_K, T);
                     } else {
@@ -17820,31 +17882,31 @@ void NemoChonkEngine::run_profile_breakdown(const std::vector<int32_t>& prompt_i
                     if (T == 1 && !adaptive_moe) {
                         bool wrote_nz = false;
                         if (prof_use_fitq_w1) {
-                            prof_fitq_w1(nullptr, d_topk_ids_, nullptr, nullptr, nullptr, nullptr, nullptr, TOP_K);
+                            prof_fitq_w1(nullptr, d_topk_ids_, nullptr, nullptr, nullptr, nullptr, nullptr, k_stride);
                             wrote_nz = true;
                         } else if (prof_use_qtip_eff) {
                             CHONK_CUDA_CHECK(spark_v10::qtip_eora_w1::launch_moe_w1_qtip_eora_v10_t1(
                                 mw.qtip_eora.w_qtip_ptrs, mw.qtip_eora.u16_hyb_ptrs, mw.qtip_eora.v16_shared,
                                 d_topk_ids_, d_lat_in_h_, d_moe_h_mid_h_,
-                                TOP_K, N_mid, K_lat, opts_.qtip_eora_c, 0.0f,
+                                k_stride, N_mid, K_lat, opts_.qtip_eora_c, 0.0f,
                                 cfg_.squared_relu_tanh_clamp_scale,
                                 mw.qtip_eora.s_g64_ptrs, mw.qtip_eora.u_col_sc_ptrs,
                                 mw.w1_alive_mask, nullptr, mw.qtip_eora.project_x_perp, stream_));
                         } else if (use_bp_w1) {
                             CHONK_CUDA_CHECK(spark_v10::bitplane_w1::launch_moe_w1_bitplane_v10_t1(
                                 mw.d_w1_bp_ptrs, mw.d_s1_ptrs, d_topk_ids_, d_lat_in_h_, d_moe_h_mid_h_,
-                                TOP_K, N_mid, K_lat, opts_.w1_bitplane_c, opts_.w1_bitplane_csign, 0.0f,
+                                k_stride, N_mid, K_lat, opts_.w1_bitplane_c, opts_.w1_bitplane_csign, 0.0f,
                                 cfg_.squared_relu_tanh_clamp_scale, mw.d_s1_s2_ptrs, mw.w1_alive_mask, nullptr, stream_,
                                 mw.w1_bp_is_split_plane, mw.d_n_mid_alive, d_moe_h_nz_mask_, opts_.enable_pdl));
                             wrote_nz = true;
                         } else {
-                            dim3 g1((N_mid + 31) / 32, TOP_K);
+                            dim3 g1((N_mid + 31) / 32, k_stride);
                             moe_mxfp4_w1_t1_s2_kernel<10><<<g1, 128, 0, stream_>>>(
                                 mw.d_w1_ptrs, mw.d_s1_ptrs, d_topk_ids_, d_lat_in_h_, d_moe_h_mid_h_,
                                 N_mid, K_lat, mw.d_s1_s2_ptrs, mw.w1_alive_mask);
                         }
                         if (prof_use_fitq_w2) {
-                            prof_fitq_w2(nullptr, d_topk_ids_, nullptr, nullptr, nullptr, nullptr, d_topk_w_, TOP_K,
+                            prof_fitq_w2(nullptr, d_topk_ids_, nullptr, nullptr, nullptr, nullptr, d_topk_w_, k_stride,
                                          wrote_nz ? d_moe_h_nz_mask_ : nullptr);
                         } else if (mw.has_w2_col_t128) {
                             CHONK_CUDA_CHECK(launch_moe_w2_sparse_v11_t128_t1<__half>(
@@ -17854,7 +17916,7 @@ void NemoChonkEngine::run_profile_breakdown(const std::vector<int32_t>& prompt_i
                         } else {
                             launch_moe_w2_sparse_t1<__half, 8>(
                                 mw.exp_w2_slab, mw.s2_col_s2, d_topk_ids_, d_topk_w_, d_moe_h_mid_h_, d_lat_out_f32_,
-                                TOP_K, K_lat, N_mid, opts_.relu2_tau, 4.0f, true, stream_);
+                                k_stride, K_lat, N_mid, opts_.relu2_tau, 4.0f, true, stream_);
                         }
                     } else if (T <= 4) {
                         if (!prof_dedup_done) {
@@ -17864,7 +17926,7 @@ void NemoChonkEngine::run_profile_breakdown(const std::vector<int32_t>& prompt_i
                                     T, layer_k_min, layer_tail, layer_mass, layer_ratio);
                             } else {
                                 build_moe_dedup_kernel<4><<<1, 32, 0, stream_>>>(
-                                    d_topk_ids_, d_topk_w_, d_moe_num_unique_, d_moe_unique_exp_, d_moe_unique_mask_, d_moe_unique_slot_, d_moe_unique_rw_, T);
+                                    d_topk_ids_, d_topk_w_, d_moe_num_unique_, d_moe_unique_exp_, d_moe_unique_mask_, d_moe_unique_slot_, d_moe_unique_rw_, T, k_stride);
                             }
                         }
                         bool wrote_nz = false;
@@ -17930,7 +17992,7 @@ void NemoChonkEngine::run_profile_breakdown(const std::vector<int32_t>& prompt_i
                                     T, layer_k_min, layer_tail, layer_mass, layer_ratio);
                             } else {
                                 build_moe_dedup_kernel<5><<<1, 32, 0, stream_>>>(
-                                    d_topk_ids_, d_topk_w_, d_moe_num_unique_, d_moe_unique_exp_, d_moe_unique_mask_, d_moe_unique_slot_, d_moe_unique_rw_, T);
+                                    d_topk_ids_, d_topk_w_, d_moe_num_unique_, d_moe_unique_exp_, d_moe_unique_mask_, d_moe_unique_slot_, d_moe_unique_rw_, T, k_stride);
                             }
                         }
                         bool wrote_nz = false;
@@ -17991,7 +18053,7 @@ void NemoChonkEngine::run_profile_breakdown(const std::vector<int32_t>& prompt_i
                                     T, layer_k_min, layer_tail, layer_mass, layer_ratio);
                             } else {
                                 build_moe_dedup_kernel<6><<<1, 32, 0, stream_>>>(
-                                    d_topk_ids_, d_topk_w_, d_moe_num_unique_, d_moe_unique_exp_, d_moe_unique_mask_, d_moe_unique_slot_, d_moe_unique_rw_, T);
+                                    d_topk_ids_, d_topk_w_, d_moe_num_unique_, d_moe_unique_exp_, d_moe_unique_mask_, d_moe_unique_slot_, d_moe_unique_rw_, T, k_stride);
                             }
                         }
                         bool wrote_nz = false;
@@ -18052,7 +18114,7 @@ void NemoChonkEngine::run_profile_breakdown(const std::vector<int32_t>& prompt_i
                                     T, layer_k_min, layer_tail, layer_mass, layer_ratio);
                             } else {
                                 build_moe_dedup_kernel<8><<<1, 32, 0, stream_>>>(
-                                    d_topk_ids_, d_topk_w_, d_moe_num_unique_, d_moe_unique_exp_, d_moe_unique_mask_, d_moe_unique_slot_, d_moe_unique_rw_, T);
+                                    d_topk_ids_, d_topk_w_, d_moe_num_unique_, d_moe_unique_exp_, d_moe_unique_mask_, d_moe_unique_slot_, d_moe_unique_rw_, T, k_stride);
                             }
                         }
                         bool wrote_nz = false;
@@ -18115,7 +18177,7 @@ void NemoChonkEngine::run_profile_breakdown(const std::vector<int32_t>& prompt_i
                             } else {
                                 build_moe_dedup_m16_kernel<<<1, 32, 0, stream_>>>(
                                     d_topk_ids_, d_topk_w_, d_moe_num_unique_, d_moe_unique_exp_, d_moe_u_cnt_, d_moe_u_toks_, d_moe_u_slots_, d_moe_u_rws_,
-                                    T, max_cnt_stride);
+                                    T, max_cnt_stride, k_stride);
                             }
                         }
                         bool wrote_nz_m16 = false;
