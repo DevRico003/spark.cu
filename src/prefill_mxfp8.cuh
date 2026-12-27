@@ -952,6 +952,8 @@ public:
             { 3072,   768}, // MoE latent up
             { 4608,  3072}, // DSA fused QKV / wq_b
             {  512,  3072}, // DSA / indexer / latent
+            {  128,  3072}, // V11 DSA idx_wk MXFP8 reuse_x
+            {   16,  3072}, // V11 DSA idx_weights_proj (4->16 padded) MXFP8 reuse_x
             {12288,  3072}, // Dense w1
             { 3072, 12288}, // Dense w2
         };
@@ -1035,12 +1037,14 @@ public:
                     w_ptr, x_ptr, y_ptr, stream);
             }
         }
-        // Prewarm M=64 only for the two tiled-tail BF16-out shapes reachable at sub_M <= 64:
-        //   - {3072, 4096}: Shared w2 tile_4k=4096 tail (M > 4096, M % 4096 <= 64)
-        //   - { 768, 3072}: MoE down_proj kRouterTile=2048 tail (T >= 2048, T % 2048 <= 64)
+        // Prewarm M=64 only for the tiled-tail BF16-out shapes reachable at sub_M <= 64:
+        //   - {3072, 4096}: Shared w2 / DSA wo tile_4k=4096 tail (M > 4096, M % 4096 <= 64)
+        //   - { 768, 3072}: MoE down_proj kRouterTile=2048 tail (T >= 1024, T % 2048 <= 64)
+        //   - {3072,  768}: MoE up_proj 8192-row L2 tile tail (T > 8192, T % 8192 <= 64)
         static constexpr struct { int N, K; } kTail64NK[] = {
             {3072, 4096},
             { 768, 3072},
+            {3072,  768},
         };
         if (64 <= eff_max_m) {
             for (const auto& nk : kTail64NK) {

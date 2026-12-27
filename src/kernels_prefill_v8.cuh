@@ -4869,8 +4869,9 @@ inline void launch_moe_prefill_w1_omma_ws_v10(
     }
 
     // Balanced per-tile expert waves when d_tile_offsets != nullptr (eliminates 1-CTA/expert Zipfian stragglers!).
+    // Hardware-scheduled grid=(16, grid_y) with 1-to-1 CTA coverage of n_wave_tiles (early-exit on excess blockIdx.y).
     const int grid_y    = (d_tile_offsets != nullptr && wave_e < E)
-                              ? std::min(max_ws_tiles, std::max(64, wave_e * 4))
+                              ? std::min(max_ws_tiles, std::max(96, wave_e * 8))
                               : max_ws_tiles;
     const dim3 grid((N_mid + 255) / 256, grid_y);
 
@@ -9499,6 +9500,16 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bn256_v107_ker
                                                             a2[0], a3[0], a2[1], a3[1]);
                 };
 
+                // Hoist sfb_hi across both k64 halves (B=0 and B=2) to eliminate duplicate SMEM loads!
+                uint32_t sfb_hi_q[2];
+#pragma unroll
+                for (int q4 = 0; q4 < 2; ++q4) {
+                    const uint32_t tok_q4 = (static_cast<uint32_t>(q4) << 6) + (wn << 5);
+                    const bool     has_rb = (tok_q4 + 16u < p_cnt);
+                    sfb_hi_q[q4] = (tok_q4 < p_cnt && (tid4 < 2u || has_rb))
+                                       ? sm.u.p.s_x_sf[cur_xs][tok_q4 + tid4 * 8u + gid] : 0u;
+                }
+
                 // --- First k64 half (B=0) ---
                 load_w_half(0u);
 #pragma unroll
@@ -9507,7 +9518,7 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bn256_v107_ker
                     if (tok_q4 >= p_cnt) break;
                     const uint32_t ns0    = static_cast<uint32_t>(q4) * 4u;
                     const bool     has_rb = (tok_q4 + 16u < p_cnt);
-                    const uint32_t sfb_hi = (tid4 < 2u || has_rb) ? sm.u.p.s_x_sf[cur_xs][tok_q4 + tid4 * 8u + gid] : 0u;
+                    const uint32_t sfb_hi = sfb_hi_q[q4];
                     const uint32_t ra     = tok_q4 + ldm_tok_off;
                     uint32_t b0, b1, b2, b3;
                     detail_prefill_v8::ldmatrix_x4(b0, b1, b2, b3, &sm.u.p.s_x_hi[xh_st][ra][detail_prefill_v8::swiz_64b_u4(ra, ldm_c4_b)]);
@@ -9533,7 +9544,7 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bn256_v107_ker
                     if (tok_q4 >= p_cnt) break;
                     const uint32_t ns0    = static_cast<uint32_t>(q4) * 4u;
                     const bool     has_rb = (tok_q4 + 16u < p_cnt);
-                    const uint32_t sfb_hi = (tid4 < 2u || has_rb) ? sm.u.p.s_x_sf[cur_xs][tok_q4 + tid4 * 8u + gid] : 0u;
+                    const uint32_t sfb_hi = sfb_hi_q[q4];
                     const uint32_t ra     = tok_q4 + ldm_tok_off;
                     uint32_t b0, b1, b2, b3;
                     detail_prefill_v8::ldmatrix_x4(b0, b1, b2, b3, &sm.u.p.s_x_hi[xh_st][ra][detail_prefill_v8::swiz_64b_u4(ra, 2u + ldm_c4_b)]);
@@ -10110,6 +10121,18 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_16w_v107_kerne
                                                             a2[0], a3[0], a2[1], a3[1]);
                 };
 
+                // Hoist sfb_hi across both k64 halves (B=0 and B=2)
+                uint32_t sfb_hi_q[2];
+#pragma unroll
+                for (uint32_t q4 = 0u; q4 < 2u; ++q4) {
+                    const uint32_t tok_ra = (q4 << 6) + (wn << 4);
+                    const uint32_t tok_rb = tok_ra + 32u;
+                    const bool     has_rb = (tok_rb < p_cnt);
+                    const uint32_t sf_idx = ((tid4 < 2u) ? tok_ra : tok_rb) + ((tid4 & 1u) << 3) + gid;
+                    sfb_hi_q[q4] = (tok_ra < p_cnt && (tid4 < 2u || has_rb) && sf_idx < p_cnt)
+                                       ? sm.u.p.s_sh_all[k128][sf_idx ^ sh_xor] : 0u;
+                }
+
                 // --- First k64 half (B=0), 16-token interleaved across wn=0,1 ---
                 load_w_half(0u);
 #pragma unroll
@@ -10119,9 +10142,7 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_16w_v107_kerne
                     const uint32_t tok_rb = tok_ra + 32u;
                     const uint32_t ns0    = q4 << 2;
                     const bool     has_rb = (tok_rb < p_cnt);
-                    const uint32_t sf_idx = ((tid4 < 2u) ? tok_ra : tok_rb) + ((tid4 & 1u) << 3) + gid;
-                    const uint32_t sfb_hi = ((tid4 < 2u || has_rb) && sf_idx < p_cnt)
-                                                ? sm.u.p.s_sh_all[k128][sf_idx ^ sh_xor] : 0u;
+                    const uint32_t sfb_hi = sfb_hi_q[q4];
                     const uint32_t ra     = tok_ra + ldm_tok_off;
                     uint32_t b0, b1, b2, b3;
                     detail_prefill_v8::ldmatrix_x4(b0, b1, b2, b3, &sm.u.p.s_x_hi[cur_st][ra][detail_prefill_v8::swiz_64b_u4(ra, ldm_c4_b)]);
@@ -10148,9 +10169,7 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_16w_v107_kerne
                     const uint32_t tok_rb = tok_ra + 32u;
                     const uint32_t ns0    = q4 << 2;
                     const bool     has_rb = (tok_rb < p_cnt);
-                    const uint32_t sf_idx = ((tid4 < 2u) ? tok_ra : tok_rb) + ((tid4 & 1u) << 3) + gid;
-                    const uint32_t sfb_hi = ((tid4 < 2u || has_rb) && sf_idx < p_cnt)
-                                                ? sm.u.p.s_sh_all[k128][sf_idx ^ sh_xor] : 0u;
+                    const uint32_t sfb_hi = sfb_hi_q[q4];
                     const uint32_t ra     = tok_ra + ldm_tok_off;
                     uint32_t b0, b1, b2, b3;
                     detail_prefill_v8::ldmatrix_x4(b0, b1, b2, b3, &sm.u.p.s_x_hi[cur_st][ra][detail_prefill_v8::swiz_64b_u4(ra, 2u + ldm_c4_b)]);

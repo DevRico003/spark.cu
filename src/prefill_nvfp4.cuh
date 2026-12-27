@@ -137,6 +137,120 @@ inline void nvfp4_free_packed_weight(Nvfp4PackedWeight& w) {
     w = Nvfp4PackedWeight{};
 }
 
+// V11 Wave 1C: Rescale 128x4 swizzled UE4M3 block scales of w_decay_beta [valid_rows <= 128, K]
+// from S_bd (`d_scale_src`) to S_qkv (`d_scale_dst`), zeroing padding rows [valid_rows..128),
+// and setting `*d_overflow_flag = 1` if any rescaled block scale exceeds UE4M3 range (or global
+// scale ratio underflows below 2^-6) so the caller can auto-fallback to reuse_x cleanly.
+__global__ void nvfp4_rescale_swiz_ue4m3_block_kernel(
+    const uint8_t* __restrict__ src_s_swiz,
+    const float* __restrict__ d_scale_src,
+    const float* __restrict__ d_scale_dst,
+    uint8_t* __restrict__ dst_s_swiz,
+    int valid_rows,
+    int k_blocks_padded,
+    uint32_t* __restrict__ d_overflow_flag) {
+    const size_t idx   = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = 128ULL * static_cast<size_t>(k_blocks_padded);
+    if (idx >= total) return;
+
+    const size_t in_tile = idx & 511ULL;
+    const size_t r_mod32 = in_tile >> 4;
+    const size_t r_div32 = (in_tile >> 2) & 3ULL;
+    const int    row     = static_cast<int>((r_div32 << 5) + r_mod32);
+    if (row >= valid_rows) {
+        dst_s_swiz[idx] = 0u;
+        return;
+    }
+
+    const uint8_t raw = src_s_swiz[idx];
+    if (raw == 0u) {
+        dst_s_swiz[idx] = 0u;
+        return;
+    }
+
+    const float s_src = *d_scale_src;
+    const float s_dst = *d_scale_dst;
+    if (!(s_dst > 0.0f) || !(s_src >= 0.0f) || !isfinite(s_src) || !isfinite(s_dst)) {
+        atomicOr(d_overflow_flag, 1u);
+        dst_s_swiz[idx] = 0u;
+        return;
+    }
+
+    const float ratio = s_src / s_dst;
+    if (!isfinite(ratio) || ratio < 0.015625f) {
+        atomicOr(d_overflow_flag, 1u);
+        dst_s_swiz[idx] = 0u;
+        return;
+    }
+
+    __nv_fp8_e4m3 s_fp8;
+    s_fp8.__x = raw;
+    float val = static_cast<float>(s_fp8) * ratio;
+    if (!isfinite(val) || val > 448.05f) {
+        atomicOr(d_overflow_flag, 1u);
+        dst_s_swiz[idx] = 0u;
+        return;
+    }
+    if (val > 448.0f) val = 448.0f;
+    const __nv_fp8_e4m3 q_fp8(val);
+    dst_s_swiz[idx] = q_fp8.__x;
+}
+
+// Pack fused [wqkv_gate(N_main); w_decay_beta(N_bd); zeros(128 - N_bd)] into a single
+// prefill NVFP4 weight slab keeping all `N_main` (multiple of 128) wqkv_gate rows bit-identical.
+inline bool launch_pack_fused_gdp_wqkv_bd_nvfp4(
+    const uint8_t* wqkv_e2m1,
+    const uint8_t* wqkv_s_swiz,
+    const float*   d_wqkv_gscale,
+    int            N_main,
+    const uint8_t* bd_e2m1,
+    const uint8_t* bd_s_swiz,
+    const float*   d_bd_gscale,
+    int            N_bd,
+    int            K,
+    Nvfp4PackedWeight& out,
+    uint32_t*      d_overflow_flag,
+    cudaStream_t   stream) {
+    if (!wqkv_e2m1 || !wqkv_s_swiz || !d_wqkv_gscale ||
+        !bd_e2m1 || !bd_s_swiz || !d_bd_gscale || !d_overflow_flag) {
+        return false;
+    }
+    if (N_main <= 0 || (N_main & 127) != 0 || N_bd <= 0 || N_bd > 128 || K <= 0 || (K & 63) != 0) {
+        return false;
+    }
+    const int N_total = N_main + 128;
+    if (out.w_e2m1 == nullptr || out.N != N_total || out.K != K) {
+        nvfp4_free_packed_weight(out);
+        if (!nvfp4_alloc_packed_weight(N_total, K, out)) return false;
+    }
+    out.is_rotated = false;
+
+    const size_t row_bytes       = static_cast<size_t>(K) >> 1;
+    const size_t k_blocks_padded = nvfp4_pad4(K >> 4);
+    const size_t main_w_bytes    = static_cast<size_t>(N_main) * row_bytes;
+    const size_t bd_w_bytes      = static_cast<size_t>(N_bd) * row_bytes;
+    const size_t pad_w_bytes     = static_cast<size_t>(128 - N_bd) * row_bytes;
+    const size_t main_s_bytes    = static_cast<size_t>(N_main) * k_blocks_padded;
+
+    if (cudaMemsetAsync(d_overflow_flag, 0, sizeof(uint32_t), stream) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(out.w_e2m1, wqkv_e2m1, main_w_bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(out.w_e2m1 + main_w_bytes, bd_e2m1, bd_w_bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) return false;
+    if (pad_w_bytes > 0 &&
+        cudaMemsetAsync(out.w_e2m1 + main_w_bytes + bd_w_bytes, 0, pad_w_bytes, stream) != cudaSuccess) {
+        return false;
+    }
+    if (cudaMemcpyAsync(out.s_ue4m3, wqkv_s_swiz, main_s_bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(out.d_global_scale, d_wqkv_gscale, sizeof(float), cudaMemcpyDeviceToDevice, stream) != cudaSuccess) return false;
+
+    const size_t tail_s_elems = 128ULL * k_blocks_padded;
+    const int grid = static_cast<int>((tail_s_elems + 255ULL) / 256ULL);
+    nvfp4_rescale_swiz_ue4m3_block_kernel<<<grid > 0 ? grid : 1, 256, 0, stream>>>(
+        bd_s_swiz, d_bd_gscale, d_wqkv_gscale,
+        out.s_ue4m3 + main_s_bytes,
+        N_bd, static_cast<int>(k_blocks_padded), d_overflow_flag);
+    return true;
+}
+
 // ============================================================================
 // 2. Hardware Blackwell E2M1x2 & Block-16 NVFP4 Pack Device Primitives
 // ============================================================================
@@ -1683,7 +1797,8 @@ public:
         static constexpr int kTrunkMBuckets[] = {4096, 2048, 1024, 512, 256, 128, 64};
         // Prefill-only (M > 64) trunk + MTP-3/EAGLE-3 NVFP4 shapes (skipping M=64)
         static constexpr struct { int N, K, ldc; } kPrefillOnlyShapes[] = {
-            {   96,  3072,    96}, // 32x GDP w_decay_beta (V10.7 WHT16-NVFP4 reuse_x, T > 64)
+            {18560,  3072, 18560}, // 32x GDP fused wqkv_gate+w_bd (V11 single NVFP4 GEMM, T > 64)
+            {   96,  3072,    96}, // 32x GDP w_decay_beta (V10.7 WHT16-NVFP4 reuse_x fallback, T > 64)
             { 3072,  6144,  3072}, // MTP-3 mtp_linear (WHT16_NVFP4, M > 64)
             { 3072,  9216,  3072}, // EAGLE-3 3-Tap fc_3tap (WHT16_NVFP4, M > 64)
         };
@@ -1953,6 +2068,18 @@ public:
                 if (st != CUBLAS_STATUS_SUCCESS) return st;
             }
             return CUBLAS_STATUS_SUCCESS;
+        }
+        // V11 Optional 2-split [9216, 9344] for fused GDP wqkv_gate+w_bd (both exact multiples of 128!)
+        if (allow_n_split && N == 18560 && K == 3072) {
+            constexpr int N0 = 9216;
+            constexpr int N1 = 9344;
+            const size_t w0_bytes = static_cast<size_t>(N0) * (static_cast<size_t>(K) >> 1);
+            const size_t s0_bytes = static_cast<size_t>(N0) * nvfp4_pad4(K >> 4);
+            cublasStatus_t st = run_single_matmul_strided(
+                W_e2m1, W_scales, X_e2m1, X_scales, Y_bf16, M, N0, K, N, stream);
+            if (st != CUBLAS_STATUS_SUCCESS) return st;
+            return run_single_matmul_strided(
+                W_e2m1 + w0_bytes, W_scales + s0_bytes, X_e2m1, X_scales, Y_bf16 + N0, M, N1, K, N, stream);
         }
 
         return run_single_matmul_strided(

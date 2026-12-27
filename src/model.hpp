@@ -652,6 +652,7 @@ struct GdpLayerWeights {
     WideResConnWeights conn;
     LinearWeight wqkv_gate;                   // Fused [18432, 3072] = [wq(3072); wk(9216); wv(4608); wo_gate(1536)]!
     LinearWeight w_decay_beta;                // Fused [96, 3072] = [w_decay(24); w_beta(72)] (always BF16)
+    Nvfp4PackedWeight wqkv_gate_bd_pf;        // V11 Fused [18560, 3072] = [wqkv_gate(18432); w_decay_beta(96); zeros(32)] prefill NVFP4 slab
     LinearWeight wo;                          // [3072, 1536]
     __nv_bfloat16* q_conv1d = nullptr;        // [3072, 4]
     __nv_bfloat16* k_conv1d = nullptr;        // [9216, 4]
@@ -674,6 +675,11 @@ struct DsaLayerWeights {
     __nv_bfloat16* idx_k_norm_w = nullptr;    // [128] LayerNorm weight
     __nv_bfloat16* idx_k_norm_b = nullptr;    // [128] LayerNorm bias
     LinearWeight idx_weights_proj;            // [4, 3072] BF16
+    // V11 Pre-packed MXFP8 shadows for prefill reuse_x on d_qmma_x_e4m3_ (decode stays exact BF16!)
+    uint8_t* idx_wk_fp8_pf = nullptr;         // [128, 3072] E4M3
+    uint8_t* idx_wk_sf_swiz_pf = nullptr;     // [128, 96] 128x4 swizzled UE8M0
+    uint8_t* idx_w_fp8_pf = nullptr;          // [16, 3072] E4M3 (rows 4..15 zeroed)
+    uint8_t* idx_w_sf_swiz_pf = nullptr;      // [128, 96] 128x4 swizzled UE8M0
 };
 
 struct DenseFfnWeights {
@@ -1683,7 +1689,7 @@ private:
         if (env_chunk >= 4096 && env_chunk <= 32768) return env_chunk;
         return opts_.use_prefill_v8 ? 32768 : 4096;
     }
-    static constexpr size_t kPrefillWMaxElems = 18432ULL * 3072ULL; // 108 MiB reusable BF16 Tensor Core weight buf
+    static constexpr size_t kPrefillWMaxElems = 18560ULL * 3072ULL; // 108.75 MiB reusable BF16 Tensor Core weight buf
     int max_batch_tokens_ = 64;
     int hidden_cap_tokens_ = 0;
     int last_prefill_hidden_rows_ = 0;
@@ -1720,6 +1726,8 @@ private:
     size_t   d_moe_w1_prefill_raw_bytes_[2] = {0, 0};
     uint8_t* d_prefill_s2_col_tmp_ = nullptr;   // [512 * 128 * 768] lazy 48 MiB unpacked s2_col for prefill (lets us free 1.43 GiB exp_s2_slab!)
     uint8_t* d_qmma_x_e4m3_ = nullptr;          // [B * 12288] MXFP8 QMMA X_e4m3
+    uint8_t* d_sc_e4m3_ = nullptr;              // [B * 3072] V11 WideResid direct shortcut MXFP8 E4M3 (100.7 MB @ 32K)
+    uint8_t* d_sc_sf_swiz_ = nullptr;           // [pad128(B) * pad4(3072/32)] V11 WideResid shortcut 128x4 swizzled UE8M0 (3.1 MB @ 32K)
     uint32_t* d_qmma_x_sf_T_ = nullptr;         // [(12288/128) * B] MXFP8 QMMA X_sf_T
     uint32_t* d_qmma_w_sf_T_ = nullptr;         // [(12288/128) * 18432] MXFP8 QMMA W_sf_T scratch
     __nv_bfloat16* d_x_wht_bf16_ = nullptr;     // [B * 12288] WHT-16 rotated BF16 X for NVFP4 prefill
@@ -1826,8 +1834,8 @@ private:
     __nv_bfloat16* d_ffn_mid_ = nullptr;       // [T, 12288]
     __nv_bfloat16* d_ffn_out_ = nullptr;       // [T, 3072]
     __nv_bfloat16* d_routed_out_ = nullptr;    // [T, 3072]
-    // GDP fused scratch ([T, 18432] + [T, 96] + [T, 1536])
-    __nv_bfloat16* d_gdp_qkvz_ = nullptr;      // [T, 18432]
+    // GDP fused scratch ([B_gdp, 18560] + [B_gdp, 96] + [B_gdp, 1536])
+    __nv_bfloat16* d_gdp_qkvz_ = nullptr;      // [B_gdp, 18560] (18432 qkvz + 96 ab + 32 pad)
     __nv_bfloat16* d_gdp_ab_ = nullptr;        // [T, 96]
     __nv_bfloat16* d_gdp_y_ = nullptr;         // [T, 1536]
     // DSA fused scratch
@@ -2129,13 +2137,15 @@ private:
 
     void run_linear_on_stream(const LinearWeight& lw, const __nv_bfloat16* X, __nv_bfloat16* Y, int M,
                               bool apply_act, bool reuse_x, cudaStream_t s, __half* fp8_x_h, float* int4_gsum,
-                              bool reuse_qmma_x = false, const uint32_t* d_ext_wht16_amax = nullptr);
+                              bool reuse_qmma_x = false, const uint32_t* d_ext_wht16_amax = nullptr,
+                              const uint8_t* d_ext_qmma_x_sf_swiz = nullptr);
     void run_linear_f32_on_stream(const LinearWeight& lw, const __nv_bfloat16* X, float* Y, int M,
                                   cudaStream_t s, __half* fp8_x_h, float* int4_gsum);
-    void run_linear(const LinearWeight& lw, const __nv_bfloat16* X, __nv_bfloat16* Y, int M, bool apply_act = false, bool reuse_x = false, bool reuse_qmma_x = false, const uint32_t* d_ext_wht16_amax = nullptr);
+    void run_linear(const LinearWeight& lw, const __nv_bfloat16* X, __nv_bfloat16* Y, int M, bool apply_act = false, bool reuse_x = false, bool reuse_qmma_x = false, const uint32_t* d_ext_wht16_amax = nullptr, const uint8_t* d_ext_qmma_x_sf_swiz = nullptr);
     void run_ffn_pair(const LinearWeight& w1, const LinearWeight& w2,
                       const __nv_bfloat16* X, __nv_bfloat16* mid, __nv_bfloat16* Y, int M,
-                      bool reuse_qmma_x = false, const uint32_t* d_ext_wht16_amax = nullptr);
+                      bool reuse_qmma_x = false, const uint32_t* d_ext_wht16_amax = nullptr,
+                      const uint8_t* d_ext_qmma_x_sf_swiz = nullptr);
     void run_linear_f32(const LinearWeight& lw, const __nv_bfloat16* X, float* Y, int M);
     void run_gdp(int layer_slot, int seq_slot, const __nv_bfloat16* x_in, __nv_bfloat16* out, int T, bool save_ckpts, bool allow_ring = true, const uint32_t* d_ext_wht16_amax = nullptr);
     void run_gdp_tree(int layer_slot, int seq_slot, const __nv_bfloat16* x_in, __nv_bfloat16* out,
@@ -2179,7 +2189,9 @@ private:
                                             bool last_token_only_tail);
     void run_moe(const ShortcutMoeWeights& w, const __nv_bfloat16* x_routed, const __nv_bfloat16* x_shared,
                  __nv_bfloat16* out_routed, __nv_bfloat16* out_shared, int T, int moe_slot = -1, cudaStream_t s = nullptr,
-                 const uint32_t* d_ext_shared_wht16_amax = nullptr);
+                 const uint32_t* d_ext_shared_wht16_amax = nullptr,
+                 bool sc_mxfp8_ready = false, bool shared_qmma_ready = false,
+                 const uint8_t* d_ext_shared_sf_swiz = nullptr);
     void run_moe_prefill_experts_on_stream(const ShortcutMoeWeights& w, int T, int moe_slot, cudaStream_t strm,
                                            bool* out_wrote_bf16 = nullptr);
 };
