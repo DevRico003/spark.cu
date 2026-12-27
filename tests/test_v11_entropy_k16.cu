@@ -2,12 +2,12 @@
 // (`k in [4..16]`, `SPARK_V11_MOE_ENTROPY_K16=1`).
 //
 // Full GPU Build & Run on DGX Spark (GB10 sm_121a):
-//   nvcc -gencode arch=compute_121a,code=sm_121a -O3 -std=c++17 -Isrc \
-//        -Xcompiler -Wall,-Wextra,-pthread \
+//   nvcc -gencode arch=compute_121a,code=sm_121a -O3 -std=c++17 -Isrc
+//        -Xcompiler -Wall,-Wextra,-pthread
 //        tests/test_v11_entropy_k16.cu -o build/test_v11_entropy_k16 && ./build/test_v11_entropy_k16
 //
 // Host-Only Logic & Reference Verification (macOS / Linux without nvcc):
-//   c++ -std=c++17 -O2 -Wall -Wextra -DCHONK_HOST_TEST_ONLY -x c++ \
+//   c++ -std=c++17 -O2 -Wall -Wextra -DCHONK_HOST_TEST_ONLY -x c++
 //       tests/test_v11_entropy_k16.cu -o /tmp/test_v11_entropy_k16 && /tmp/test_v11_entropy_k16
 
 #ifndef CHONK_HOST_TEST_ONLY
