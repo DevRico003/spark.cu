@@ -259,6 +259,38 @@ __device__ __forceinline__ uint32_t dev_build_tree_branch_lut(int T, uint32_t pa
     return out_lut;
 }
 
+__device__ __forceinline__ uint64_t dev_build_tree_branch_lut64(int T, uint64_t packed_parents) {
+    uint64_t out_lut = 0xFFFFFFFFFFFFFFFFULL;
+    if (packed_parents == 0ULL || T <= 1) return out_lut;
+    const int T_cap = (T < 16) ? T : 16;
+    uint16_t needed = 0u;
+    for (int t = 1; t < T_cap; ++t) {
+        const uint32_t par = static_cast<uint32_t>((packed_parents >> (t * 4)) & 0xFULL);
+        if (par != static_cast<uint32_t>(t - 1) && par != 0xFu && par < 15u) {
+            needed |= static_cast<uint16_t>(1u << par);
+        }
+    }
+    uint64_t n_branches = 0ULL;
+    for (int p = 0; p < 15; ++p) {
+        if ((needed >> p) & 1u) {
+            out_lut &= ~(0xFULL << (p * 4));
+            out_lut |= (n_branches << (p * 4));
+            ++n_branches;
+        }
+    }
+    return out_lut;
+}
+
+__device__ __forceinline__ uint64_t ld_coh_u64_v8(const uint64_t* ptr) {
+    uint64_t v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    asm volatile("ld.global.ca.u64 %0, [%1];" : "=l"(v) : "l"(ptr));
+#else
+    v = *ptr;
+#endif
+    return v;
+}
+
 static constexpr int   H_HEADS  = 24;
 static constexpr int   D_QK     = 128;
 static constexpr int   D_V      = 64;
@@ -1720,7 +1752,7 @@ __device__ __forceinline__ void dev_gdp_catchup_replay_one_layer(
     __nv_bfloat16* __restrict__       conv_v_out,
     const GdpDeltaCache&              cache,
     int                               n_steps,
-    uint32_t                          packed_path, // 0 => sequential 0..n_steps-1; else 4 bits/step
+    uint64_t                          packed_path, // 0 => sequential 0..n_steps-1; else 4 bits/step (up to 16 steps!)
     int                               v_half,
     int                               h)
 {
@@ -1746,9 +1778,9 @@ __device__ __forceinline__ void dev_gdp_catchup_replay_one_layer(
 
     // 2. Replay n_steps accepted delta updates purely in registers!
     for (int step = 0; step < n_steps; ++step) {
-        const int tok = (packed_path == 0u)
+        const int tok = (packed_path == 0ULL)
             ? step
-            : static_cast<int>((packed_path >> (step * 4)) & 0xFu);
+            : static_cast<int>((packed_path >> (step * 4)) & 0xFULL);
 
         // Load k_post[tok, h, 0..2, 0..127] (3 warps x float4 = 96 lanes -> 3 x 32 float4)
         if (warp < 3) {
@@ -1819,7 +1851,7 @@ __device__ __forceinline__ void dev_gdp_catchup_replay_one_layer(
     // 4. O(1) Conv state commit from conv_*_in + last min(3, n_steps) raw_q/k/v tokens!
     //    Safe even when conv_*_out aliases conv_*_in (loads all 3 slots into registers before storing!).
     auto path_tok = [&](int step_i) -> int {
-        return (packed_path == 0u) ? step_i : static_cast<int>((packed_path >> (step_i * 4)) & 0xFu);
+        return (packed_path == 0ULL) ? step_i : static_cast<int>((packed_path >> (step_i * 4)) & 0xFULL);
     };
 
     const size_t cq_head_off = static_cast<size_t>(h) * 3 * D_QK;
@@ -1904,7 +1936,7 @@ __global__ void __launch_bounds__(128, 4) k_gdp_catchup_replay_single_48cta(
     __nv_bfloat16* __restrict__       conv_v_out,
     GdpDeltaCache                     cache,
     int                               n_steps,
-    uint32_t                          packed_path,
+    uint64_t                          packed_path,
     uint32_t                          pdl_mode)
 {
     pdl_wait_if(pdl_mode);
@@ -1928,7 +1960,7 @@ __global__ void __launch_bounds__(128, 4) k_gdp_catchup_replay_multilayer_48cta(
     __nv_bfloat16* const* __restrict__       cv_out_layers,
     const GdpDeltaCache* __restrict__        d_layer_caches,
     int                                      n_steps_host,
-    uint32_t                                 packed_path_host,
+    uint64_t                                 packed_path_host,
     const int32_t* __restrict__              d_n_steps_opt,
     const uint32_t* __restrict__             d_packed_path_opt,
     uint32_t                                 pdl_mode)
@@ -1937,7 +1969,7 @@ __global__ void __launch_bounds__(128, 4) k_gdp_catchup_replay_multilayer_48cta(
     pdl_wait_if(pdl_mode);
     const int layer = blockIdx.z;
     const int n_steps = d_n_steps_opt ? ld_coh_i32(d_n_steps_opt) : n_steps_host;
-    const uint32_t packed_path = d_packed_path_opt ? ld_coh_u32(d_packed_path_opt) : packed_path_host;
+    const uint64_t packed_path = d_packed_path_opt ? static_cast<uint64_t>(ld_coh_u32(d_packed_path_opt)) : packed_path_host;
     if (n_steps <= 0) {
         pdl_launch_dependents_if(pdl_mode);
         return;
@@ -1968,7 +2000,7 @@ inline cudaError_t launch_gdp_catchup_replay_48cta(
     __nv_bfloat16*       conv_v_out,
     const GdpDeltaCache& cache,
     int                  n_steps,
-    uint32_t             packed_path = 0u,
+    uint64_t             packed_path = 0ULL,
     bool                 enable_pdl = true,
     cudaStream_t         stream = nullptr)
 {
@@ -1994,7 +2026,7 @@ inline cudaError_t launch_gdp_catchup_replay_48cta(
     const GdpDeltaCache*        d_layer_caches,
     int                         num_layers,
     int                         n_steps,
-    uint32_t                    packed_path = 0u,
+    uint64_t                    packed_path = 0ULL,
     const int32_t*              d_n_steps_opt = nullptr,
     const uint32_t*             d_packed_path_opt = nullptr,
     bool                        enable_pdl = true,
@@ -7419,12 +7451,13 @@ __global__ void __launch_bounds__(128, (FUSE_NORM ? 2 : 3)) k_gdp_decode_48cta_v
     __nv_bfloat16* __restrict__       y_out,      // [T, 24 * 64] BF16 (pre-norm if !FUSE_NORM, normed if FUSE_NORM)
     GdpDeltaCache                     cache,
     int                               T,
-    uint32_t                          packed_parents_imm,
-    uint32_t                          branch_slot_lut_imm,
+    uint64_t                          packed_parents_imm,
+    uint64_t                          branch_slot_lut_imm,
     const uint32_t* __restrict__      d_packed_parents,
     int                               qkvz_stride,
     int                               ab_stride,
-    uint32_t                          pdl_mode)
+    uint32_t                          pdl_mode,
+    const uint64_t* __restrict__      d_packed_parents_u64 = nullptr)
 {
     using namespace detail_v8;
 
@@ -7447,8 +7480,8 @@ __global__ void __launch_bounds__(128, (FUSE_NORM ? 2 : 3)) k_gdp_decode_48cta_v
     __shared__ float smem_beta[P_HH];
     __shared__ alignas(16) float smem_o[D_V_HALF];
     __shared__ float smem_half_ssq;
-    __shared__ uint32_t smem_packed_parents;
-    __shared__ uint32_t smem_branch_lut;
+    __shared__ uint64_t smem_packed_parents;
+    __shared__ uint64_t smem_branch_lut;
 
     __shared__ alignas(16) __nv_bfloat16 sc_q[3][D_QK];
     __shared__ alignas(16) __nv_bfloat16 sc_k[3][P_HH * D_QK];
@@ -7481,12 +7514,14 @@ __global__ void __launch_bounds__(128, (FUSE_NORM ? 2 : 3)) k_gdp_decode_48cta_v
 
     pdl_wait_if(pdl_mode);
 
-    // Resolve tree mask (immediate or device-pointer!)
+    // Resolve tree mask (immediate or device-pointer: 32-bit T<=8 or 64-bit T<=16!)
     if constexpr (DEVMASK_TREE) {
         if (tid == 0) {
-            const uint32_t pp = (d_packed_parents != nullptr) ? ld_coh_u32(d_packed_parents) : 0u;
+            const uint64_t pp = (d_packed_parents_u64 != nullptr)
+                ? ld_coh_u64_v8(d_packed_parents_u64)
+                : ((d_packed_parents != nullptr) ? static_cast<uint64_t>(ld_coh_u32(d_packed_parents)) : 0ULL);
             smem_packed_parents = pp;
-            smem_branch_lut     = dev_build_tree_branch_lut(T, pp);
+            smem_branch_lut     = dev_build_tree_branch_lut64(T, pp);
         }
     }
 
@@ -7541,20 +7576,20 @@ __global__ void __launch_bounds__(128, (FUSE_NORM ? 2 : 3)) k_gdp_decode_48cta_v
     int ring = 0;
     __syncthreads();
 
-    const uint32_t packed_parents  = DEVMASK_TREE ? smem_packed_parents : packed_parents_imm;
-    const uint32_t branch_slot_lut = DEVMASK_TREE ? smem_branch_lut     : branch_slot_lut_imm;
-    const bool     tree_active     = (TREE_MODE || DEVMASK_TREE) && (packed_parents != 0u) && (T > 1);
+    const uint64_t packed_parents  = DEVMASK_TREE ? smem_packed_parents : packed_parents_imm;
+    const uint64_t branch_slot_lut = DEVMASK_TREE ? smem_branch_lut     : branch_slot_lut_imm;
+    const bool     tree_active     = (TREE_MODE || DEVMASK_TREE) && (packed_parents != 0ULL) && (T > 1);
 
     for (int t = 0; t < T; ++t) {
         if constexpr (TREE_MODE || DEVMASK_TREE) {
             if (tree_active) {
-                const uint32_t par = (packed_parents >> (t * 4)) & 0xFu;
+                const uint32_t par = static_cast<uint32_t>((packed_parents >> (t * 4)) & 0xFULL);
                 if (t > 0 && par != static_cast<uint32_t>(t - 1)) {
                     if (par == 0xFu) {
                         reload_S_from_gmem();
                         reload_conv_from_gmem();
                     } else {
-                        const uint32_t bslot = (branch_slot_lut >> (par * 4)) & 0xFu;
+                        const uint32_t bslot = static_cast<uint32_t>((branch_slot_lut >> (par * 4)) & 0xFULL);
                         const TreeBranchSnapshot48& snap = branch_snaps[bslot];
                         const float4* snap_f4 = reinterpret_cast<const float4*>(&snap.S_half[0][0]);
                         #pragma unroll
@@ -7759,7 +7794,7 @@ __global__ void __launch_bounds__(128, (FUSE_NORM ? 2 : 3)) k_gdp_decode_48cta_v
         // Tree branch-point snapshot in SMEM (FP32 exact!)
         if constexpr (TREE_MODE || DEVMASK_TREE) {
             if (tree_active) {
-                const uint32_t my_bslot = (branch_slot_lut >> (t * 4)) & 0xFu;
+                const uint32_t my_bslot = static_cast<uint32_t>((branch_slot_lut >> (t * 4)) & 0xFULL);
                 if (my_bslot != 0xFu) {
                     TreeBranchSnapshot48& snap = branch_snaps[my_bslot];
                     float4* snap_f4 = reinterpret_cast<float4*>(&snap.S_half[0][0]);
@@ -7958,16 +7993,18 @@ inline cudaError_t launch_gdp_decode_48cta_pingpong_fp8s(
                 qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
                 nullptr, S_fp8_in, S_sc_in, conv_q_in, conv_k_in, conv_v_in,
                 nullptr, S_fp8_out, S_sc_out, conv_q_out, conv_k_out, conv_v_out,
-                y_out, cache_val, T, packed_parents, branch_lut, nullptr,
-                qkvz_stride, ab_stride, pdl_mode);
+                y_out, cache_val, T, static_cast<uint64_t>(packed_parents), static_cast<uint64_t>(branch_lut),
+                static_cast<const uint32_t*>(nullptr),
+                qkvz_stride, ab_stride, pdl_mode, static_cast<const uint64_t*>(nullptr));
         } else {
             return launch_pdl(enable_pdl, grid, block, TM ? dyn_smem : 0u, stream,
                 k_gdp_decode_48cta_v9<true, TM, false, SC, false>,
                 qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
                 nullptr, S_fp8_in, S_sc_in, conv_q_in, conv_k_in, conv_v_in,
                 nullptr, S_fp8_out, S_sc_out, conv_q_out, conv_k_out, conv_v_out,
-                y_out, cache_val, T, packed_parents, branch_lut, nullptr,
-                qkvz_stride, ab_stride, pdl_mode);
+                y_out, cache_val, T, static_cast<uint64_t>(packed_parents), static_cast<uint64_t>(branch_lut),
+                static_cast<const uint32_t*>(nullptr),
+                qkvz_stride, ab_stride, pdl_mode, static_cast<const uint64_t*>(nullptr));
         }
     };
 
@@ -8055,8 +8092,9 @@ inline cudaError_t launch_gdp_decode_48cta_pingpong_fused_norm(
             qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
             S_in, nullptr, nullptr, conv_q_in, conv_k_in, conv_v_in,
             S_out, nullptr, nullptr, conv_q_out, conv_k_out, conv_v_out,
-            y_out, cache_val, T, packed_parents, branch_lut, nullptr,
-            qkvz_stride, ab_stride, pdl_mode);
+            y_out, cache_val, T, static_cast<uint64_t>(packed_parents), static_cast<uint64_t>(branch_lut),
+            static_cast<const uint32_t*>(nullptr),
+            qkvz_stride, ab_stride, pdl_mode, static_cast<const uint64_t*>(nullptr));
     };
 
     if      (!is_tree && !has_cache) return run(std::false_type{}, std::false_type{});
@@ -8123,16 +8161,16 @@ inline cudaError_t launch_gdp_decode_48cta_tree_devmask(
                 qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
                 S_in, nullptr, nullptr, conv_q_in, conv_k_in, conv_v_in,
                 S_out, nullptr, nullptr, conv_q_out, conv_k_out, conv_v_out,
-                y_out, cache_val, T, 0u, 0xFFFFFFFFu, d_packed_parents,
-                qkvz_stride, ab_stride, pdl_mode);
+                y_out, cache_val, T, 0ULL, 0xFFFFFFFFFFFFFFFFULL, d_packed_parents,
+                qkvz_stride, ab_stride, pdl_mode, static_cast<const uint64_t*>(nullptr));
         } else {
             return launch_pdl(enable_pdl, grid, block, dyn_smem, stream,
                 k_gdp_decode_48cta_v9<false, true, true, SC, false>,
                 qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
                 S_in, nullptr, nullptr, conv_q_in, conv_k_in, conv_v_in,
                 S_out, nullptr, nullptr, conv_q_out, conv_k_out, conv_v_out,
-                y_out, cache_val, T, 0u, 0xFFFFFFFFu, d_packed_parents,
-                qkvz_stride, ab_stride, pdl_mode);
+                y_out, cache_val, T, 0ULL, 0xFFFFFFFFFFFFFFFFULL, d_packed_parents,
+                qkvz_stride, ab_stride, pdl_mode, static_cast<const uint64_t*>(nullptr));
         }
     };
 
@@ -8205,16 +8243,179 @@ inline cudaError_t launch_gdp_decode_48cta_tree_devmask_fp8s(
                 qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
                 nullptr, S_fp8_in, S_sc_in, conv_q_in, conv_k_in, conv_v_in,
                 nullptr, S_fp8_out, S_sc_out, conv_q_out, conv_k_out, conv_v_out,
-                y_out, cache_val, T, 0u, 0xFFFFFFFFu, d_packed_parents,
-                qkvz_stride, ab_stride, pdl_mode);
+                y_out, cache_val, T, 0ULL, 0xFFFFFFFFFFFFFFFFULL, d_packed_parents,
+                qkvz_stride, ab_stride, pdl_mode, static_cast<const uint64_t*>(nullptr));
         } else {
             return launch_pdl(enable_pdl, grid, block, dyn_smem, stream,
                 k_gdp_decode_48cta_v9<true, true, true, SC, false>,
                 qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
                 nullptr, S_fp8_in, S_sc_in, conv_q_in, conv_k_in, conv_v_in,
                 nullptr, S_fp8_out, S_sc_out, conv_q_out, conv_k_out, conv_v_out,
-                y_out, cache_val, T, 0u, 0xFFFFFFFFu, d_packed_parents,
-                qkvz_stride, ab_stride, pdl_mode);
+                y_out, cache_val, T, 0ULL, 0xFFFFFFFFFFFFFFFFULL, d_packed_parents,
+                qkvz_stride, ab_stride, pdl_mode, static_cast<const uint64_t*>(nullptr));
+        }
+    };
+
+    if (do_fuse) {
+        return has_cache ? run(std::true_type{}, std::true_type{}) : run(std::false_type{}, std::true_type{});
+    }
+    cudaError_t err = has_cache ? run(std::true_type{}, std::false_type{}) : run(std::false_type{}, std::false_type{});
+    if (err != cudaSuccess) return err;
+    if (skip_onorm_gated) return cudaSuccess;
+    return launch_pdl(enable_pdl,
+        dim3(detail_v8::H_HEADS, static_cast<unsigned int>((T + 3) >> 2)),
+        dim3(128u), 0u, stream,
+        k_gdp_rms_norm_gated_v8,
+        y_out, qkvz, o_norm_w, T, qkvz_stride, pdl_mode);
+}
+
+// V11 64-bit d_packed_parents (T <= 16) overloads for FP32 S and FP8 S GDP Decode!
+inline cudaError_t launch_gdp_decode_48cta_tree16_devmask(
+    const __nv_bfloat16* qkvz,
+    const __nv_bfloat16* ab,
+    const __nv_bfloat16* q_conv_w,
+    const __nv_bfloat16* k_conv_w,
+    const __nv_bfloat16* v_conv_w,
+    const __nv_bfloat16* A_log,
+    const __nv_bfloat16* dt_bias,
+    const __nv_bfloat16* o_norm_w,
+    const float*         S_in,
+    const __nv_bfloat16* conv_q_in,
+    const __nv_bfloat16* conv_k_in,
+    const __nv_bfloat16* conv_v_in,
+    float*               S_out,
+    __nv_bfloat16*       conv_q_out,
+    __nv_bfloat16*       conv_k_out,
+    __nv_bfloat16*       conv_v_out,
+    __nv_bfloat16*       y_out,
+    int                  T,
+    const uint64_t*      d_packed_parents_u64,
+    const GdpDeltaCache* delta_cache = nullptr,
+    bool                 enable_pdl = true,
+    cudaStream_t         stream = nullptr,
+    int                  qkvz_stride = 18432,
+    int                  ab_stride = 96,
+    bool                 fuse_onorm_gated = false,
+    bool                 skip_onorm_gated = false)
+{
+    if (T <= 0) return cudaSuccess;
+    const uint32_t pdl_mode = enable_pdl ? 1u : 0u;
+    const bool has_cache = (delta_cache != nullptr) &&
+        (delta_cache->k_post != nullptr || delta_cache->v_post != nullptr ||
+         delta_cache->decay != nullptr  || delta_cache->beta != nullptr   ||
+         delta_cache->q_post != nullptr || delta_cache->raw_q != nullptr);
+    GdpDeltaCache cache_val = has_cache ? *delta_cache : GdpDeltaCache{};
+
+    const size_t max_branches = (T > 1) ? 3u : 0u;
+    const size_t dyn_smem = max_branches * sizeof(detail_v8::TreeBranchSnapshot48);
+    const bool do_fuse = fuse_onorm_gated && detail_v9_gdp::check_cluster2_supported();
+    const dim3 grid(2u, detail_v8::H_HEADS, 1u);
+    const dim3 block(128u);
+
+    auto run = [&](auto cache_tag, auto fuse_tag) -> cudaError_t {
+        constexpr bool SC = decltype(cache_tag)::value;
+        constexpr bool FN = decltype(fuse_tag)::value;
+        if (dyn_smem > 49152u) detail_v9_gdp::ensure_tree_smem_attr<false, true, true, SC, FN>();
+        if constexpr (FN) {
+            return launch_pdl_cluster2(enable_pdl, grid, block, dyn_smem, stream,
+                k_gdp_decode_48cta_v9<false, true, true, SC, true>,
+                qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
+                S_in, nullptr, nullptr, conv_q_in, conv_k_in, conv_v_in,
+                S_out, nullptr, nullptr, conv_q_out, conv_k_out, conv_v_out,
+                y_out, cache_val, T, 0ULL, 0xFFFFFFFFFFFFFFFFULL,
+                static_cast<const uint32_t*>(nullptr),
+                qkvz_stride, ab_stride, pdl_mode, d_packed_parents_u64);
+        } else {
+            return launch_pdl(enable_pdl, grid, block, dyn_smem, stream,
+                k_gdp_decode_48cta_v9<false, true, true, SC, false>,
+                qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
+                S_in, nullptr, nullptr, conv_q_in, conv_k_in, conv_v_in,
+                S_out, nullptr, nullptr, conv_q_out, conv_k_out, conv_v_out,
+                y_out, cache_val, T, 0ULL, 0xFFFFFFFFFFFFFFFFULL,
+                static_cast<const uint32_t*>(nullptr),
+                qkvz_stride, ab_stride, pdl_mode, d_packed_parents_u64);
+        }
+    };
+
+    if (do_fuse) {
+        return has_cache ? run(std::true_type{}, std::true_type{}) : run(std::false_type{}, std::true_type{});
+    }
+    cudaError_t err = has_cache ? run(std::true_type{}, std::false_type{}) : run(std::false_type{}, std::false_type{});
+    if (err != cudaSuccess) return err;
+    if (skip_onorm_gated) return cudaSuccess;
+    return launch_pdl(enable_pdl,
+        dim3(detail_v8::H_HEADS, static_cast<unsigned int>((T + 3) >> 2)),
+        dim3(128u), 0u, stream,
+        k_gdp_rms_norm_gated_v8,
+        y_out, qkvz, o_norm_w, T, qkvz_stride, pdl_mode);
+}
+
+inline cudaError_t launch_gdp_decode_48cta_tree16_devmask_fp8s(
+    const __nv_bfloat16* qkvz,
+    const __nv_bfloat16* ab,
+    const __nv_bfloat16* q_conv_w,
+    const __nv_bfloat16* k_conv_w,
+    const __nv_bfloat16* v_conv_w,
+    const __nv_bfloat16* A_log,
+    const __nv_bfloat16* dt_bias,
+    const __nv_bfloat16* o_norm_w,
+    const uint8_t*       S_fp8_in,
+    const __half*        S_sc_in,
+    const __nv_bfloat16* conv_q_in,
+    const __nv_bfloat16* conv_k_in,
+    const __nv_bfloat16* conv_v_in,
+    uint8_t*             S_fp8_out,
+    __half*              S_sc_out,
+    __nv_bfloat16*       conv_q_out,
+    __nv_bfloat16*       conv_k_out,
+    __nv_bfloat16*       conv_v_out,
+    __nv_bfloat16*       y_out,
+    int                  T,
+    const uint64_t*      d_packed_parents_u64,
+    const GdpDeltaCache* delta_cache = nullptr,
+    bool                 enable_pdl = true,
+    cudaStream_t         stream = nullptr,
+    int                  qkvz_stride = 18432,
+    int                  ab_stride = 96,
+    bool                 fuse_onorm_gated = false,
+    bool                 skip_onorm_gated = false)
+{
+    if (T <= 0) return cudaSuccess;
+    const uint32_t pdl_mode = enable_pdl ? 1u : 0u;
+    const bool has_cache = (delta_cache != nullptr) &&
+        (delta_cache->k_post != nullptr || delta_cache->v_post != nullptr ||
+         delta_cache->decay != nullptr  || delta_cache->beta != nullptr   ||
+         delta_cache->q_post != nullptr || delta_cache->raw_q != nullptr);
+    GdpDeltaCache cache_val = has_cache ? *delta_cache : GdpDeltaCache{};
+
+    const size_t max_branches = (T > 1) ? 3u : 0u;
+    const size_t dyn_smem = max_branches * sizeof(detail_v8::TreeBranchSnapshot48);
+    const bool do_fuse = fuse_onorm_gated && detail_v9_gdp::check_cluster2_supported();
+    const dim3 grid(2u, detail_v8::H_HEADS, 1u);
+    const dim3 block(128u);
+
+    auto run = [&](auto cache_tag, auto fuse_tag) -> cudaError_t {
+        constexpr bool SC = decltype(cache_tag)::value;
+        constexpr bool FN = decltype(fuse_tag)::value;
+        if (dyn_smem > 49152u) detail_v9_gdp::ensure_tree_smem_attr<true, true, true, SC, FN>();
+        if constexpr (FN) {
+            return launch_pdl_cluster2(enable_pdl, grid, block, dyn_smem, stream,
+                k_gdp_decode_48cta_v9<true, true, true, SC, true>,
+                qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
+                nullptr, S_fp8_in, S_sc_in, conv_q_in, conv_k_in, conv_v_in,
+                nullptr, S_fp8_out, S_sc_out, conv_q_out, conv_k_out, conv_v_out,
+                y_out, cache_val, T, 0ULL, 0xFFFFFFFFFFFFFFFFULL,
+                static_cast<const uint32_t*>(nullptr),
+                qkvz_stride, ab_stride, pdl_mode, d_packed_parents_u64);
+        } else {
+            return launch_pdl(enable_pdl, grid, block, dyn_smem, stream,
+                k_gdp_decode_48cta_v9<true, true, true, SC, false>,
+                qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
+                nullptr, S_fp8_in, S_sc_in, conv_q_in, conv_k_in, conv_v_in,
+                nullptr, S_fp8_out, S_sc_out, conv_q_out, conv_k_out, conv_v_out,
+                y_out, cache_val, T, 0ULL, 0xFFFFFFFFFFFFFFFFULL,
+                static_cast<const uint32_t*>(nullptr),
+                qkvz_stride, ab_stride, pdl_mode, d_packed_parents_u64);
         }
     };
 
@@ -8246,7 +8447,7 @@ __device__ __forceinline__ void dev_gdp_catchup_replay_one_layer_fp8s(
     __nv_bfloat16* __restrict__       conv_v_out,
     const GdpDeltaCache&              cache,
     int                               n_steps,
-    uint32_t                          packed_path,
+    uint64_t                          packed_path,
     int                               v_half,
     int                               h)
 {
@@ -8276,9 +8477,9 @@ __device__ __forceinline__ void dev_gdp_catchup_replay_one_layer_fp8s(
 
     // 2. Replay n_steps purely in exact FP32 registers!
     for (int step = 0; step < n_steps; ++step) {
-        const int tok = (packed_path == 0u)
+        const int tok = (packed_path == 0ULL)
             ? step
-            : static_cast<int>((packed_path >> (step * 4)) & 0xFu);
+            : static_cast<int>((packed_path >> (step * 4)) & 0xFULL);
 
         if (warp < 3) {
             const float4* src_k = reinterpret_cast<const float4*>(
@@ -8351,7 +8552,7 @@ __device__ __forceinline__ void dev_gdp_catchup_replay_one_layer_fp8s(
 
     // 4. O(1) Conv state commit
     auto path_tok = [&](int step_i) -> int {
-        return (packed_path == 0u) ? step_i : static_cast<int>((packed_path >> (step_i * 4)) & 0xFu);
+        return (packed_path == 0ULL) ? step_i : static_cast<int>((packed_path >> (step_i * 4)) & 0xFULL);
     };
     const size_t cq_head_off = static_cast<size_t>(h) * 3 * D_QK;
     const size_t ck_head_off = static_cast<size_t>(h) * 3 * P_HH * D_QK;
@@ -8429,7 +8630,7 @@ __global__ void __launch_bounds__(128, 4) k_gdp_catchup_32l_fp8s_slab(
     __nv_bfloat16* const* __restrict__       cv_out_layers,
     const GdpDeltaCache* __restrict__        d_layer_caches,
     int                                      n_steps_host,
-    uint32_t                                 packed_path_host,
+    uint64_t                                 packed_path_host,
     const int32_t* __restrict__              d_n_steps_opt,
     const uint32_t* __restrict__             d_packed_path_opt,
     uint32_t                                 pdl_mode)
@@ -8438,7 +8639,7 @@ __global__ void __launch_bounds__(128, 4) k_gdp_catchup_32l_fp8s_slab(
     pdl_wait_if(pdl_mode);
     const int layer = blockIdx.z;
     const int n_steps = d_n_steps_opt ? ld_coh_i32(d_n_steps_opt) : n_steps_host;
-    const uint32_t packed_path = d_packed_path_opt ? ld_coh_u32(d_packed_path_opt) : packed_path_host;
+    const uint64_t packed_path = d_packed_path_opt ? static_cast<uint64_t>(ld_coh_u32(d_packed_path_opt)) : packed_path_host;
     if (n_steps <= 0) {
         pdl_launch_dependents_if(pdl_mode);
         return;
@@ -8467,7 +8668,7 @@ inline cudaError_t launch_gdp_catchup_32l_fp8s(
     __nv_bfloat16* const*       cv_out_layers,
     const GdpDeltaCache*        d_layer_caches,
     int                         n_steps,
-    uint32_t                    packed_path = 0u,
+    uint64_t                    packed_path = 0ULL,
     const int32_t*              d_n_steps_opt = nullptr,
     const uint32_t*             d_packed_path_opt = nullptr,
     bool                        enable_pdl = true,

@@ -901,6 +901,13 @@ struct DsaLayerState {
     VmmSlab idx_s_slab;                       // Demand-paged VMM backing idx_k_scale (when using_vmm)
     __half2* dosa_page_minmax = nullptr;      // V10 DoSA++ [total_kv_pages, 128] directed-rounding FP16 {k_min, k_max}
     VmmSlab dosa_mm_slab;                     // Demand-paged VMM backing dosa_page_minmax (when using_vmm)
+    __half2* dosa_superbox_minmax = nullptr;  // V11 DoSA++ Level-2 Super-Box [kMaxBatchSlots, dosa_superbox_stride, 128]
+    int dosa_superbox_stride = 0;             // max_superboxes_per_seq (16 pages = 1024 tokens per super-box)
+    __half2* dosa_slot_superbox(int slot) const {
+        return (dosa_superbox_minmax != nullptr && dosa_superbox_stride > 0 && slot >= 0)
+            ? (dosa_superbox_minmax + static_cast<size_t>(slot) * static_cast<size_t>(dosa_superbox_stride) * 128ULL)
+            : nullptr;
+    }
 };
 
 // Optional callback fired after each block (or final norm) during golden verification
@@ -993,7 +1000,7 @@ public:
     void rollback_gdp_slot(int slot_id, int accepted_idx);
     void commit_gdp_slot(int slot_id, int accepted_idx, int M_ver);
     void commit_gdp_batch(int B, const int* slots, const int* accepted_idx, const int* M_ver);
-    void commit_gdp_tree_slot(int slot_id, int n_steps, uint32_t packed_path, int win_node, int tree_n);
+    void commit_gdp_tree_slot(int slot_id, int n_steps, uint64_t packed_path, int win_node, int tree_n);
 
     // V8/V9 12.67us In-GPU Sparse-Survivor Leviathan Rejection Sampler (exact Theorem 1 for ALL top_p <= 1.0 & top_k!)
     // Returns number of accepted draft tokens in [0..K] and writes emitted[0..n_acc] (n_acc + 1 tokens).
@@ -1135,6 +1142,32 @@ public:
         int32_t* out_t_cand_ids_opt = nullptr,
         float* out_t_cand_vals_opt = nullptr,
         DFlashConfOut* out_conf_opt = nullptr);
+    // V11 Zero-Sync 1-Graph 2-Branch / Multi-Fork Tree-DFlash2 + Optional EAGLE-3 d0 Alt-Arm (0.0000 KL!)
+    void step_dflash_tree_fused_c1(
+        int slot,
+        int32_t anchor_tok,
+        int kv_pos,
+        int T_sync_prev,
+        int block_size,
+        float temperature,
+        uint64_t rng_seed,
+        bool allow_shortlist,
+        float margin_thresh,
+        float prob_thresh,
+        int max_forks,
+        bool use_eagle_alt,
+        const int32_t* eagle_sync_toks_opt,
+        int eagle_n_sync,
+        int eagle_mtp_pos,
+        int32_t* out_verify_toks,
+        int32_t* out_target_toks,
+        int8_t* out_node_parents,
+        int* out_b_main_opt = nullptr,
+        int* out_n_forks_opt = nullptr,
+        int32_t* out_df_cand_ids_opt = nullptr,
+        float* out_df_cand_probs_opt = nullptr,
+        int32_t* out_t_cand_ids_opt = nullptr,
+        float* out_t_cand_vals_opt = nullptr);
 
     // V3 C1 Zero-Sync 1-Graph Fused MTP-3/4/5/6 Speculative Round for any active slot (0..7)!
     //   - Reads verify hiddens from slot pool [slot, 0..T_sync-1], runs T_sync MTP sync + (K-1) chained drafts
@@ -1347,6 +1380,7 @@ public:
     //   Copies n_copy KV + idx_k rows (kv_pos+alt_node_idx.. -> kv_pos+dst_node_idx..) across 8 DSA layers,
     //   verify hiddens [alt_node_idx.. -> dst_node_idx..], AND 3-tap hiddens [alt_node_idx.. -> dst_node_idx..] when has_3tap!
     void compact_tree_alt_branch_slot(int slot, int kv_pos, int n_copy, int alt_node_idx = 4, int dst_node_idx = 1);
+    void compact_tree_path_slot(int slot, int kv_pos, int n_emit, uint64_t packed_path, bool compact_dflash_taps = false);
 
     // V3 C1 Confidence-Gated Dynamic MTP-1..8 Speculative Round (0.0000 KL lossless!)
     //   - Syncs n_sync (1..9) emitted tokens into MTP -> d0, drafts up to max_k_draft (<=8) tokens
@@ -1772,6 +1806,9 @@ private:
     int32_t*  d_dosa_cand_idx_ = nullptr;
     void*     d_dosa_state_ = nullptr;
     int       dosa_max_cands_stride_ = 0;
+    bool      dosa_dpos_v11_ = false;
+    bool      dosa_superbox_v11_ = false;
+    int       dosa_min_seq_v11_ = 4096;
     // V10 2L Pretrained-DFlash-MTP (mtp_layers.0 + layers.64) + 9.85 MiB L2 DSpark state
     struct DFlashV10State {
         bool loaded = false;
@@ -1993,6 +2030,15 @@ private:
     int g_dflash_draft_key_[kMaxVerifySlots + 1] = {};
     cudaGraphExec_t g_dflash_fused_[17][17] = {};   // [B=2..16][T_sync=0..16] 1-graph fused [Ingest+Draft+Verify]!
     int g_dflash_fused_key_[17][17] = {};
+    // V11 Tree-DFlash2 device metadata & captured 1-graph [Draft -> BuildTree16 -> TrunkTree16Verify]
+    void*     d_dflash_tree_slot_meta_ = nullptr;        // [4] DFlashTreeSlotMeta
+    void*     d_dflash_tree_build_meta_ = nullptr;       // [1] DFlashTreeBuildMeta
+    uint64_t* d_dflash_tree_packed_parents_ = nullptr;   // [1]
+    uint16_t* d_dflash_tree_anc_masks_16_ = nullptr;     // [16]
+    int8_t*   d_dflash_tree_node_parents_ = nullptr;     // [16]
+    int32_t*  d_dflash_tree_eagle_d0_ = nullptr;         // [1]
+    cudaGraphExec_t g_dflash_tree_fused_[17][2] = {};    // [B=2..16][has_eagle_alt=0..1]
+    int g_dflash_tree_fused_key_[17][2] = {};
     void* d_draft_conf_ = nullptr;             // opaque kernels::DraftConfOut* [1] on device
     void* h_draft_conf_pinned_ = nullptr;      // opaque kernels::DraftConfOut* [1] pinned host (<5 us sync!)
     // Draft head & GPU Top-512 sampler scratch
@@ -2147,6 +2193,13 @@ private:
                               int T, int seq_slot, const int32_t* d_kv_pos_ptr, const uint64_t* d_packed_anc_masks);
     void run_trunk_tree_devmask_on_stream(int seq_slot, const int32_t* d_kv_pos_ptr, int T,
                                           const uint32_t* d_packed_parents, const uint64_t* d_packed_anc_masks);
+    void run_gdp_tree16_devmask(int layer_slot, int seq_slot, const __nv_bfloat16* x_in, __nv_bfloat16* out,
+                                int T, const uint64_t* d_packed_parents_u64, int max_branches = 3);
+    void run_dsa_tree16_devmask(const DsaLayerWeights& w, DsaLayerState& st, const __nv_bfloat16* x_in, __nv_bfloat16* out,
+                                int T, int seq_slot, const int32_t* d_kv_pos_ptr, const uint16_t* d_anc_masks_16);
+    void run_trunk_tree16_devmask_on_stream(int seq_slot, const int32_t* d_kv_pos_ptr, int T,
+                                            const uint64_t* d_packed_parents_u64, const uint16_t* d_anc_masks_16,
+                                            int max_branches = 3);
     void emit_fast_trunk_lm_head_on_stream(const __nv_bfloat16* d_h_rows, int M, bool allow_shortlist,
                                            const int32_t* d_bias_tok = nullptr, const float* d_bias_val = nullptr,
                                            int B = 0, int V_per = 1,

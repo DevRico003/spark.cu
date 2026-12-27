@@ -1922,6 +1922,24 @@ struct DFlashConfOut {
 static_assert(sizeof(DFlashConfOut) == 16, "DFlashConfOut must be 16 bytes");
 #endif
 
+// V11 Tree-DFlash2 per-slot top-1/top-2 confidence metadata exported from CandidateSelector
+struct alignas(16) DFlashTreeSlotMeta {
+    int32_t top1_id;     // primary chosen token at slot p
+    int32_t top2_id;     // best runner-up candidate != top1_id (-1 if none)
+    float   top1_prob;   // softmax probability of top1_id
+    float   margin;      // s_scores[top1] - s_scores[top2] (+1e30f if no runner-up)
+};
+static_assert(sizeof(DFlashTreeSlotMeta) == 16, "DFlashTreeSlotMeta must be 16 bytes");
+
+// V11 Tree-DFlash2 built-tree summary written by dflash_build_tree_v11_kernel
+struct alignas(16) DFlashTreeBuildMeta {
+    int32_t B_main;        // number of primary chain nodes (including root 0)
+    int32_t n_forks;       // number of alt leaf forks appended at B_main .. B_main + n_forks - 1
+    int32_t has_eagle_alt; // 1 if EAGLE-3 d0 alt leaf was added, else 0
+    int32_t total_nodes;   // B = B_main + n_forks (<= 16)
+};
+static_assert(sizeof(DFlashTreeBuildMeta) == 16, "DFlashTreeBuildMeta must be 16 bytes");
+
 __device__ __forceinline__ float dflash_xorshift_u01(uint64_t& state) {
     state ^= state >> 12;
     state ^= state << 25;
@@ -1944,7 +1962,8 @@ __global__ void __launch_bounds__(256, 2) dflash_candidate_selector_kernel(
     const float* __restrict__ d_temp = nullptr,
     const uint64_t* __restrict__ d_seed = nullptr,
     int32_t* __restrict__ verify_toks_out = nullptr,
-    DFlashConfOut* __restrict__ out_conf = nullptr) {
+    DFlashConfOut* __restrict__ out_conf = nullptr,
+    DFlashTreeSlotMeta* __restrict__ out_slot_meta = nullptr) {
 
     const int r = threadIdx.x;  // 0..255
     const int wid = r >> 5;     // 0..7
@@ -2066,6 +2085,7 @@ __global__ void __launch_bounds__(256, 2) dflash_candidate_selector_kernel(
         if (r == 0) {
             int chosen_k = 0;
             float q_p = 0.0f;
+            float chosen_prob = 1.0f;
             if (eff_temp <= 0.0f) {
                 float best = s_scores[0];
                 int32_t best_id = p_cands[0];
@@ -2089,6 +2109,14 @@ __global__ void __launch_bounds__(256, 2) dflash_candidate_selector_kernel(
                 if (out_probs != nullptr) {
                     float* p_probs = out_probs + static_cast<size_t>(p) * 32;
                     for (int k = 0; k < 32; ++k) p_probs[k] = (k == chosen_k) ? 1.0f : 0.0f;
+                }
+                if (out_slot_meta != nullptr && p < 4 && isfinite(best)) {
+                    float sum_e = 0.0f;
+                    for (int k = 0; k < 32; ++k) {
+                        const float sk = s_scores[k];
+                        if (isfinite(sk)) sum_e += expf(sk - best);
+                    }
+                    chosen_prob = (sum_e > 0.0f) ? (1.0f / sum_e) : 1.0f;
                 }
             } else {
                 float max_s = s_scores[0];
@@ -2130,10 +2158,14 @@ __global__ void __launch_bounds__(256, 2) dflash_candidate_selector_kernel(
                     cdf += pk;
                     if (!picked && u < cdf) {
                         chosen_k = k;
+                        chosen_prob = pk;
                         picked = true;
                     }
                 }
-                if (!picked) chosen_k = last_pos_k;
+                if (!picked) {
+                    chosen_k = last_pos_k;
+                    chosen_prob = (inv_sum > 0.0f) ? (probs[chosen_k] * inv_sum) : 1.0f;
+                }
                 if (out_conf != nullptr) {
                     const float p_chosen = (inv_sum > 0.0f) ? (probs[chosen_k] * inv_sum) : 1.0f;
                     const float p_best   = (inv_sum > 0.0f) ? (probs[best_k] * inv_sum) : 1.0f;
@@ -2151,6 +2183,25 @@ __global__ void __launch_bounds__(256, 2) dflash_candidate_selector_kernel(
             const int32_t next_tok = p_cands[chosen_k];
             if (out_toks != nullptr) out_toks[p] = next_tok;
             if (verify_toks_out != nullptr) verify_toks_out[p + 1] = next_tok;
+            if (out_slot_meta != nullptr && p < 4) {
+                int top2_k = -1;
+                float top2_s = -INFINITY;
+                int32_t top2_id = -1;
+                for (int k = 0; k < 32; ++k) {
+                    if (k == chosen_k) continue;
+                    const int32_t idk = p_cands[k];
+                    const float sk = s_scores[k];
+                    if (idk < 0 || idk == next_tok || !isfinite(sk)) continue;
+                    if (top2_k < 0 || dflash_better_logit(sk, idk, top2_s, top2_id)) {
+                        top2_k = k;
+                        top2_s = sk;
+                        top2_id = idk;
+                    }
+                }
+                const float chosen_s = s_scores[chosen_k];
+                const float margin = (top2_k >= 0 && isfinite(chosen_s)) ? (chosen_s - top2_s) : 1e30f;
+                out_slot_meta[p] = DFlashTreeSlotMeta{next_tok, top2_id, chosen_prob, margin};
+            }
             s_pred = next_tok;
         }
         __syncthreads();
@@ -2190,13 +2241,14 @@ inline void launch_dflash_candidate_selector(
     const uint64_t* d_seed = nullptr,
     int32_t* verify_toks_out = nullptr,
     cudaStream_t stream = nullptr,
-    DFlashConfOut* out_conf = nullptr) {
+    DFlashConfOut* out_conf = nullptr,
+    DFlashTreeSlotMeta* out_slot_meta = nullptr) {
     if (M <= 0) return;
     dflash_candidate_selector_kernel<<<1, 256, 0, stream>>>(
         unary, cands, h_sel, pred_cb, succ_cb,
         anchor_tok_imm, d_anchor_tok, out_toks, out_probs,
         M, rank, temperature, rng_seed,
-        d_temp, d_seed, verify_toks_out, out_conf);
+        d_temp, d_seed, verify_toks_out, out_conf, out_slot_meta);
 }
 
 inline void launch_dflash_candidate_selector_params(
@@ -2213,7 +2265,8 @@ inline void launch_dflash_candidate_selector_params(
     const DFlashSampleParamsGpu* d_params,
     int32_t* verify_toks_out = nullptr,
     cudaStream_t stream = nullptr,
-    DFlashConfOut* out_conf = nullptr) {
+    DFlashConfOut* out_conf = nullptr,
+    DFlashTreeSlotMeta* out_slot_meta = nullptr) {
     if (M <= 0) return;
     const float* d_temp = (d_params != nullptr) ? &d_params->temperature : nullptr;
     const uint64_t* d_seed = (d_params != nullptr) ? &d_params->seed : nullptr;
@@ -2221,7 +2274,166 @@ inline void launch_dflash_candidate_selector_params(
         unary, cands, h_sel, pred_cb, succ_cb,
         anchor_tok_imm, d_anchor_tok, out_toks, out_probs,
         M, rank, 0.0f, 0ULL,
-        d_temp, d_seed, verify_toks_out, out_conf);
+        d_temp, d_seed, verify_toks_out, out_conf, out_slot_meta);
+}
+
+// ---------------------------------------------------------------------------
+// 11. V11 2-Branch / Multi-Fork Tree-DFlash2 GPU Builder (CUDA-Graph-Safe, <= 16 nodes!)
+//     Fits inside ONE T<=16 trunk verify pass with ZERO extra DFlash2 forward passes:
+//       - When all early slots p in {0,1,2} are confident (margin >= margin_thresh &&
+//         top1_prob >= prob_thresh) and no distinct EAGLE-3 d0 alt exists: emits exact
+//         linear chain of length B (*d_packed_parents = 0ULL).
+//       - When uncertain at p in {0,1,2} (and/or EAGLE-3 d0 differs from primary[0]):
+//         emits B_main = B - n_forks primary chain nodes [0..B_main-1] plus n_forks
+//         alt leaf forks at [B_main..B-1] with parents in {0,1,2} (<= 3 distinct GDP
+//         branch snapshots -> <= 35.5 KiB SMEM!).
+// ---------------------------------------------------------------------------
+__global__ void dflash_build_tree_v11_kernel(
+    const int32_t* __restrict__ d_anchor_tok,        // [1] root token
+    const int32_t* __restrict__ d_primary_toks,      // [B-1] primary DFlash2 draft chain
+    const DFlashTreeSlotMeta* __restrict__ d_meta,   // [>=3] top1/top2/prob/margin for slots 0..2
+    const int32_t* __restrict__ d_eagle_d0_opt,      // optional [1] EAGLE-3 d0 alt token
+    int32_t* __restrict__ d_verify_toks_out,         // [B] output tree node tokens
+    uint64_t* __restrict__ d_packed_parents_out,     // [1] 4-bit/node parent table (0ULL => chain)
+    uint16_t* __restrict__ d_anc_masks_16_out,       // [16] 16-bit ancestor bitmask per node
+    int8_t* __restrict__ d_node_parents_out,         // [16] -1 for root, parent idx 0..14 for t>=1
+    DFlashTreeBuildMeta* __restrict__ d_build_meta,  // [1] summary {B_main, n_forks, has_eagle_alt, B}
+    int B,
+    float margin_thresh,
+    float prob_thresh,
+    int max_forks) {
+
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+
+    const int eff_B = (B < 2) ? 2 : ((B > 16) ? 16 : B);
+    const int M = eff_B - 1;
+    int cap_forks = max_forks;
+    if (cap_forks < 0) cap_forks = 0;
+    if (cap_forks > 4) cap_forks = 4;
+    if (cap_forks > eff_B - 2) cap_forks = eff_B - 2;
+
+    int32_t fork_tok[4] = {-1, -1, -1, -1};
+    int8_t  fork_par[4] = {-1, -1, -1, -1};
+    int n_forks = 0;
+    int has_eagle_alt = 0;
+
+    auto add_fork = [&](int par, int32_t tok) -> bool {
+        if (n_forks >= cap_forks || tok < 0 || par < 0 || par > 2) return false;
+        // Ensure parent node `par` stays on the primary chain (par < eff_B - (n_forks + 1))
+        if (par >= eff_B - (n_forks + 1)) return false;
+        // Deduplicate against primary child of `par` (which is d_primary_toks[par]) and existing forks on `par`
+        if (par < M && tok == d_primary_toks[par]) return false;
+        for (int f = 0; f < n_forks; ++f) {
+            if (fork_par[f] == static_cast<int8_t>(par) && fork_tok[f] == tok) return false;
+        }
+        fork_par[n_forks] = static_cast<int8_t>(par);
+        fork_tok[n_forks] = tok;
+        ++n_forks;
+        return true;
+    };
+
+    // Priority order:
+    //   1) Slot 0 top-2 when uncertain
+    //   2) Slot 0 EAGLE-3 d0 alt-arm (shares parent 0 -> zero extra GDP branch snapshot!)
+    //   3) Slot 1 top-2 when uncertain
+    //   4) Slot 2 top-2 when uncertain
+    if (d_meta != nullptr && M >= 1 && cap_forks > 0) {
+        const DFlashTreeSlotMeta m0 = d_meta[0];
+        if (m0.top2_id >= 0 && (m0.margin < margin_thresh || m0.top1_prob < prob_thresh)) {
+            add_fork(0, m0.top2_id);
+        }
+    }
+    if (d_eagle_d0_opt != nullptr && M >= 1 && cap_forks > 0) {
+        const int32_t e0 = *d_eagle_d0_opt;
+        if (add_fork(0, e0)) {
+            has_eagle_alt = 1;
+        }
+    }
+    if (d_meta != nullptr && M >= 2 && cap_forks > 0) {
+        const DFlashTreeSlotMeta m1 = d_meta[1];
+        if (m1.top2_id >= 0 && (m1.margin < margin_thresh || m1.top1_prob < prob_thresh)) {
+            add_fork(1, m1.top2_id);
+        }
+    }
+    if (d_meta != nullptr && M >= 3 && cap_forks > 0) {
+        const DFlashTreeSlotMeta m2 = d_meta[2];
+        if (m2.top2_id >= 0 && (m2.margin < margin_thresh || m2.top1_prob < prob_thresh)) {
+            add_fork(2, m2.top2_id);
+        }
+    }
+
+    const int B_main = eff_B - n_forks;
+    const int32_t anchor = (d_anchor_tok != nullptr) ? *d_anchor_tok : 0;
+
+    uint16_t anc[16];
+    int8_t   par[16];
+    for (int i = 0; i < 16; ++i) {
+        anc[i] = 0u;
+        par[i] = -1;
+    }
+
+    // Root node 0
+    d_verify_toks_out[0] = anchor;
+    par[0] = -1;
+    anc[0] = 0x0001u;
+
+    // Primary chain nodes 1 .. B_main - 1
+    for (int i = 1; i < B_main; ++i) {
+        d_verify_toks_out[i] = d_primary_toks[i - 1];
+        par[i] = static_cast<int8_t>(i - 1);
+        anc[i] = static_cast<uint16_t>(anc[i - 1] | (1u << i));
+    }
+
+    // Alt fork leaves B_main .. eff_B - 1
+    for (int f = 0; f < n_forks; ++f) {
+        const int node = B_main + f;
+        const int p = static_cast<int>(fork_par[f]);
+        d_verify_toks_out[node] = fork_tok[f];
+        par[node] = static_cast<int8_t>(p);
+        anc[node] = static_cast<uint16_t>(anc[p] | (1u << node));
+    }
+
+    uint64_t packed_parents = 0ULL;
+    if (n_forks > 0) {
+        packed_parents = 0xFULL; // root parent sentinel 0xF in nibble 0
+        for (int i = 1; i < eff_B; ++i) {
+            packed_parents |= (static_cast<uint64_t>(par[i]) & 0xFULL) << (i * 4);
+        }
+    }
+
+    if (d_packed_parents_out != nullptr) *d_packed_parents_out = packed_parents;
+    if (d_anc_masks_16_out != nullptr) {
+        for (int i = 0; i < 16; ++i) d_anc_masks_16_out[i] = anc[i];
+    }
+    if (d_node_parents_out != nullptr) {
+        for (int i = 0; i < 16; ++i) d_node_parents_out[i] = par[i];
+    }
+    if (d_build_meta != nullptr) {
+        *d_build_meta = DFlashTreeBuildMeta{B_main, n_forks, has_eagle_alt, eff_B};
+    }
+}
+
+inline void launch_dflash_build_tree_v11(
+    const int32_t* d_anchor_tok,
+    const int32_t* d_primary_toks,
+    const DFlashTreeSlotMeta* d_meta,
+    const int32_t* d_eagle_d0_opt,
+    int32_t* d_verify_toks_out,
+    uint64_t* d_packed_parents_out,
+    uint16_t* d_anc_masks_16_out,
+    int8_t* d_node_parents_out,
+    DFlashTreeBuildMeta* d_build_meta,
+    int B,
+    float margin_thresh = 1.5f,
+    float prob_thresh = 0.55f,
+    int max_forks = 3,
+    cudaStream_t stream = nullptr) {
+    if (B <= 0) return;
+    dflash_build_tree_v11_kernel<<<1, 32, 0, stream>>>(
+        d_anchor_tok, d_primary_toks, d_meta, d_eagle_d0_opt,
+        d_verify_toks_out, d_packed_parents_out, d_anc_masks_16_out,
+        d_node_parents_out, d_build_meta,
+        B, margin_thresh, prob_thresh, max_forks);
 }
 
 }  // namespace chonk

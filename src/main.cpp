@@ -2196,6 +2196,27 @@ public:
                 const char* e = std::getenv("SPARK_HYBRID_DFLASH");
                 return !(e && std::atoi(e) == 0);
             }();
+            static const bool df_tree_v11 = []() {
+                const char* e = std::getenv("SPARK_V11_TREE_DFLASH");
+                return (e && std::atoi(e) != 0);
+            }();
+            static const bool df_tree_eagle_alt = []() {
+                const char* e = std::getenv("SPARK_V11_TREE_DFLASH_EAGLE_ALT");
+                return (e && std::atoi(e) != 0);
+            }();
+            static const float df_tree_margin = []() {
+                const char* e = std::getenv("SPARK_V11_TREE_DFLASH_MARGIN");
+                return e ? static_cast<float>(std::atof(e)) : 1.5f;
+            }();
+            static const float df_tree_prob = []() {
+                const char* e = std::getenv("SPARK_V11_TREE_DFLASH_PROB");
+                return e ? static_cast<float>(std::atof(e)) : 0.55f;
+            }();
+            static const int df_tree_max_forks = []() {
+                const char* e = std::getenv("SPARK_V11_TREE_DFLASH_MAX_FORKS");
+                if (!e) return 3;
+                return std::max(1, std::min(4, std::atoi(e)));
+            }();
             const bool hybrid_dflash = (df_hybrid_env && ss.use_mtp && eng_.options().load_mtp &&
                                         mtp_depth_ >= 3 && eng_.options().v10_dyn_morph &&
                                         sd.sampling.temperature <= 0.0f &&
@@ -2216,9 +2237,111 @@ public:
                 int32_t target_toks[kMaxV] = {};
                 int32_t emitted[kMaxV] = {};
                 chonk::DFlashConfOut df_conf{};
+                int     win_path[16] = {};
+                for (int j = 0; j < 16; ++j) win_path[j] = j;
                 int n_acc = 0;
+                const bool use_tree_now = df_tree_v11 && df_B >= 4;
+                bool used_eagle_alt_now = false;
 
-                if (sd.sampling.temperature <= 0.0f) {
+                if (use_tree_now) {
+                    int8_t node_parents[16] = {};
+                    used_eagle_alt_now = df_tree_eagle_alt && ss.use_mtp && eng_.options().load_mtp &&
+                                         ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
+                                         (ss.mtp_pos == sd.kv_pos - ss.n_sync) &&
+                                         (ss.mtp_pos + ss.n_sync < eng_.options().max_seq_len);
+
+                    if (sd.sampling.temperature <= 0.0f) {
+                        eng_.step_dflash_tree_fused_c1(
+                            sd.slot_id, sd.last_token, sd.kv_pos, ss.dflash_pending_ingest, df_B, 0.0f, 0ULL,
+                            ss.allow_shortlist, df_tree_margin, df_tree_prob, df_tree_max_forks,
+                            used_eagle_alt_now, used_eagle_alt_now ? ss.sync_toks : nullptr,
+                            used_eagle_alt_now ? ss.n_sync : 0, used_eagle_alt_now ? ss.mtp_pos : 0,
+                            verify_toks, target_toks, node_parents, nullptr, nullptr);
+                        int cur = 0;
+                        int plen = 1;
+                        win_path[0] = 0;
+                        while (true) {
+                            const int32_t tgt = target_toks[cur];
+                            int matched_child = -1;
+                            for (int c = cur + 1; c < df_B; ++c) {
+                                if (static_cast<int>(node_parents[c]) == cur && verify_toks[c] == tgt) {
+                                    matched_child = c;
+                                    break;
+                                }
+                            }
+                            if (matched_child >= 0 && plen < 16) {
+                                emitted[n_acc++] = tgt;
+                                cur = matched_child;
+                                win_path[plen++] = cur;
+                            } else {
+                                emitted[n_acc] = tgt;
+                                break;
+                            }
+                        }
+                    } else {
+                        int b_main = df_B;
+                        int32_t df_cand_ids[kMaxV * 32];
+                        float   df_cand_probs[kMaxV * 32];
+                        std::vector<int32_t> t_ids(static_cast<size_t>(df_B) * 512);
+                        std::vector<float>   t_vals(static_cast<size_t>(df_B) * 512);
+                        const uint64_t rseed = ss.rng();
+                        eng_.step_dflash_tree_fused_c1(
+                            sd.slot_id, sd.last_token, sd.kv_pos, ss.dflash_pending_ingest, df_B,
+                            sd.sampling.temperature, rseed, ss.allow_shortlist,
+                            df_tree_margin, df_tree_prob, df_tree_max_forks,
+                            used_eagle_alt_now, used_eagle_alt_now ? ss.sync_toks : nullptr,
+                            used_eagle_alt_now ? ss.n_sync : 0, used_eagle_alt_now ? ss.mtp_pos : 0,
+                            verify_toks, target_toks, node_parents, &b_main, nullptr,
+                            df_cand_ids, df_cand_probs, t_ids.data(), t_vals.data());
+
+                        std::vector<std::pair<int32_t, float>> probs;
+                        probs.reserve(512);
+                        int cur = 0;
+                        int plen = 1;
+                        int depth = 0;
+                        win_path[0] = 0;
+                        while (true) {
+                            build_top512_probs(t_ids.data() + static_cast<size_t>(cur) * 512,
+                                               t_vals.data() + static_cast<size_t>(cur) * 512, sd.sampling, probs);
+                            const int prim_child = (cur + 1 < b_main && static_cast<int>(node_parents[cur + 1]) == cur)
+                                ? (cur + 1) : -1;
+                            if (prim_child >= 0 && depth < K && plen < 16) {
+                                int32_t chosen = 0;
+                                if (spec_verify_stochastic_draft_k(
+                                        probs, df_cand_ids + depth * 32, df_cand_probs + depth * 32,
+                                        32, verify_toks[prim_child], ss.rng, chosen)) {
+                                    emitted[n_acc++] = verify_toks[prim_child];
+                                    cur = prim_child;
+                                    win_path[plen++] = cur;
+                                    ++depth;
+                                    continue;
+                                }
+                                int alt_child = -1;
+                                for (int c = b_main; c < df_B; ++c) {
+                                    if (static_cast<int>(node_parents[c]) == cur && verify_toks[c] == chosen) {
+                                        alt_child = c;
+                                        break;
+                                    }
+                                }
+                                if (alt_child >= 0) {
+                                    emitted[n_acc++] = chosen;
+                                    cur = alt_child;
+                                    win_path[plen++] = cur;
+                                    ++depth;
+                                    continue;
+                                }
+                                emitted[n_acc] = chosen;
+                                break;
+                            } else {
+                                emitted[n_acc] = sample_from_probs(probs, ss.rng);
+                                break;
+                            }
+                        }
+                    }
+                    if (used_eagle_alt_now) {
+                        ss.mtp_pos += ss.n_sync;
+                    }
+                } else if (sd.sampling.temperature <= 0.0f) {
                     eng_.step_dflash_fused_c1(
                         sd.slot_id, sd.last_token, sd.kv_pos, ss.dflash_pending_ingest, df_B, 0.0f, 0ULL,
                         ss.allow_shortlist, verify_toks, target_toks,
@@ -2263,7 +2386,21 @@ public:
                 for (int j = 0; j < n_emit; ++j) {
                     if (emitted[j] == eos_id) { n_emit = j + 1; break; }
                 }
-                eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, df_B);
+                if (use_tree_now) {
+                    bool path_is_identity = true;
+                    uint64_t packed_path = 0ULL;
+                    for (int j = 0; j < n_emit; ++j) {
+                        if (win_path[j] != j) path_is_identity = false;
+                        packed_path |= (static_cast<uint64_t>(win_path[j]) & 0xFULL) << (j * 4);
+                    }
+                    if (path_is_identity) packed_path = 0ULL;
+                    eng_.commit_gdp_tree_slot(sd.slot_id, n_emit, packed_path, win_path[n_emit - 1], df_B);
+                    if (!path_is_identity) {
+                        eng_.compact_tree_path_slot(sd.slot_id, sd.kv_pos, n_emit, packed_path, /*compact_dflash_taps=*/true);
+                    }
+                } else {
+                    eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, df_B);
+                }
                 ss.dflash_pending_ingest = n_emit;
                 const float fwd_e = (df_conf.e_acc_proj15 > 0.0f) ? df_conf.e_acc_proj15 : df_conf.e_acc;
                 if (!df_fixed_block) {
@@ -2349,21 +2486,24 @@ public:
                             ss.dflash_pending_ingest = 0;
                         }
                         ss.prefer_dflash = false;
-                        // If only 1 DFlash2 round ran, EAGLE-3 MTP KV is STILL 100% contiguous with saved verify taps!
-                        // Only reset mtp_pos=0 when 2+ DFlash2 rounds skipped MTP KV sync!
-                        if (ss.dflash_rounds_in_burst >= 2) ss.mtp_pos = 0;
+                        // If only 1 DFlash2 round ran (or EAGLE-3 synced every round), EAGLE-3 MTP KV is STILL contiguous!
+                        if (!used_eagle_alt_now && ss.dflash_rounds_in_burst >= 2) ss.mtp_pos = 0;
                         ss.eagle_high_streak = 0;
                         ss.dflash_low_streak = 0;
                         ss.dflash_probe_rounds = 0;
                         ss.dflash_probe_acc = 0;
                         ss.dflash_rounds_in_burst = 0;
                     }
+                } else if (used_eagle_alt_now) {
+                    // Keep sync_toks warm so EAGLE-3 d0 alt-arm remains aligned on the next Tree-DFlash2 round!
+                    ss.n_sync = n_emit;
+                    for (int j = 0; j < n_emit; ++j) ss.sync_toks[j] = emitted[j];
                 } else {
                     // Mark MTP KV behind; Dynamic Tail MTP Re-Promotion seamlessly re-enables MTP if B grows later!
                     ss.use_mtp = false;
                 }
                 for (int j = 0; j < n_emit; ++j) {
-                    ss.processed_tokens.push_back(verify_toks[j]);
+                    ss.processed_tokens.push_back(verify_toks[win_path[j]]);
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
                 }
                 eng_.update_slot_draft_context(sd.slot_id, emitted, n_emit);

@@ -58,7 +58,7 @@ KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DI
 
 .PHONY: all host cuda bench engine spark-cu test_host test_loader test_tekken test_http_server \
         test_spec_tree test_suffix_automaton test_sparse_w2 test_nvfp4_wht16 test_gdp_v8 test_prefill_v8 \
-        test_topk_equiv test_v107_wr_race test_affq4_lm_head test_v11_prefill_wave2c test_draft_context test_batched_suffix test_mtp_adaptive bench_indexer clean
+        test_topk_equiv test_v107_wr_race test_affq4_lm_head test_v11_prefill_wave2c test_v11_tree_dflash_dosa test_v11_entropy_k16 test_draft_context test_batched_suffix test_mtp_adaptive bench_indexer clean
 
 all: engine
 
@@ -85,6 +85,8 @@ test_kv_headroom: $(BUILD_DIR)/test_kv_headroom
 test_v107_wr_race: $(BUILD_DIR)/test_v107_wr_race
 test_affq4_lm_head: $(BUILD_DIR)/test_affq4_lm_head
 test_v11_prefill_wave2c: $(BUILD_DIR)/test_v11_prefill_wave2c
+test_v11_tree_dflash_dosa: $(BUILD_DIR)/test_v11_tree_dflash_dosa
+test_v11_entropy_k16: $(BUILD_DIR)/test_v11_entropy_k16
 test_draft_context: $(BUILD_DIR)/test_draft_context
 	./$(BUILD_DIR)/test_draft_context
 test_batched_suffix: $(BUILD_DIR)/test_batched_suffix
@@ -179,6 +181,12 @@ $(BUILD_DIR)/test_affq4_lm_head: $(TEST_DIR)/test_affq4_lm_head.cu $(KERNEL_HDRS
 	$(NVCC) $(NVCCFLAGS) $< -o $@
 
 $(BUILD_DIR)/test_v11_prefill_wave2c: $(TEST_DIR)/test_v11_prefill_wave2c.cu $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $< -o $@
+
+$(BUILD_DIR)/test_v11_tree_dflash_dosa: $(TEST_DIR)/test_v11_tree_dflash_dosa.cu $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $< -o $@
+
+$(BUILD_DIR)/test_v11_entropy_k16: $(TEST_DIR)/test_v11_entropy_k16.cu $(KERNEL_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@
 
 clean:
