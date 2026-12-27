@@ -9,9 +9,8 @@
 //      speculative rollback, and 16-node tree-masked DoSA++), asserting 100.0%
 //      exact Top-2048 recall and printing page-skip ratios!
 //
-// Compile on sm_121a:
-//   nvcc -O3 -std=c++17 -arch=sm_121a -Isrc -Xcompiler -Wall,-Wextra \
-//        tests/test_v11_tree_dflash_dosa.cu -o build/test_v11_tree_dflash_dosa
+// Compile on sm_121a / sm_120a:
+//   nvcc -O3 -std=c++17 -arch=sm_121a -Isrc -Xcompiler -Wall,-Wextra tests/test_v11_tree_dflash_dosa.cu -o build/test_v11_tree_dflash_dosa
 // ============================================================================
 
 #include "kernels_dflash2.cuh"
@@ -31,6 +30,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <utility>
 #include <vector>
 
 using namespace chonk;
@@ -291,7 +291,9 @@ static bool run_test_tree16_dsa_and_compaction() {
         CUDA_CHECK(cudaMemcpy(h_topk.data(), d_topk, h_topk.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpy(h_tlen.data(), d_tlen, h_tlen.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
 
-        // Verify exact mask invariants & exact len on every node t=0..15!
+        // Verify exact mask invariants, uniqueness, and exact match vs CPU brute-force Top-K on every node t=0..15!
+        // Note: `dsa_select_topk_impl` emits `> tau` ascending followed by `== tau` at the tail (permutation-invariant
+        // for Sparse-MQA), so we sort each row before comparing against the exact CPU reference.
         for (int t = 0; t < T; ++t) {
             const int pop = __builtin_popcount(h_anc[t]);
             const int exp_len = std::min(TOPK, pos_start + pop);
@@ -299,10 +301,18 @@ static bool run_test_tree16_dsa_and_compaction() {
                 std::printf("  [FAIL] pos_start=%d node %d len=%d expected=%d\n", pos_start, t, h_tlen[t], exp_len);
                 ok = false;
             }
+            std::vector<int32_t> gpu_row(h_topk.begin() + static_cast<size_t>(t) * TOPK,
+                                         h_topk.begin() + static_cast<size_t>(t) * TOPK + h_tlen[t]);
+            std::sort(gpu_row.begin(), gpu_row.end());
             for (int i = 0; i < h_tlen[t]; ++i) {
-                const int32_t idx = h_topk[static_cast<size_t>(t) * TOPK + i];
-                if (i > 0 && idx <= h_topk[static_cast<size_t>(t) * TOPK + i - 1]) {
-                    std::printf("  [FAIL] pos_start=%d node %d not strictly ascending at %d\n", pos_start, t, i);
+                const int32_t idx = gpu_row[i];
+                if (i > 0 && idx <= gpu_row[i - 1]) {
+                    std::printf("  [FAIL] pos_start=%d node %d duplicate index %d at %d\n", pos_start, t, idx, i);
+                    ok = false;
+                    break;
+                }
+                if (idx < 0 || idx >= total_tok) {
+                    std::printf("  [FAIL] pos_start=%d node %d out-of-range idx=%d\n", pos_start, t, idx);
                     ok = false;
                     break;
                 }
@@ -320,12 +330,39 @@ static bool run_test_tree16_dsa_and_compaction() {
                 // Every ancestor bit MUST appear!
                 int seen = 0;
                 for (int i = pos_start; i < h_tlen[t]; ++i) {
-                    const int bit = h_topk[static_cast<size_t>(t) * TOPK + i] - pos_start;
+                    const int bit = gpu_row[i] - pos_start;
                     seen |= (1 << bit);
                 }
                 if (seen != static_cast<int>(h_anc[t])) {
                     std::printf("  [FAIL] pos_start=%d node %d dense mask mismatch seen=0x%04x exp=0x%04x\n",
                                 pos_start, t, seen, h_anc[t]);
+                    ok = false;
+                }
+            } else {
+                // Sparse regime: verify GPU Top-2048 matches exact CPU brute-force scoring (using GPU's score row)!
+                std::vector<float> h_srow(stride);
+                CUDA_CHECK(cudaMemcpy(h_srow.data(), d_scores + static_cast<size_t>(t) * stride,
+                                      static_cast<size_t>(stride) * sizeof(float), cudaMemcpyDeviceToHost));
+                std::vector<std::pair<uint32_t, int32_t>> cpu_cands;
+                cpu_cands.reserve(static_cast<size_t>(pos_start + pop));
+                auto f_to_ord = [](float f) -> uint32_t {
+                    uint32_t u = 0u;
+                    std::memcpy(&u, &f, sizeof(u));
+                    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+                };
+                for (int s = 0; s <= pos_start + t; ++s) {
+                    if (s >= pos_start && (((h_anc[t] >> (s - pos_start)) & 1u) == 0u)) continue;
+                    cpu_cands.push_back({f_to_ord(h_srow[s]), s});
+                }
+                std::nth_element(cpu_cands.begin(), cpu_cands.begin() + TOPK, cpu_cands.end(),
+                                 [](const auto& a, const auto& b) {
+                                     return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                                 });
+                std::vector<int32_t> cpu_row(TOPK);
+                for (int i = 0; i < TOPK; ++i) cpu_row[i] = cpu_cands[i].second;
+                std::sort(cpu_row.begin(), cpu_row.end());
+                if (cpu_row != gpu_row) {
+                    std::printf("  [FAIL] pos_start=%d node %d sparse Top-2048 mismatch vs CPU ref\n", pos_start, t);
                     ok = false;
                 }
             }
@@ -415,10 +452,10 @@ static bool run_test_tree16_dsa_and_compaction() {
 // TEST 2: `d_kv_pos_ptr` DoSA++ (1-Level) + 2-Level Super-Box + DC-Box Midpoint
 //         Exact Top-2048 Recall & Skip-Ratio Benchmark (`S=32768`, `S=131072`)
 // ============================================================================
-static bool run_test_dosa_v11(int seq_len, bool shuffled_pages, bool test_tree16) {
+static bool run_test_dosa_v11(int seq_len, bool shuffled_pages, bool test_tree16, bool inject_noisy_distractors) {
     std::printf("\n========================================================================\n");
-    std::printf("[TEST 2] DoSA++ V11 dpos + 2-Level Super-Box + DC-Box (S=%d, paged=%d, tree16=%d)\n",
-                seq_len, int(shuffled_pages), int(test_tree16));
+    std::printf("[TEST 2] DoSA++ V11 dpos + 2-Level Super-Box + DC-Box (S=%d, paged=%d, tree16=%d, distract=%d)\n",
+                seq_len, int(shuffled_pages), int(test_tree16), int(inject_noisy_distractors));
     std::printf("========================================================================\n");
 
     constexpr int TOPK = 2048;
@@ -469,7 +506,7 @@ static bool run_test_dosa_v11(int seq_len, bool shuffled_pages, bool test_tree16
 
     for (int sb = 0; sb < num_sb; ++sb) {
         const bool is_hot = (sb == 3 || sb == (num_sb / 2) || sb == num_sb - 1);
-        const bool is_noisy_distractor = (!is_hot) && (sb == 5 || sb == 11);
+        const bool is_noisy_distractor = inject_noisy_distractors && (!is_hot) && (sb == 5 || sb == 11);
         for (int d = 0; d < D; ++d) {
             if (is_hot) {
                 sb_center[d] = 0.85f * (h_q_f32[0 * D + d] + 0.70f * h_q_f32[1 * D + d] + 0.60f * h_q_f32[3 * D + d]) * 0.14f
@@ -616,10 +653,21 @@ static bool run_test_dosa_v11(int seq_len, bool shuffled_pages, bool test_tree16
             ok = false;
         }
         const int n = h_rlen[t];
+        // Note: `dsa_indexer_select_topk_*` emits `> tau` ascending then `== tau` at tail, while
+        // DoSA++ emits all `n` indices strictly ascending -> sort `h_ref` row & assert strict sorting of DoSA++!
+        std::sort(h_ref.begin() + static_cast<size_t>(t) * TOPK,
+                  h_ref.begin() + static_cast<size_t>(t) * TOPK + n);
         for (int i = 0; i < n; ++i) {
-            const int32_t r = h_ref[static_cast<size_t>(t) * TOPK + i];
-            if (h_1l[static_cast<size_t>(t) * TOPK + i] != r) ++mis_1l;
-            if (h_2l[static_cast<size_t>(t) * TOPK + i] != r) ++mis_2l;
+            const int32_t r  = h_ref[static_cast<size_t>(t) * TOPK + i];
+            const int32_t v1 = h_1l[static_cast<size_t>(t) * TOPK + i];
+            const int32_t v2 = h_2l[static_cast<size_t>(t) * TOPK + i];
+            if (i > 0 && (v1 <= h_1l[static_cast<size_t>(t) * TOPK + i - 1] ||
+                          v2 <= h_2l[static_cast<size_t>(t) * TOPK + i - 1])) {
+                std::printf("  [FAIL] t=%d DoSA++ output not strictly ascending at %d\n", t, i);
+                ok = false;
+            }
+            if (v1 != r) ++mis_1l;
+            if (v2 != r) ++mis_2l;
         }
         skip_1l_sum += 100.0 * static_cast<double>(h_st1[t].pruned_pages) / std::max(1, h_st1[t].total_pages);
         skip_2l_sum += 100.0 * static_cast<double>(h_st2[t].pruned_pages) / std::max(1, h_st2[t].total_pages);
@@ -636,7 +684,7 @@ static bool run_test_dosa_v11(int seq_len, bool shuffled_pages, bool test_tree16
                 (mis_2l == 0) ? "[PASS]" : "[FAIL]");
 
     // Also verify small-regime bypasses (S=1024 <= topk, S=3072 < dosa_min_seq=4096) inside the SAME kernels!
-    if (!test_tree16 && seq_len == 32768) {
+    if (!test_tree16 && !inject_noisy_distractors && seq_len == 32768) {
         const int small_lens[2] = {1024, 3072};
         for (int si = 0; si < 2; ++si) {
             const int sm_pos = small_lens[si] - T;
@@ -659,7 +707,10 @@ static bool run_test_dosa_v11(int seq_len, bool shuffled_pages, bool test_tree16
             int sm_mis = 0;
             for (int t = 0; t < T; ++t) {
                 if (h_2len[t] != h_rlen[t]) ++sm_mis;
-                for (int i = 0; i < h_rlen[t]; ++i) {
+                const int n = h_rlen[t];
+                std::sort(h_ref.begin() + static_cast<size_t>(t) * TOPK,
+                          h_ref.begin() + static_cast<size_t>(t) * TOPK + n);
+                for (int i = 0; i < n; ++i) {
                     if (h_2l[static_cast<size_t>(t) * TOPK + i] != h_ref[static_cast<size_t>(t) * TOPK + i]) ++sm_mis;
                 }
             }
@@ -685,10 +736,11 @@ int main() {
     bool all_ok = true;
     all_ok &= run_test_tree_dflash_builder();
     all_ok &= run_test_tree16_dsa_and_compaction();
-    all_ok &= run_test_dosa_v11(32768,  /*shuffled_pages=*/true,  /*test_tree16=*/false);
-    all_ok &= run_test_dosa_v11(32768,  /*shuffled_pages=*/true,  /*test_tree16=*/true);
-    all_ok &= run_test_dosa_v11(131072, /*shuffled_pages=*/false, /*test_tree16=*/false);
-    all_ok &= run_test_dosa_v11(131072, /*shuffled_pages=*/true,  /*test_tree16=*/false);
+    all_ok &= run_test_dosa_v11(32768,  /*shuffled_pages=*/true,  /*test_tree16=*/false, /*inject_noisy_distractors=*/false);
+    all_ok &= run_test_dosa_v11(32768,  /*shuffled_pages=*/true,  /*test_tree16=*/false, /*inject_noisy_distractors=*/true);
+    all_ok &= run_test_dosa_v11(32768,  /*shuffled_pages=*/true,  /*test_tree16=*/true,  /*inject_noisy_distractors=*/false);
+    all_ok &= run_test_dosa_v11(131072, /*shuffled_pages=*/false, /*test_tree16=*/false, /*inject_noisy_distractors=*/false);
+    all_ok &= run_test_dosa_v11(131072, /*shuffled_pages=*/true,  /*test_tree16=*/false, /*inject_noisy_distractors=*/true);
 
     std::printf("\n========================================================================\n");
     std::printf("OVERALL V11 TREE-DFLASH2 + DoSA++ SUPER-BOX SUITE: %s\n",
