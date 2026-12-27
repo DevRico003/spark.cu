@@ -229,8 +229,8 @@ __device__ __forceinline__ void gdp_dsmem_st_u4(
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     uint32_t peer_saddr;
-    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
-                 : "=r"(peer_saddr) : "r"(local_saddr), "r"(peer_rank));
+    asm("mapa.shared::cluster.u32 %0, %1, %2;"
+        : "=r"(peer_saddr) : "r"(local_saddr), "r"(peer_rank));
     asm volatile("st.shared::cluster.v4.u32 [%0], {%1, %2, %3, %4};"
                  :: "r"(peer_saddr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
 #else
@@ -4914,18 +4914,20 @@ __global__ void __launch_bounds__(512, 1) k_gdp_wy_48cta_16w_v107(
 // V11 Wave 2C: Asymmetric Cluster-2 (2,1,1) x 16-Warp (512t) Producer/Consumer
 //              FIR-Split WY GDP Prefill (SPARK_V11_PF_GDP_CLUSTER2=1, default 0)
 //   - Grid = dim3(2, 24) = 48 CTAs = 24 clusters (1 cluster per head across all 48 GB10 SMs).
-//   - Rank 0 (`dev_gdp_wy_cluster2_prep_v11`, __noinline__, 16 warps):
+//   - Rank 0 (`dev_gdp_wy_cluster2_prep_v11`, __forceinline__ in disjoint top-level branch, 16 warps):
 //       * Reads qkvz ONCE per head (eliminates 2x redundant K/Q reads & WY prep of v107!).
-//       * 16-warp FIR-split conv4 (4 tokens/warp = 2x shorter serial FIR chain, 0 history re-reads).
-//       * 3-warp parallel 16x16 diagonal inversions + overlapped W/U0 (full DV=64) HMMAs.
-//       * Coalesced 16B st.shared::cluster.v4.u32 into Rank 1's 2-slot DSMEM ping-pong buffer.
-//   - Rank 1 (`dev_gdp_wy_cluster2_rec_v11`, __noinline__, 16 warps):
+//       * 16-warp FIR-split K/Q conv4 (4 tokens/warp) + 12-warp FIR-split V conv4 (8 tokens/warp, 0 history re-reads).
+//       * Balanced 16-HMMA Phase 2 (Warps 0..5 K@K^T, Warps 6..8 Q@K^T, Warps 12..15 DSMEM K/Q/G),
+//         3-warp parallel 16x16 diagonal inversions + overlapped W/U0 (full DV=64) HMMAs.
+//       * Register-staged coalesced 16B st.shared::cluster.v4.u32 into Rank 1's 2-slot DSMEM ping-pong buffer.
+//   - Rank 1 (`dev_gdp_wy_cluster2_rec_v11`, __forceinline__ in disjoint top-level branch, 16 warps):
 //       * Owns FULL DV=64 x DK=128 state S in registers (16 FP32 regs/thread, 0 spills!).
-//       * 2-slot DSMEM ping-pong ring (79.5 KiB) + S_f16[64][128] (16 KiB) = 94.3 KiB <= 99 KiB SMEM.
+//       * 2-slot DSMEM ping-pong ring (79.5 KiB) + S_f16[64][128] (16 KiB) = 93.8 KiB <= 99 KiB SMEM.
 //       * 1-warp-per-token RMSNormGated over all 64 V-channels (ZERO cross-CTA ssq exchange,
 //         ZERO d_Z/d_ssq global traffic, ZERO L2-ring traffic, ZERO cp.async.*.L2::cache_hint!).
-//   - Separate __noinline__ producer/consumer callees guarantee independent NVCC register
-//     allocation (zero register-union spills!).
+//   - Disjoint top-level `if (blockIdx.x == 0u) ... else ...` with __forceinline__ avoids PTX .func ABI
+//     callee-register spills while giving both ranks full 128 regs/thread from __launch_bounds__(512, 1)
+//     with zero overlapping live ranges (exact same zero-spill pattern as k_gdp_wy_ring_96cta_v8!).
 // ============================================================================
 
 inline bool v11_pf_gdp_cluster2_enabled() {
@@ -5027,7 +5029,7 @@ struct GdpCluster2ParamsV11 {
     bool                 y_sf_swiz;
 };
 
-__device__ __noinline__ void dev_gdp_wy_cluster2_prep_v11(
+__device__ __forceinline__ void dev_gdp_wy_cluster2_prep_v11(
     const __nv_bfloat16* __restrict__ qkvz,
     const __nv_bfloat16* __restrict__ ab,
     const __nv_bfloat16* __restrict__ q_conv_w,
@@ -5079,12 +5081,13 @@ __device__ __noinline__ void dev_gdp_wy_cluster2_prep_v11(
     const uint4 kw_ab = __ldg(reinterpret_cast<const uint4*>(kw_base));
     const uint4 kw_cd = __ldg(reinterpret_cast<const uint4*>(kw_base + 8u));
 
-    // V conv4 weights for warps 3..8 (6 warps = 3 V-streams x 2 V-halves = full DV=64)
+    // 12-warp FIR-split V conv4 weights for warps 3..14 (3 V-streams x 2 V-halves x 2 token-halves = 8 tok/warp!)
     uint2 vw_1 = make_uint2(0u, 0u);
-    if (warp >= 3u && warp < 9u) {
+    if (warp >= 3u && warp < 15u) {
         const uint32_t vw_idx = warp - 3u;
-        const uint32_t vu     = vw_idx >> 1;
-        const uint32_t vc     = (vw_idx & 1u) * 32u + lane;
+        const uint32_t vu     = vw_idx >> 2;
+        const uint32_t vhalf  = (vw_idx >> 1) & 1u;
+        const uint32_t vc     = vhalf * 32u + lane;
         vw_1 = __ldg(reinterpret_cast<const uint2*>(
             v_conv_w + static_cast<uint64_t>(h * 192u + vu * 64u + vc) * 4ull));
     }
@@ -5148,10 +5151,11 @@ __device__ __noinline__ void dev_gdp_wy_cluster2_prep_v11(
             kh_u2 = ld_coh_u2(conv_q_in + base + 2u * 128u + k0);
         }
     }
-    if (warp >= 3u && warp < 9u) {
+    if (warp >= 3u && warp < 15u && ((warp - 3u) & 1u) == 0u) {
         const uint32_t vw_idx = warp - 3u;
-        const uint32_t vu     = vw_idx >> 1;
-        const uint32_t vc     = (vw_idx & 1u) * 32u + lane;
+        const uint32_t vu     = vw_idx >> 2;
+        const uint32_t vhalf  = (vw_idx >> 1) & 1u;
+        const uint32_t vc     = vhalf * 32u + lane;
         const size_t base     = static_cast<size_t>(h) * 3u * 192u + vu * 64u + vc;
         vh0 = __bfloat162float(ld_coh_bf16(conv_v_in + base + 0u * 192u));
         vh1 = __bfloat162float(ld_coh_bf16(conv_v_in + base + 1u * 192u));
@@ -5294,7 +5298,8 @@ __device__ __noinline__ void dev_gdp_wy_cluster2_prep_v11(
             }
             __syncthreads(); // Prep Barrier 2: K, Q, s_decay ready
 
-            // Phase 2: K@K^T (Warps 0..5) + Q@K^T (Warps 6..7) || DSMEM stream K, Q, G (Warps 8..15)
+            // Phase 2: Balanced 16-HMMA/warp — Warps 0..5 K@K^T + Warps 6..8 Q@K^T
+            //          || Warps 12..15 register-staged DSMEM stream K, Q, G!
             if (warp < 6u) {
                 uint32_t tm, tn0;
                 if      (warp == 0u) { tm = 0u; tn0 = 0u; }
@@ -5357,12 +5362,12 @@ __device__ __noinline__ void dev_gdp_wy_cluster2_prep_v11(
                         br1 * sm.s_decay[tr1][tc0b] * d2b,
                         br1 * sm.s_decay[tr1][tc1b] * d3b);
                 }
-            } else if (warp < 8u) {
-                const uint32_t wq  = warp - 6u;
-                const uint32_t tn0 = wq * 2u;
+            } else if (warp < 9u) {
+                // Warps 6..8: 3 warps x (16x16) = 16 HMMAs/warp (exact match with K@K^T!)
+                const uint32_t wq  = warp - 6u; // 0, 1, 2
+                const uint32_t tn0 = wq * 2u;   // 0, 2, 4
                 const uint32_t r0  = gid, r1 = gid + 8u;
                 const uint32_t rb  = tn0 * 8u + ldm_b2_row;
-                const uint32_t rb3 = (4u + wq) * 8u + ldm_b_row;
 
                 float d0a = 0.0f, d1a = 0.0f, d2a = 0.0f, d3a = 0.0f;
                 float d0b = 0.0f, d1b = 0.0f, d2b = 0.0f, d3b = 0.0f;
@@ -5388,47 +5393,41 @@ __device__ __noinline__ void dev_gdp_wy_cluster2_prep_v11(
                 *reinterpret_cast<uint32_t*>(&sm.M_out[r1][c0b]) = pack_f16x2_rn(
                     (r1 < valid && c0b <= r1 * 3u + 2u) ? (d2b * sm.s_decay[r1][((c0b * 43u) >> 7)]) : 0.0f,
                     (r1 < valid && c1b <= r1 * 3u + 2u) ? (d3b * sm.s_decay[r1][((c1b * 43u) >> 7)]) : 0.0f);
-
-                float d0c = 0.0f, d1c = 0.0f, d2c = 0.0f, d3c = 0.0f;
-                #pragma unroll
-                for (uint32_t ks = 0u; ks < 8u; ++ks) {
-                    uint32_t a0, a1, a2, a3, b0c, b1c;
-                    ldmatrix_x4(a0, a1, a2, a3, &sm.Q[ldm_a_row][swiz16_c8(ldm_a_row, ks * 2u + ldm_a_c8) << 3]);
-                    ldmatrix_x2(b0c, b1c, &sm.K[rb3][swiz16_c8(rb3, ks * 2u + ldm_b_c8) << 3]);
-                    mma_m16n8k16_f16_f32(d0c, d1c, d2c, d3c, a0, a1, a2, a3, b0c, b1c);
-                }
-                const uint32_t c0c = (4u + wq) * 8u + tid4 * 2u, c1c = c0c + 1u;
-                *reinterpret_cast<uint32_t*>(&sm.M_out[r0][c0c]) = pack_f16x2_rn(
-                    (r0 < valid && c0c <= r0 * 3u + 2u) ? (d0c * sm.s_decay[r0][((c0c * 43u) >> 7)]) : 0.0f,
-                    (r0 < valid && c1c <= r0 * 3u + 2u) ? (d1c * sm.s_decay[r0][((c1c * 43u) >> 7)]) : 0.0f);
-                *reinterpret_cast<uint32_t*>(&sm.M_out[r1][c0c]) = pack_f16x2_rn(
-                    (r1 < valid && c0c <= r1 * 3u + 2u) ? (d2c * sm.s_decay[r1][((c0c * 43u) >> 7)]) : 0.0f,
-                    (r1 < valid && c1c <= r1 * 3u + 2u) ? (d3c * sm.s_decay[r1][((c1c * 43u) >> 7)]) : 0.0f);
                 if (wq == 0u && lane < 16u) {
                     *reinterpret_cast<uint4*>(&sm.M_out[lane][48u]) = make_uint4(0u, 0u, 0u, 0u);
                 }
-            } else {
-                // Warps 8..15 (256 threads): stream K (768 u4), Q (256 u4), G (4 u4) into Rank 1 DSMEM!
-                const uint32_t dtid = tid - 256u;
+            } else if (warp >= 12u) {
+                // Warps 12..15 (128 threads): register-staged DSMEM stream of K (768 u4), Q (256 u4), G (4 u4)!
+                const uint32_t dtid = tid - 384u;
                 const uint4* src_k = reinterpret_cast<const uint4*>(&sm.K[0][0]);
                 const uint4* src_q = reinterpret_cast<const uint4*>(&sm.Q[0][0]);
-                #pragma unroll
-                for (uint32_t i = 0u; i < 3u; ++i) {
-                    const uint32_t idx = i * 256u + dtid;
-                    gdp_dsmem_st_u4(slot_saddr + OFF_K + (idx << 4), 1u, src_k[idx]);
-                }
-                gdp_dsmem_st_u4(slot_saddr + OFF_Q + (dtid << 4), 1u, src_q[dtid]);
+                const uint4 k0_v = src_k[dtid];
+                const uint4 k1_v = src_k[128u + dtid];
+                const uint4 k2_v = src_k[256u + dtid];
+                const uint4 k3_v = src_k[384u + dtid];
+                const uint4 k4_v = src_k[512u + dtid];
+                const uint4 k5_v = src_k[640u + dtid];
+                const uint4 q0_v = src_q[dtid];
+                const uint4 q1_v = src_q[128u + dtid];
+                gdp_dsmem_st_u4(slot_saddr + OFF_K + (dtid << 4),            1u, k0_v);
+                gdp_dsmem_st_u4(slot_saddr + OFF_K + ((128u + dtid) << 4),   1u, k1_v);
+                gdp_dsmem_st_u4(slot_saddr + OFF_K + ((256u + dtid) << 4),   1u, k2_v);
+                gdp_dsmem_st_u4(slot_saddr + OFF_K + ((384u + dtid) << 4),   1u, k3_v);
+                gdp_dsmem_st_u4(slot_saddr + OFF_K + ((512u + dtid) << 4),   1u, k4_v);
+                gdp_dsmem_st_u4(slot_saddr + OFF_K + ((640u + dtid) << 4),   1u, k5_v);
+                gdp_dsmem_st_u4(slot_saddr + OFF_Q + (dtid << 4),            1u, q0_v);
+                gdp_dsmem_st_u4(slot_saddr + OFF_Q + ((128u + dtid) << 4),   1u, q1_v);
                 if (dtid < 4u) {
-                    const uint4* src_g = reinterpret_cast<const uint4*>(&sm.s_G[0]);
-                    gdp_dsmem_st_u4(slot_saddr + OFF_G + (dtid << 4), 1u, src_g[dtid]);
+                    const uint4 g_v = reinterpret_cast<const uint4*>(&sm.s_G[0])[dtid];
+                    gdp_dsmem_st_u4(slot_saddr + OFF_G + (dtid << 4), 1u, g_v);
                 }
             }
             cp_async_wait_all();
             __syncthreads(); // Prep Barrier 3: A_diag, inv_a, M_out, bf16_v, zgate ready
 
             // Phase 3a: 3-Warp Parallel Diagonal 16x16 Inversions (Warps 0..2)
-            //         + Full-DV=64 V Conv4+SiLU (Warps 3..8)
-            //         + DSMEM stream M_out & zgate (Warps 9..15)
+            //         + 12-Warp FIR-Split Full-DV=64 V Conv4+SiLU (Warps 3..14 = 8 tokens/warp!)
+            //         + Warp 15 register-staged DSMEM stream M_out & zgate
             if (warp < 3u) {
                 const uint32_t b  = warp;
                 const uint32_t b0 = b * 16u;
@@ -5543,33 +5542,56 @@ __device__ __noinline__ void dev_gdp_wy_cluster2_prep_v11(
                     sm.b0.p34.TW[gr][sc] = f32_to_f16_rn(vi ? (val * sm.s_beta_expG[gc]) : 0.0f);
                     sm.b0.p34.TU[gr][sc] = f32_to_f16_rn(vi ? (val * sm.s_beta[gc])      : 0.0f);
                 }
-            } else if (warp < 9u) {
-                const uint32_t vw_idx = warp - 3u;
-                const uint32_t vu     = vw_idx >> 1;
-                const uint32_t vc     = (vw_idx & 1u) * 32u + lane;
-                float vx0 = vh0, vx1 = vh1, vx2 = vh2;
+            } else if (warp < 15u) {
+                // 12-warp FIR-split V conv4: 8 tokens/warp (2x shorter serial chain, 0 history re-reads!)
+                const uint32_t vw_idx  = warp - 3u;
+                const uint32_t vu      = vw_idx >> 2;
+                const uint32_t vhalf   = (vw_idx >> 1) & 1u;
+                const uint32_t vt_half = vw_idx & 1u;
+                const uint32_t vc      = vhalf * 32u + lane;
+                float vx0, vx1, vx2;
+                if (vt_half == 0u) {
+                    vx0 = vh0; vx1 = vh1; vx2 = vh2;
+                    vh0 = __bfloat162float(sm.bf16_v[vu][13u][vc]);
+                    vh1 = __bfloat162float(sm.bf16_v[vu][14u][vc]);
+                    vh2 = __bfloat162float(sm.bf16_v[vu][15u][vc]);
+                } else {
+                    vx0 = __bfloat162float(sm.bf16_v[vu][5u][vc]);
+                    vx1 = __bfloat162float(sm.bf16_v[vu][6u][vc]);
+                    vx2 = __bfloat162float(sm.bf16_v[vu][7u][vc]);
+                }
                 const float w0 = bf16x2_lo_f32(vw_1.x), w1 = bf16x2_hi_f32(vw_1.x);
                 const float w2 = bf16x2_lo_f32(vw_1.y), w3 = bf16x2_hi_f32(vw_1.y);
+                const uint32_t lt_base = vt_half * 8u;
                 #pragma unroll
-                for (uint32_t lt = 0u; lt < CHUNK_T; ++lt) {
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    const uint32_t lt = lt_base + j;
                     const float vx3 = __bfloat162float(sm.bf16_v[vu][lt][vc]);
                     const float acc = fmaf(vx3, w3, fmaf(vx2, w2, fmaf(vx1, w1, vx0 * w0)));
                     vx0 = vx1; vx1 = vx2; vx2 = vx3;
                     const uint32_t st = lt * 3u + vu;
                     sm.b0.p34.VT[vc][swiz48_c(vc, st)] = (lt < valid) ? f32_to_f16_clamped(fast_silu_bf16_round(acc)) : 0u;
                 }
-                vh0 = vx0; vh1 = vx1; vh2 = vx2;
             } else {
-                // Warps 9..15 (224 threads): stream M_out (112 u4) + zgate (128 u4) into Rank 1 DSMEM!
-                const uint32_t dtid = tid - 288u;
-                if (dtid < 112u) {
-                    const uint4* src_m = reinterpret_cast<const uint4*>(&sm.M_out[0][0]);
-                    gdp_dsmem_st_u4(slot_saddr + OFF_M + (dtid << 4), 1u, src_m[dtid]);
-                }
-                if (dtid < 128u) {
-                    const uint4* src_z = reinterpret_cast<const uint4*>(&sm.zgate[0][0]);
-                    gdp_dsmem_st_u4(slot_saddr + OFF_GATE + (dtid << 4), 1u, src_z[dtid]);
-                }
+                // Warp 15 (32 threads): register-staged DSMEM stream M_out (112 u4) + zgate (128 u4)!
+                const uint4* src_m = reinterpret_cast<const uint4*>(&sm.M_out[0][0]);
+                const uint4* src_z = reinterpret_cast<const uint4*>(&sm.zgate[0][0]);
+                const uint4 m0 = src_m[lane];
+                const uint4 m1 = src_m[32u + lane];
+                const uint4 m2 = src_m[64u + lane];
+                const uint4 m3 = (lane < 16u) ? src_m[96u + lane] : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 z0 = src_z[lane];
+                const uint4 z1 = src_z[32u + lane];
+                const uint4 z2 = src_z[64u + lane];
+                const uint4 z3 = src_z[96u + lane];
+                gdp_dsmem_st_u4(slot_saddr + OFF_M + (lane << 4),          1u, m0);
+                gdp_dsmem_st_u4(slot_saddr + OFF_M + ((32u + lane) << 4),  1u, m1);
+                gdp_dsmem_st_u4(slot_saddr + OFF_M + ((64u + lane) << 4),  1u, m2);
+                if (lane < 16u) gdp_dsmem_st_u4(slot_saddr + OFF_M + ((96u + lane) << 4), 1u, m3);
+                gdp_dsmem_st_u4(slot_saddr + OFF_GATE + (lane << 4),         1u, z0);
+                gdp_dsmem_st_u4(slot_saddr + OFF_GATE + ((32u + lane) << 4), 1u, z1);
+                gdp_dsmem_st_u4(slot_saddr + OFF_GATE + ((64u + lane) << 4), 1u, z2);
+                gdp_dsmem_st_u4(slot_saddr + OFF_GATE + ((96u + lane) << 4), 1u, z3);
             }
             __syncthreads(); // Prep Barrier 4: diag TW/TU + VT ready
 
@@ -5686,10 +5708,21 @@ __device__ __noinline__ void dev_gdp_wy_cluster2_prep_v11(
                 *reinterpret_cast<uint32_t*>(&sm.W_out[r0][swiz16_c128(r0, c0 + 8u)]) = pack_f16x2_rn(d0b, d1b);
                 *reinterpret_cast<uint32_t*>(&sm.W_out[r1][swiz16_c128(r1, c0 + 8u)]) = pack_f16x2_rn(d2b, d3b);
             }
-            __syncthreads(); // Prep Barrier 5: T10, T21, inv_t21, inv_p[0] ready
+            __syncthreads(); // Prep Barrier 5: T10, T21, inv_t21, inv_p[0], W_out[0..15] ready
 
-            // Phase 3c: T20 (Warp 2) + U0 tm=1 full DV=64 (Warps 3..6) + W tm=1 full DK=128 (Warps 8..15)
-            if (warp == 2u) {
+            // Phase 3c: Warps 0..1 stream W_out[0..15] (256 u4) to Rank 1 DSMEM
+            //         + Warp 2 T20 + Warps 3..6 U0 tm=1 + Warps 8..15 W tm=1!
+            if (warp < 2u) {
+                const uint4* src_w = reinterpret_cast<const uint4*>(&sm.W_out[0][0]);
+                const uint4 w0 = src_w[tid];
+                const uint4 w1 = src_w[64u  + tid];
+                const uint4 w2 = src_w[128u + tid];
+                const uint4 w3 = src_w[192u + tid];
+                gdp_dsmem_st_u4(slot_saddr + OFF_W + (tid << 4),          1u, w0);
+                gdp_dsmem_st_u4(slot_saddr + OFF_W + ((64u  + tid) << 4), 1u, w1);
+                gdp_dsmem_st_u4(slot_saddr + OFF_W + ((128u + tid) << 4), 1u, w2);
+                gdp_dsmem_st_u4(slot_saddr + OFF_W + ((192u + tid) << 4), 1u, w3);
+            } else if (warp == 2u) {
                 uint32_t a0, a1, a2, a3, b0a, b1a, b0b, b1b;
                 ldmatrix_x4(a0, a1, a2, a3, &sm.inv_t21[ldm_a_row][ldm_a_c8 << 3]);
                 ldmatrix_x4_trans(b0a, b1a, b0b, b1b, &sm.inv_p[0][ldm_a_row][ldm_a_c8 << 3]);
@@ -5723,7 +5756,7 @@ __device__ __noinline__ void dev_gdp_wy_cluster2_prep_v11(
                     pack_f16x2_rn(v0_r ? (t0b * bt8) : 0.0f, v0_r ? (t1b * bt9) : 0.0f);
                 *reinterpret_cast<uint32_t*>(&sm.b0.p34.TU[r1][swiz48_c(r1, gc8)]) =
                     pack_f16x2_rn(v1_r ? (t2b * bt8) : 0.0f, v1_r ? (t3b * bt9) : 0.0f);
-            } else if (warp >= 3u && warp < 7u) {
+            } else if (warp < 7u) {
                 const uint32_t v_sub = warp - 3u; // 0..3 -> 64 V-channels
                 const uint32_t r0    = 16u + gid, r1 = r0 + 8u;
                 const uint32_t ra    = 16u + ldm_a_row;
@@ -5813,7 +5846,7 @@ __device__ __noinline__ void dev_gdp_wy_cluster2_prep_v11(
                 sm.U0_f16[lv0 + 0u][r1] = f32_to_f16_clamped(u2);
                 sm.U0_f16[lv0 + 1u][r1] = f32_to_f16_clamped(u3);
             }
-            __syncthreads(); // Prep Barrier 7: W_out, U0_f16 complete, b0.p34 dead
+            __syncthreads(); // Prep Barrier 7: W_out[16..47], U0_f16 complete, b0.p34 dead
 
             // Prefetch chunk (step+1)'s KQ immediately (overlaps with DSMEM flush + cluster sync!)
             if (step + 1u < total_chunks) {
@@ -5822,16 +5855,14 @@ __device__ __noinline__ void dev_gdp_wy_cluster2_prep_v11(
                 issue_prep_kq(t0_n, v_n);
             }
 
-            // Final coalesced 16B DSMEM flush of W_out (768 u4) + U0_f16 (448 u4) into Rank 1 slot[step & 1]
+            // Final register-staged coalesced 16B DSMEM flush: ONLY W_out[16..47] (512 u4 = 1/t) + U0_f16 (448 u4)!
             const uint4* src_w = reinterpret_cast<const uint4*>(&sm.W_out[0][0]);
             const uint4* src_u = reinterpret_cast<const uint4*>(&sm.U0_f16[0][0]);
-            gdp_dsmem_st_u4(slot_saddr + OFF_W + (tid << 4), 1u, src_w[tid]);
-            if (tid < 256u) {
-                const uint32_t idx = tid + 512u;
-                gdp_dsmem_st_u4(slot_saddr + OFF_W + (idx << 4), 1u, src_w[idx]);
-            }
+            const uint4 w_v = src_w[256u + tid];
+            const uint4 u_v = (tid < 448u) ? src_u[tid] : make_uint4(0u, 0u, 0u, 0u);
+            gdp_dsmem_st_u4(slot_saddr + OFF_W + ((256u + tid) << 4), 1u, w_v);
             if (tid < 448u) {
-                gdp_dsmem_st_u4(slot_saddr + OFF_U + (tid << 4), 1u, src_u[tid]);
+                gdp_dsmem_st_u4(slot_saddr + OFF_U + (tid << 4), 1u, u_v);
             }
         }
 
@@ -5842,7 +5873,7 @@ __device__ __noinline__ void dev_gdp_wy_cluster2_prep_v11(
     pdl_launch_dependents_if(pdl_mode);
 }
 
-__device__ __noinline__ void dev_gdp_wy_cluster2_rec_v11(
+__device__ __forceinline__ void dev_gdp_wy_cluster2_rec_v11(
     const __nv_bfloat16* __restrict__ o_norm_w,
     float* __restrict__               S_state,
     __nv_bfloat16* __restrict__       y_out,
@@ -6603,7 +6634,8 @@ inline cudaError_t launch_gdp_prefill_cluster2_v11(
     if (T <= 0) return cudaSuccess;
     const __nv_bfloat16* const eff_ab        = (ab != nullptr) ? ab : (qkvz + 18432);
     const int                  eff_ab_stride = (ab != nullptr) ? ab_stride : qkvz_stride;
-    if (T < 3 || (qkvz_stride & 7) != 0 ||
+    const bool direct_ext = (S_state_fp16 != nullptr) || (y_e4m3_out != nullptr);
+    if (T < 3 || (!direct_ext && T < static_cast<int>(CHUNK_T)) || (qkvz_stride & 7) != 0 ||
         ((reinterpret_cast<uintptr_t>(qkvz) & 15u) != 0u) ||
         ((reinterpret_cast<uintptr_t>(q_conv_w) & 15u) != 0u) ||
         ((reinterpret_cast<uintptr_t>(k_conv_w) & 15u) != 0u) ||
@@ -7313,10 +7345,10 @@ struct GdpStateFp8Slab {
     __half*  s_scale    = nullptr;
     int      num_layers = 32;
 
-    static constexpr size_t layer_fp8_bytes()   { return 24ULL * 64ULL * 128ULL; }             // 196,608 B
-    static constexpr size_t layer_scale_elems() { return 24ULL * 64ULL; }                      //   1,536 halfs
-    static constexpr size_t layer_scale_bytes() { return layer_scale_elems() * sizeof(__half); } //   3,072 B
-    static constexpr size_t total_bytes(int L = 32) {
+    __host__ __device__ static constexpr size_t layer_fp8_bytes()   { return 24ULL * 64ULL * 128ULL; }             // 196,608 B
+    __host__ __device__ static constexpr size_t layer_scale_elems() { return 24ULL * 64ULL; }                      //   1,536 halfs
+    __host__ __device__ static constexpr size_t layer_scale_bytes() { return layer_scale_elems() * sizeof(__half); } //   3,072 B
+    __host__ __device__ static constexpr size_t total_bytes(int L = 32) {
         return static_cast<size_t>(L) * (layer_fp8_bytes() + layer_scale_bytes());
     }
 
