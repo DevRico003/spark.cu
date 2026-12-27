@@ -3704,8 +3704,8 @@ __global__ void __launch_bounds__(128, 4) gemv_w2_g64_draft_lm_head_h2_kernel(
 #define CHONK_AFFQ4_CERT_STATE_DEFINED
 struct AffQ4CertState {
     static constexpr int kMaxM = 16;
-    static constexpr uint32_t kDefaultStage1Cap = 65536u;
-    static constexpr uint32_t kDefaultStage2Cap = 2048u;
+    static constexpr uint32_t kDefaultStage1Cap = 131072u;
+    static constexpr uint32_t kDefaultStage2Cap = 4096u;
 
     uint32_t tau_u32[kMaxM];          // Monotonic ordered-u32 lower bound per token m
     float    eta[kMaxM];              // Round-up ||h_m / alpha||_2 per token m
@@ -3797,38 +3797,110 @@ __global__ void quantize_lm_head_to_affq4_g64_kernel(
             v1 = __bfloat162float(__ldg(w_bf16_row + j1));
         }
 
+        const float a0 = (final_norm != nullptr) ? fmaxf(fabsf(__bfloat162float(__ldg(final_norm + j0))), 1e-3f) : 1.0f;
+        const float a1 = (final_norm != nullptr) ? fmaxf(fabsf(__bfloat162float(__ldg(final_norm + j1))), 1e-3f) : 1.0f;
+        const float a0_sq = a0 * a0;
+        const float a1_sq = a1 * a1;
+
         float mn = fminf(v0, v1);
         float mx = fmaxf(v0, v1);
+        float a2_sum = a0_sq + a1_sq;
+        float aw_sum = fmaf(a0_sq, v0, a1_sq * v1);
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
-            mn = fminf(mn, __shfl_xor_sync(0xFFFFFFFFu, mn, off));
-            mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
+            mn     = fminf(mn, __shfl_xor_sync(0xFFFFFFFFu, mn, off));
+            mx     = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
+            a2_sum += __shfl_xor_sync(0xFFFFFFFFu, a2_sum, off);
+            aw_sum += __shfl_xor_sync(0xFFFFFFFFu, aw_sum, off);
+        }
+        const float mu_a = (a2_sum > 0.0f) ? (aw_sum / a2_sum) : (0.5f * (mn + mx));
+        const float d0 = v0 - mu_a;
+        const float d1 = v1 - mu_a;
+        float avar_sum = fmaf(a0_sq, d0 * d0, a1_sq * d1 * d1);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            avar_sum += __shfl_xor_sync(0xFFFFFFFFu, avar_sum, off);
+        }
+        const float sig_a = (a2_sum > 0.0f) ? sqrtf(avar_sum / a2_sum) : 0.0f;
+        const float mid = 0.5f * (mn + mx);
+        const float half_span = 0.5f * (mx - mn);
+
+        // 8-candidate alpha-weighted MSE clip search in registers (0 extra DRAM reads, 100% exact CS bounds!)
+        constexpr float kClipRatios[6] = {1.00f, 0.90f, 0.82f, 0.74f, 0.66f, 0.58f};
+        constexpr float kSigMults[2]   = {2.40f, 1.85f};
+
+        float    best_loss   = INFINITY;
+        __half   best_s_hi_h = __float2half_rn(0.0f);
+        __half   best_m_hi_h = __float2half_rn(mid);
+        uint32_t best_q0 = 0u, best_q1 = 0u;
+        float    best_eh0 = 0.0f, best_eh1 = 0.0f;
+        float    best_e40 = 0.0f, best_e41 = 0.0f;
+
+        const int n_cands = (mx > mn) ? 8 : 1;
+        for (int ci = 0; ci < n_cands; ++ci) {
+            float lo, hi;
+            if (ci < 6) {
+                const float hs = half_span * kClipRatios[ci];
+                lo = mid - hs;
+                hi = mid + hs;
+            } else {
+                const float hs = sig_a * kSigMults[ci - 6];
+                lo = fmaxf(mn, mu_a - hs);
+                hi = fminf(mx, mu_a + hs);
+            }
+            const float s4_raw = (hi > lo) ? ((hi - lo) * (1.0f / 15.0f)) : 0.0f;
+            const __half s_hi_h = __float2half_rn(4.0f * s4_raw);
+            const float s_hi_f  = __half2float(s_hi_h);
+            const __half m_hi_h = (s_hi_f > 0.0f)
+                                      ? __float2half_rn(lo + 1.5f * s4_raw)
+                                      : __float2half_rn(mid);
+            const float m_hi_f  = __half2float(m_hi_h);
+
+            const float s4_f   = 0.25f * s_hi_f;
+            const float m4_f   = fmaf(-1.5f, s4_f, m_hi_f);
+            const float inv_s4 = (s4_f > 0.0f) ? (1.0f / s4_f) : 0.0f;
+
+            uint32_t q0 = 0u, q1 = 0u;
+            if (s4_f > 0.0f) {
+                int qi0 = __float2int_rn((v0 - m4_f) * inv_s4);
+                int qi1 = __float2int_rn((v1 - m4_f) * inv_s4);
+                q0 = static_cast<uint32_t>(max(0, min(15, qi0)));
+                q1 = static_cast<uint32_t>(max(0, min(15, qi1)));
+            }
+            const float w_hi0 = fmaf(s_hi_f, static_cast<float>(q0 >> 2), m_hi_f);
+            const float w_hi1 = fmaf(s_hi_f, static_cast<float>(q1 >> 2), m_hi_f);
+            const float w_4b0 = fmaf(s4_f, static_cast<float>(q0 & 3u) - 1.5f, w_hi0);
+            const float w_4b1 = fmaf(s4_f, static_cast<float>(q1 & 3u) - 1.5f, w_hi1);
+
+            const float eh0 = a0 * (v0 - w_hi0);
+            const float eh1 = a1 * (v1 - w_hi1);
+            const float e40 = a0 * (v0 - w_4b0);
+            const float e41 = a1 * (v1 - w_4b1);
+
+            float g_loss = fmaf(e40, e40, e41 * e41) + 0.08f * fmaf(eh0, eh0, eh1 * eh1);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                g_loss += __shfl_xor_sync(0xFFFFFFFFu, g_loss, off);
+            }
+            if (ci == 0 || g_loss < best_loss) {
+                best_loss   = g_loss;
+                best_s_hi_h = s_hi_h;
+                best_m_hi_h = m_hi_h;
+                best_q0     = q0;
+                best_q1     = q1;
+                best_eh0    = eh0;
+                best_eh1    = eh1;
+                best_e40    = e40;
+                best_e41    = e41;
+            }
         }
 
-        const float s4_raw = (mx > mn) ? ((mx - mn) * (1.0f / 15.0f)) : 0.0f;
-        const __half s_hi_h = __float2half_rn(4.0f * s4_raw);
-        const float s_hi_f  = __half2float(s_hi_h);
-        const __half m_hi_h = (s_hi_f > 0.0f)
-                                  ? __float2half_rn(mn + 1.5f * s4_raw)
-                                  : __float2half_rn(0.5f * (mn + mx));
-        const float m_hi_f  = __half2float(m_hi_h);
         if (lane == 0) {
-            dst_sm[g] = __halves2half2(s_hi_h, m_hi_h);
+            dst_sm[g] = __halves2half2(best_s_hi_h, best_m_hi_h);
         }
 
-        const float s4_f   = 0.25f * s_hi_f;
-        const float m4_f   = fmaf(-1.5f, s4_f, m_hi_f);
-        const float inv_s4 = (s4_f > 0.0f) ? (1.0f / s4_f) : 0.0f;
-
-        uint32_t q0 = 0u, q1 = 0u;
-        if (s4_f > 0.0f) {
-            int qi0 = __float2int_rn((v0 - m4_f) * inv_s4);
-            int qi1 = __float2int_rn((v1 - m4_f) * inv_s4);
-            q0 = static_cast<uint32_t>(max(0, min(15, qi0)));
-            q1 = static_cast<uint32_t>(max(0, min(15, qi1)));
-        }
-        const uint32_t q0_hi = q0 >> 2, q0_lo = q0 & 3u;
-        const uint32_t q1_hi = q1 >> 2, q1_lo = q1 & 3u;
+        const uint32_t q0_hi = best_q0 >> 2, q0_lo = best_q0 & 3u;
+        const uint32_t q1_hi = best_q1 >> 2, q1_lo = best_q1 & 3u;
 
         uint32_t c_hi = (q0_hi << (2 * k)) | (q1_hi << (16 + 2 * k));
         uint32_t c_lo = (q0_lo << (2 * k)) | (q1_lo << (16 + 2 * k));
@@ -3843,24 +3915,12 @@ __global__ void quantize_lm_head_to_affq4_g64_kernel(
             dst_lo[g * 4 + w] = c_lo;
         }
 
-        const float w_hi0 = fmaf(s_hi_f, static_cast<float>(q0_hi), m_hi_f);
-        const float w_hi1 = fmaf(s_hi_f, static_cast<float>(q1_hi), m_hi_f);
-        const float w_4b0 = fmaf(s4_f, static_cast<float>(q0_lo) - 1.5f, w_hi0);
-        const float w_4b1 = fmaf(s4_f, static_cast<float>(q1_lo) - 1.5f, w_hi1);
-
-        const float a0 = (final_norm != nullptr) ? fmaxf(fabsf(__bfloat162float(__ldg(final_norm + j0))), 1e-3f) : 1.0f;
-        const float a1 = (final_norm != nullptr) ? fmaxf(fabsf(__bfloat162float(__ldg(final_norm + j1))), 1e-3f) : 1.0f;
-
-        const float eh0 = a0 * (v0 - w_hi0);
-        const float eh1 = a1 * (v1 - w_hi1);
-        const float e40 = a0 * (v0 - w_4b0);
-        const float e41 = a1 * (v1 - w_4b1);
         const float wr0 = a0 * v0;
         const float wr1 = a1 * v1;
 
-        sq_hi  = fmaf(eh0, eh0, fmaf(eh1, eh1, sq_hi));
-        sq_4b  = fmaf(e40, e40, fmaf(e41, e41, sq_4b));
-        sq_ref = fmaf(wr0, wr0, fmaf(wr1, wr1, sq_ref));
+        sq_hi  = fmaf(best_eh0, best_eh0, fmaf(best_eh1, best_eh1, sq_hi));
+        sq_4b  = fmaf(best_e40, best_e40, fmaf(best_e41, best_e41, sq_4b));
+        sq_ref = fmaf(wr0,      wr0,      fmaf(wr1,      wr1,      sq_ref));
     }
 
 #pragma unroll

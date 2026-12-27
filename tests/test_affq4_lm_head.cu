@@ -153,32 +153,34 @@ struct AffQ4TestFixture {
     uint32_t*       d_chain_mode_flag = nullptr;
 
     std::vector<float> h_alpha;
+    std::vector<float> h_w_ref_f32; // Host copy of exact reference weights for LLM-spectrum hidden synthesis & CS checks
 
-    void init(int vocab_size, int dim, bool fp8_mode, bool perm_mode, uint32_t seed) {
+    void init(int vocab_size, int dim, bool fp8_mode, bool perm_mode, uint32_t seed, bool llm_scale = false) {
         V = vocab_size;
         K = dim;
         is_fp8 = fp8_mode;
         use_perm = perm_mode;
 
         std::mt19937 rng(seed);
-        std::normal_distribution<float> nd(0.0f, 0.04f);
+        const float w_std = llm_scale ? (1.0f / std::sqrt(static_cast<float>(K))) : 0.04f;
+        std::normal_distribution<float> nd(0.0f, w_std);
 
-        // Realistic RMSNorm weights with 8 strong channel outliers (10x - 25x gain!)
+        // Realistic RMSNorm weights with strong channel outliers
         h_alpha.resize(K);
         std::vector<__nv_bfloat16> h_norm(K);
         for (int j = 0; j < K; ++j) {
             float g = 0.8f + 0.4f * static_cast<float>((j * 37) % 11) / 10.0f;
-            if (j % 384 == 17) g = 18.0f;
-            if (j % 384 == 113) g = -24.0f;
+            if (j % 384 == 17) g = llm_scale ? 6.0f : 18.0f;
+            if (j % 384 == 113) g = llm_scale ? -8.0f : -24.0f;
             if (j % 384 == 211) g = 0.02f;
             h_norm[j] = __float2bfloat16_rn(g);
             h_alpha[j] = std::max(std::fabs(__bfloat162float(h_norm[j])), 1e-3f);
         }
 
-        // Generate LM head weights [V, K] including some outlier rows and near-tied rows
+        // Generate LM head weights [V, K] including some outlier rows and exact-tied rows
         std::vector<__nv_bfloat16> h_w(static_cast<size_t>(V) * K);
         for (int r = 0; r < V; ++r) {
-            const float row_scale = (r % 512 == 7) ? 2.5f : 1.0f;
+            const float row_scale = (!llm_scale && (r % 512 == 7)) ? 2.5f : 1.0f;
             for (int j = 0; j < K; ++j) {
                 h_w[static_cast<size_t>(r) * K + j] = __float2bfloat16_rn(nd(rng) * row_scale);
             }
@@ -189,6 +191,9 @@ struct AffQ4TestFixture {
                         h_w.data() + static_cast<size_t>(100) * K,
                         static_cast<size_t>(K) * sizeof(__nv_bfloat16));
         }
+
+        h_w_ref_f32.resize(static_cast<size_t>(V) * K);
+        for (size_t i = 0; i < h_w.size(); ++i) h_w_ref_f32[i] = __bfloat162float(h_w[i]);
 
         CUDA_CHECK(cudaMalloc(&d_final_norm, static_cast<size_t>(K) * sizeof(__nv_bfloat16)));
         CUDA_CHECK(cudaMemcpy(d_final_norm, h_norm.data(), static_cast<size_t>(K) * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
@@ -270,14 +275,33 @@ struct AffQ4TestFixture {
         f(d_verify_toks); f(d_seed_cands); f(d_bias_tok); f(d_bias_val); f(d_chain_mode_flag);
     }
 
-    void make_hidden(int M, bool outlier_heavy, uint32_t seed, std::vector<__nv_bfloat16>& h_out) const {
+    void make_hidden(int M, bool outlier_heavy, uint32_t seed, std::vector<__nv_bfloat16>& h_out,
+                     float llm_align_cos = 0.0f) const {
         std::mt19937 rng(seed);
         std::normal_distribution<float> nd(0.0f, 1.0f);
         h_out.resize(static_cast<size_t>(M) * K);
+        const float sqrt_k = std::sqrt(static_cast<float>(K));
         for (int m = 0; m < M; ++m) {
+            // Optional realistic LLM alignment with a target vocab row (+ close runner-up!) so winner margin ~18-22 logits
+            const int v_win = (m * 4099 + 137) % V;
+            const int v_alt = (v_win + 733) % V;
+            std::vector<float> u(K, 0.0f);
+            if (llm_align_cos > 0.0f) {
+                double n2 = 0.0;
+                for (int j = 0; j < K; ++j) {
+                    const float wv = h_w_ref_f32[static_cast<size_t>(v_win) * K + j] +
+                                     0.75f * h_w_ref_f32[static_cast<size_t>(v_alt) * K + j];
+                    const float uw = h_alpha[j] * wv;
+                    u[j] = uw;
+                    n2 += static_cast<double>(uw) * static_cast<double>(uw);
+                }
+                const float inv_n = (n2 > 0.0) ? static_cast<float>(1.0 / std::sqrt(n2)) : 0.0f;
+                for (int j = 0; j < K; ++j) u[j] *= inv_n;
+            }
+            const float c_noise = (llm_align_cos > 0.0f) ? std::sqrt(std::max(0.0f, 1.0f - llm_align_cos * llm_align_cos)) : 1.0f;
             for (int j = 0; j < K; ++j) {
-                // Realistic RMSNorm output: h_j = alpha_j * N(0, 1)
-                float v = h_alpha[j] * nd(rng);
+                float z = c_noise * nd(rng) + llm_align_cos * sqrt_k * u[j];
+                float v = h_alpha[j] * z;
                 if (outlier_heavy && (j == (m * 97 + 13) % K || j == (m * 193 + 500) % K)) {
                     v *= 40.0f; // Adversarial unaligned hidden-state spike!
                 }
@@ -310,12 +334,14 @@ struct AffQ4TestFixture {
     }
 };
 
-static void test_greedy_parity(AffQ4TestFixture& fx, const char* tag, bool outlier_heavy, bool with_bias) {
+static void test_greedy_parity(AffQ4TestFixture& fx, const char* tag, bool outlier_heavy, bool with_bias,
+                               float llm_align_cos = 0.0f, bool assert_fast_prune = false) {
     const int Ms[4] = {1, 4, 8, 16};
     for (int mi = 0; mi < 4; ++mi) {
         const int M = Ms[mi];
         std::vector<__nv_bfloat16> h_vec;
-        fx.make_hidden(M, outlier_heavy, 1000u + static_cast<uint32_t>(M * 17 + (outlier_heavy ? 500 : 0)), h_vec);
+        fx.make_hidden(M, outlier_heavy, 1000u + static_cast<uint32_t>(M * 17 + (outlier_heavy ? 500 : 0)),
+                       h_vec, llm_align_cos);
         CUDA_CHECK(cudaMemcpy(fx.d_h, h_vec.data(), h_vec.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
 
         std::vector<int32_t> ref_ids_unbiased;
@@ -373,6 +399,14 @@ static void test_greedy_parity(AffQ4TestFixture& fx, const char* tag, bool outli
         }
         const double s1_pct = 100.0 * static_cast<double>(st.last_stage1_surv) / static_cast<double>(fx.V);
         const double s2_pct = 100.0 * static_cast<double>(st.last_stage2_ovf_total) / (static_cast<double>(fx.V) * M);
+        if (assert_fast_prune) {
+            if (st.last_fallback_triggered != 0u || s2_pct >= 1.0) {
+                std::fprintf(stderr,
+                    "FAIL [%s M=%d]: fast-prune assertion failed! fb=%u (expected 0), s1_surv=%.2f%%, s2_ovf/tok=%.3f%% (expected <1.0%%)\n",
+                    tag, M, st.last_fallback_triggered, s1_pct, s2_pct);
+                std::exit(1);
+            }
+        }
         std::printf("  PASS [%s M=%2d]: 0-ULP EXACT (s1_surv=%.2f%%, s2_ovf/tok=%.3f%%, fb=%u)\n",
                     tag, M, s1_pct, s2_pct, st.last_fallback_triggered);
     }
@@ -461,13 +495,13 @@ static void test_early_rejection(AffQ4TestFixture& fx) {
     std::printf("  PASS [EarlyReject TreeGuard M=%d]: j_max=%d, all %d tokens 0-ULP EXACT\n", M, st.j_max, M);
 }
 
-static void test_certified_topk(AffQ4TestFixture& fx) {
+static void test_certified_topk(AffQ4TestFixture& fx, float llm_align_cos = 0.0f, bool assert_no_fb = false) {
     constexpr int M = 4;
     constexpr int K_OUT = 128;
     constexpr float GAMMA = 2.0f;
 
     std::vector<__nv_bfloat16> h_vec;
-    fx.make_hidden(M, false, 9001u, h_vec);
+    fx.make_hidden(M, false, 9001u, h_vec, llm_align_cos);
     CUDA_CHECK(cudaMemcpy(fx.d_h, h_vec.data(), h_vec.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
 
     std::vector<int32_t> ref_ids;
@@ -520,8 +554,14 @@ static void test_certified_topk(AffQ4TestFixture& fx) {
             ++checked_within_gamma;
         }
     }
-    std::printf("  PASS [CertTopK M=%d gamma=%.1f]: 100%% recall + 0-ULP exact logits across %d certified tokens\n",
-                M, GAMMA, checked_within_gamma);
+    AffQ4CertState st{};
+    CUDA_CHECK(cudaMemcpy(&st, fx.d_state, sizeof(st), cudaMemcpyDeviceToHost));
+    if (assert_no_fb && st.last_fallback_triggered != 0u) {
+        std::fprintf(stderr, "FAIL [CertTopK]: expected fb=0 on LLM-spectrum input, got fb=%u\n", st.last_fallback_triggered);
+        std::exit(1);
+    }
+    std::printf("  PASS [CertTopK M=%d gamma=%.1f]: 100%% recall + 0-ULP exact logits across %d certified tokens (fb=%u)\n",
+                M, GAMMA, checked_within_gamma, st.last_fallback_triggered);
 }
 
 static void test_forced_overflow_fallback(AffQ4TestFixture& fx) {
@@ -644,6 +684,33 @@ int main() {
         test_certified_topk(fx);
         test_forced_overflow_fallback(fx);
         test_cuda_graph_replay(fx);
+        fx.destroy();
+    }
+
+    // 3. Realistic LLM-Spectrum Suite (winner margin ~18-24 logits -> MUST prune >99% with fb == 0!)
+    {
+        std::printf("\n[Suite 3] Realistic LLM-Spectrum FP8+Perm (V=%d, K=%d, margin ~20 logits -> assert fb==0 & s2_ovf<1%%)\n", V, K);
+        AffQ4TestFixture fx;
+        fx.init(V, K, /*fp8=*/true, /*perm=*/true, 2026u, /*llm_scale=*/true);
+
+        // Print empirical rho_hi / rho_4b tightness diagnostic
+        std::vector<__half> h_rho_hi(V), h_rho_4b(V);
+        CUDA_CHECK(cudaMemcpy(h_rho_hi.data(), fx.d_rho_hi, V * sizeof(__half), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_rho_4b.data(), fx.d_rho_4b, V * sizeof(__half), cudaMemcpyDeviceToHost));
+        double avg_rhi = 0.0, avg_r4b = 0.0;
+        for (int r = 0; r < V; ++r) {
+            avg_rhi += static_cast<double>(__half2float(h_rho_hi[r]));
+            avg_r4b += static_cast<double>(__half2float(h_rho_4b[r]));
+        }
+        avg_rhi /= V; avg_r4b /= V;
+        const double eta_est = std::sqrt(static_cast<double>(K));
+        std::printf("  [Diag] avg rho_hi=%.4f (rho_hi*eta~%.2f), avg rho_4b=%.4f (rho_4b*eta~%.2f)\n",
+                    avg_rhi, avg_rhi * eta_est, avg_r4b, avg_r4b * eta_est);
+
+        // llm_align_cos = 0.48 produces realistic NemoChonk-Nano-95B winner margin ~18-24 logits (even after bias demotion!)
+        test_greedy_parity(fx, "LLM-FP8-Clean", false, false, /*llm_align_cos=*/0.48f, /*assert_fast_prune=*/true);
+        test_greedy_parity(fx, "LLM-FP8-Bias",  false, true,  /*llm_align_cos=*/0.48f, /*assert_fast_prune=*/true);
+        test_certified_topk(fx, /*llm_align_cos=*/0.48f, /*assert_no_fb=*/true);
         fx.destroy();
     }
 
