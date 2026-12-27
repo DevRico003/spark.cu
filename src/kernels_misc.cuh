@@ -5924,24 +5924,12 @@ __global__ void affq4_compact_topk_kernel(
     if (m >= M_act || k_out <= 0 || k_out > 2048) return;
 
     const int tid = threadIdx.x;
-    const uint32_t n_ovf = min(state->stage2_ovf_cnt[m], min(stage2_cap, 2048u));
-    const int sort_n = (n_ovf <= 512u && k_out <= 512) ? 512 : 2048;
+    const uint32_t raw_ovf = min(state->stage2_ovf_cnt[m], stage2_cap);
+    const int32_t* ids_m = d_ovf_ids + static_cast<size_t>(m) * stage2_cap;
+    const float*   val_m = d_ovf_scores + static_cast<size_t>(m) * stage2_cap;
 
     __shared__ float   s_v[2048];
     __shared__ int32_t s_id[2048];
-
-    const int32_t* ids_m = d_ovf_ids + static_cast<size_t>(m) * stage2_cap;
-    const float*   val_m = d_ovf_scores + static_cast<size_t>(m) * stage2_cap;
-    for (int i = tid; i < sort_n; i += 256) {
-        if (static_cast<uint32_t>(i) < n_ovf) {
-            s_v[i]  = val_m[i];
-            s_id[i] = ids_m[i];
-        } else {
-            s_v[i]  = -INFINITY;
-            s_id[i] = -1;
-        }
-    }
-    __syncthreads();
 
     auto better = [](float va, int32_t ia, float vb, int32_t ib) -> bool {
         if (va != vb) return va > vb;
@@ -5950,21 +5938,55 @@ __global__ void affq4_compact_topk_kernel(
         return ia < ib;
     };
 
-    for (int k = 2; k <= sort_n; k <<= 1) {
-        for (int j = k >> 1; j > 0; j >>= 1) {
-            for (int p = tid; p < (sort_n >> 1); p += 256) {
-                const int lo = ((p & ~(j - 1)) << 1) | (p & (j - 1));
-                const int hi = lo | j;
-                const bool desc = ((lo & k) == 0);
-                const float vlo = s_v[lo], vhi = s_v[hi];
-                const int32_t ilo = s_id[lo], ihi = s_id[hi];
-                const bool hi_wins = better(vhi, ihi, vlo, ilo);
-                if (desc ? hi_wins : !hi_wins) {
-                    s_v[lo] = vhi; s_v[hi] = vlo;
-                    s_id[lo] = ihi; s_id[hi] = ilo;
+    auto bitonic_sort = [&](int sort_n) {
+        for (int k = 2; k <= sort_n; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                for (int p = tid; p < (sort_n >> 1); p += 256) {
+                    const int lo = ((p & ~(j - 1)) << 1) | (p & (j - 1));
+                    const int hi = lo | j;
+                    const bool desc = ((lo & k) == 0);
+                    const float vlo = s_v[lo], vhi = s_v[hi];
+                    const int32_t ilo = s_id[lo], ihi = s_id[hi];
+                    const bool hi_wins = better(vhi, ihi, vlo, ilo);
+                    if (desc ? hi_wins : !hi_wins) {
+                        s_v[lo] = vhi; s_v[hi] = vlo;
+                        s_id[lo] = ihi; s_id[hi] = ilo;
+                    }
                 }
+                __syncthreads();
+            }
+        }
+    };
+
+    if (raw_ovf <= 2048u) {
+        const int sort_n = (raw_ovf <= 512u && k_out <= 512) ? 512 : 2048;
+        for (int i = tid; i < sort_n; i += 256) {
+            if (static_cast<uint32_t>(i) < raw_ovf) {
+                s_v[i]  = val_m[i];
+                s_id[i] = ids_m[i];
+            } else {
+                s_v[i]  = -INFINITY;
+                s_id[i] = -1;
+            }
+        }
+        __syncthreads();
+        bitonic_sort(sort_n);
+    } else {
+        // Streaming exact Top-1024 merge when 2048 < raw_ovf <= stage2_cap (e.g. 4096)
+        for (int i = tid; i < 2048; i += 256) {
+            s_v[i]  = (static_cast<uint32_t>(i) < raw_ovf) ? val_m[i] : -INFINITY;
+            s_id[i] = (static_cast<uint32_t>(i) < raw_ovf) ? ids_m[i] : -1;
+        }
+        __syncthreads();
+        bitonic_sort(2048);
+        for (uint32_t off = 2048u; off < raw_ovf; off += 1024u) {
+            for (int i = tid; i < 1024; i += 256) {
+                const uint32_t src = off + static_cast<uint32_t>(i);
+                s_v[1024 + i]  = (src < raw_ovf) ? val_m[src] : -INFINITY;
+                s_id[1024 + i] = (src < raw_ovf) ? ids_m[src] : -1;
             }
             __syncthreads();
+            bitonic_sort(2048);
         }
     }
 
@@ -6028,82 +6050,187 @@ __global__ void __launch_bounds__(128, 4) affq4_fallback_exact_scan_kernel(
     }
 }
 
-// Guarded T > 0 overflow fallback top-K extractor (exits in 1 cycle when overflow_flag == 0).
-__global__ void affq4_fallback_mod256_pass1_kernel(
+// Guarded 100% Exact 0-ULP Top-K Overflow Fallback Extractor (exits in 1 cycle when overflow_flag == 0).
+// ZERO mod-256 residue collisions:
+//   - Fast exact path: collects all v with logit >= y_max - gamma_cut when count <= 2048.
+//   - General exact path (if > 2048 within gamma_cut or gamma_cut <= 0): 3-pass exact SMEM radix select
+//     (11 + 11 + 10 bits on ordered_u32) -> exact top-k_out with deterministic smaller-ID tie-breaking!
+// Grid = (M_act), Block = 256.
+__global__ void affq4_fallback_exact_topk_kernel(
     const float*          __restrict__ d_logits,
-    const AffQ4CertState* __restrict__ state,
-    float*                __restrict__ tmp_v1,
-    int32_t*              __restrict__ tmp_i1,
-    float*                __restrict__ tmp_v2,
-    int32_t*              __restrict__ tmp_i2,
-    int                                V)
-{
-    if (state->overflow_flag == 0u) return;
-    const int cta = blockIdx.x;
-    const int m   = blockIdx.y;
-    const int tid = threadIdx.x;
-    const float* row = d_logits + static_cast<size_t>(m) * V;
-    float b1 = -INFINITY, b2 = -INFINITY;
-    int32_t i1 = tid, i2 = tid;
-    for (int i = cta * 256 + tid; i < V; i += 8192) {
-        const float v = row[i];
-        if (v > b1) { b2 = b1; i2 = i1; b1 = v; i1 = i; }
-        else if (v > b2) { b2 = v; i2 = i; }
-    }
-    const size_t out_idx = static_cast<size_t>(m) * 8192 + cta * 256 + tid;
-    tmp_v1[out_idx] = b1; tmp_i1[out_idx] = i1;
-    tmp_v2[out_idx] = b2; tmp_i2[out_idx] = i2;
-}
-
-__global__ void affq4_fallback_mod256_pass2_kernel(
-    const float*          __restrict__ tmp_v1,
-    const int32_t*        __restrict__ tmp_i1,
-    const float*          __restrict__ tmp_v2,
-    const int32_t*        __restrict__ tmp_i2,
+    const uint64_t*       __restrict__ packed_best,
     const AffQ4CertState* __restrict__ state,
     int32_t*              __restrict__ out_cand_ids,
     float*                __restrict__ out_cand_vals,
-    int                                k_out)
+    int                                M_act,
+    int                                V,
+    int                                k_out,
+    float                              gamma_cut)
 {
     if (state->overflow_flag == 0u) return;
     const int m = blockIdx.x;
-    const int tid = threadIdx.x;
-    const size_t base_in = static_cast<size_t>(m) * 8192;
-    float b1 = -INFINITY, b2 = -INFINITY;
-    int32_t i1 = tid, i2 = tid;
-    for (int cta = 0; cta < 32; ++cta) {
-        const size_t idx = base_in + cta * 256 + tid;
-        const float v1 = tmp_v1[idx], v2 = tmp_v2[idx];
-        const int32_t id1 = tmp_i1[idx], id2 = tmp_i2[idx];
-        if (v1 > b1) { b2 = b1; i2 = i1; b1 = v1; i1 = id1; }
-        else if (v1 > b2 && id1 != i1) { b2 = v1; i2 = id1; }
-        if (v2 > b1) { b2 = b1; i2 = i1; b1 = v2; i1 = id2; }
-        else if (v2 > b2 && id2 != i1) { b2 = v2; i2 = id2; }
-    }
-    __shared__ float   sv[512];
-    __shared__ int32_t si[512];
-    sv[2 * tid]     = b1; si[2 * tid]     = i1;
-    sv[2 * tid + 1] = b2; si[2 * tid + 1] = i2;
-    __syncthreads();
+    if (m >= M_act || k_out <= 0 || k_out > 1024) return;
 
-    for (int k = 2; k <= 512; k <<= 1) {
-        for (int j = k >> 1; j > 0; j >>= 1) {
-            const int lo = ((tid & ~(j - 1)) << 1) | (tid & (j - 1));
-            const int hi = lo | j;
-            const bool desc = ((lo & k) == 0);
-            const float vlo = sv[lo], vhi = sv[hi];
-            if (desc ? (vlo < vhi) : (vlo > vhi)) {
-                sv[lo] = vhi; sv[hi] = vlo;
-                const int32_t ti = si[lo]; si[lo] = si[hi]; si[hi] = ti;
+    const int tid = threadIdx.x;
+    const float* row = d_logits + static_cast<size_t>(m) * V;
+
+    __shared__ float    s_v[2048];
+    __shared__ int32_t  s_id[2048];
+    __shared__ uint32_t s_hist[2048];
+    __shared__ uint32_t s_cnt;
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_rem;
+
+    auto better = [](float va, int32_t ia, float vb, int32_t ib) -> bool {
+        if (va != vb) return va > vb;
+        if (ia < 0) return false;
+        if (ib < 0) return true;
+        return ia < ib;
+    };
+
+    auto bitonic_sort = [&](int sort_n) {
+        for (int k = 2; k <= sort_n; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                for (int p = tid; p < (sort_n >> 1); p += 256) {
+                    const int lo = ((p & ~(j - 1)) << 1) | (p & (j - 1));
+                    const int hi = lo | j;
+                    const bool desc = ((lo & k) == 0);
+                    const float vlo = s_v[lo], vhi = s_v[hi];
+                    const int32_t ilo = s_id[lo], ihi = s_id[hi];
+                    const bool hi_wins = better(vhi, ihi, vlo, ilo);
+                    if (desc ? hi_wins : !hi_wins) {
+                        s_v[lo] = vhi; s_v[hi] = vlo;
+                        s_id[lo] = ihi; s_id[hi] = ilo;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    };
+
+    // Fast exact path when gamma_cut > 0 and <= 2048 tokens satisfy logit >= y_max - gamma_cut
+    bool fast_ok = false;
+    if (gamma_cut > 0.0f && packed_best != nullptr && packed_best[m] != 0ULL) {
+        const float y_max = affq4_ordered_u32_to_float(static_cast<uint32_t>(packed_best[m] >> 32));
+        const float thresh = y_max - gamma_cut;
+        if (tid == 0) s_cnt = 0u;
+        __syncthreads();
+        for (int v = tid; v < V; v += 256) {
+            const float lv = row[v];
+            if (lv >= thresh) {
+                const uint32_t slot = atomicAdd(&s_cnt, 1u);
+                if (slot < 2048u) {
+                    s_v[slot]  = lv;
+                    s_id[slot] = v;
+                }
+            }
+        }
+        __syncthreads();
+        if (s_cnt <= 2048u && s_cnt > 0u) {
+            fast_ok = true;
+            const uint32_t n_got = s_cnt;
+            const int sort_n = (n_got <= 512u && k_out <= 512) ? 512 : 2048;
+            for (int i = tid; i < sort_n; i += 256) {
+                if (static_cast<uint32_t>(i) >= n_got) {
+                    s_v[i]  = -INFINITY;
+                    s_id[i] = -1;
+                }
+            }
+            __syncthreads();
+            bitonic_sort(sort_n);
+        }
+    }
+
+    if (!fast_ok) {
+        // Exact 3-pass SMEM radix select (11 + 11 + 10 bits descending on ordered_u32)
+        if (tid == 0) { s_prefix = 0u; s_rem = static_cast<uint32_t>(min(k_out, V)); }
+        __syncthreads();
+
+        auto select_bin = [&](int n_bins, int shift, uint32_t mask_prev) {
+            for (int i = tid; i < n_bins; i += 256) s_hist[i] = 0u;
+            __syncthreads();
+            const uint32_t pref = s_prefix;
+            const uint32_t bin_mask = static_cast<uint32_t>(n_bins - 1);
+            for (int v = tid; v < V; v += 256) {
+                const uint32_t u = affq4_float_to_ordered_u32(row[v]);
+                if ((u & mask_prev) == pref) {
+                    const uint32_t b = bin_mask - ((u >> shift) & bin_mask);
+                    atomicAdd(&s_hist[b], 1u);
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                uint32_t rem = s_rem;
+                uint32_t chosen_b = bin_mask;
+                for (uint32_t b = 0; b < static_cast<uint32_t>(n_bins); ++b) {
+                    const uint32_t c = s_hist[b];
+                    if (c >= rem) {
+                        chosen_b = b;
+                        break;
+                    }
+                    rem -= c;
+                }
+                s_rem = rem;
+                const uint32_t orig_bits = bin_mask - chosen_b;
+                s_prefix = pref | (orig_bits << shift);
+            }
+            __syncthreads();
+        };
+
+        select_bin(2048, 21, 0x00000000u);
+        select_bin(2048, 10, 0xFFE00000u);
+        select_bin(1024,  0, 0xFFFFFC00u);
+
+        const uint32_t thresh_u = s_prefix;
+        if (tid == 0) s_cnt = 0u;
+        __syncthreads();
+
+        // Pass A: all rows strictly > thresh_u (guaranteed < k_out!)
+        for (int v = tid; v < V; v += 256) {
+            const float lv = row[v];
+            if (affq4_float_to_ordered_u32(lv) > thresh_u) {
+                const uint32_t slot = atomicAdd(&s_cnt, 1u);
+                if (slot < 2048u) {
+                    s_v[slot]  = lv;
+                    s_id[slot] = v;
+                }
+            }
+        }
+        __syncthreads();
+
+        // Pass B: deterministic lowest-ID tie fill at == thresh_u (chunked in ascending v order!)
+        for (int base = 0; base < V; base += 256) {
+            if (s_cnt >= static_cast<uint32_t>(k_out)) break;
+            const int v = base + tid;
+            if (v < V) {
+                const float lv = row[v];
+                if (affq4_float_to_ordered_u32(lv) == thresh_u) {
+                    const uint32_t slot = atomicAdd(&s_cnt, 1u);
+                    if (slot < 2048u) {
+                        s_v[slot]  = lv;
+                        s_id[slot] = v;
+                    }
+                }
             }
             __syncthreads();
         }
+
+        const uint32_t n_got = min(s_cnt, 2048u);
+        for (int i = tid; i < 2048; i += 256) {
+            if (static_cast<uint32_t>(i) >= n_got) {
+                s_v[i]  = -INFINITY;
+                s_id[i] = -1;
+            }
+        }
+        __syncthreads();
+        bitonic_sort(2048);
     }
+
     int32_t* dst_ids = out_cand_ids + static_cast<size_t>(m) * k_out;
     float*   dst_val = out_cand_vals + static_cast<size_t>(m) * k_out;
     for (int i = tid; i < k_out; i += 256) {
-        dst_ids[i] = si[i];
-        dst_val[i] = sv[i];
+        dst_ids[i] = s_id[i];
+        dst_val[i] = s_v[i];
     }
 }
 
@@ -6230,11 +6357,11 @@ inline cudaError_t launch_affq4_cert_lm_head_v11(
             M_act, V, K, bias_B, bias_V_per, bias_base_row);
     }
 
-    if (want_topk && d_logits_fallback != nullptr && d_tmp_v1 && d_tmp_i1 && d_tmp_v2 && d_tmp_i2) {
-        affq4_fallback_mod256_pass1_kernel<<<dim3(32, M_act), 256, 0, stream>>>(
-            d_logits_fallback, d_state, d_tmp_v1, d_tmp_i1, d_tmp_v2, d_tmp_i2, V);
-        affq4_fallback_mod256_pass2_kernel<<<M_act, 256, 0, stream>>>(
-            d_tmp_v1, d_tmp_i1, d_tmp_v2, d_tmp_i2, d_state, out_cand_ids, out_cand_vals, k_out);
+    if (want_topk && d_logits_fallback != nullptr) {
+        (void)d_tmp_v1; (void)d_tmp_i1; (void)d_tmp_v2; (void)d_tmp_i2;
+        affq4_fallback_exact_topk_kernel<<<M_act, 256, 0, stream>>>(
+            d_logits_fallback, d_packed_best, d_state,
+            out_cand_ids, out_cand_vals, M_act, V, k_out, gamma_cut);
     }
 
     return cudaGetLastError();
