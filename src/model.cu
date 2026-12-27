@@ -15248,9 +15248,9 @@ void NemoChonkEngine::load_dflash2(const std::string& dir) {
         const char* e = std::getenv("SPARK_V11_DFLASH_FAST");
         return !(e && std::atoi(e) == 0);
     }();
-    const bool v11_df_fp8_kv = [&]() {
+    const bool v11_df_fp8_kv = []() {
         const char* e = std::getenv("SPARK_V11_DFLASH_FP8_KV");
-        return e ? (std::atoi(e) != 0) : v11_df_fast;
+        return (e != nullptr) && (std::atoi(e) != 0);
     }();
     dflash_fast_enabled_ = v11_df_fast;
     dflash_fp8_kv_ = v11_df_fp8_kv && (dflash_w_.head_dim == 128);
@@ -20559,6 +20559,134 @@ void NemoChonkEngine::dump_teacher_3tap(
         cleanup_dump();
         throw;
     }
+}
+
+// ============================================================================
+// V11 5-Tap DFlash2 Teacher Dataset Dumper (`--dump-dflash2-5tap`, CHDF0005)
+//   Captures exact live `d_dflash_taps_` [seq_len, 5, 3072] BF16 matching `--dflash` config.
+//   Header (64B, <8sIIIIIII28s): magic="CHDF0005", n_seqs, seq_len, hidden_dim, n_taps=5,
+//   topk=0, vocab_size, hidden_dtype=0(BF16), reserved[28].
+//   Record: tokens[seq_len] int32 + taps[seq_len, 5, 3072] uint16 (BF16).
+// ============================================================================
+void NemoChonkEngine::dump_dflash2_5tap(
+    const std::string& tokens_bin_path,
+    const std::string& out_5tap_path) {
+
+    if (!dflash_w_.loaded || d_dflash_taps_ == nullptr) {
+        throw std::runtime_error("dump_dflash2_5tap requires --dflash <dir> so exact 5-tap config is loaded");
+    }
+    struct TokensHeader {
+        char     magic[8];
+        uint32_t num_seqs;
+        uint32_t seq_len;
+        uint32_t vocab_size;
+        uint32_t flags;
+        uint64_t reserved;
+    };
+    struct DFlash5TapHeader {
+        char     magic[8];
+        uint32_t n_seqs;
+        uint32_t seq_len;
+        uint32_t hidden_dim;
+        uint32_t n_taps;
+        uint32_t topk;
+        uint32_t vocab_size;
+        uint32_t hidden_dtype;
+        uint8_t  reserved[28];
+    };
+    static_assert(sizeof(DFlash5TapHeader) == 64, "CHDF0005 header must be 64 bytes");
+
+    std::ifstream ifs(tokens_bin_path, std::ios::binary);
+    if (!ifs) throw std::runtime_error("dump_dflash2_5tap: cannot open " + tokens_bin_path);
+    TokensHeader th{};
+    ifs.read(reinterpret_cast<char*>(&th), sizeof(th));
+    if (!ifs || std::memcmp(th.magic, "CHTK0001", 8) != 0 || th.num_seqs == 0 || th.seq_len == 0) {
+        throw std::runtime_error("dump_dflash2_5tap: invalid CHTK0001 header in " + tokens_bin_path);
+    }
+    if (static_cast<int>(th.seq_len) > dflash_tap_cap_) {
+        throw std::runtime_error("dump_dflash2_5tap: seq_len exceeds dflash_tap_cap_ (" +
+                                 std::to_string(dflash_tap_cap_) + ")");
+    }
+    const uint32_t n_seqs = th.num_seqs;
+    const uint32_t seq_len = th.seq_len;
+    const uint32_t D = static_cast<uint32_t>(cfg_.dim);
+    const uint32_t V = static_cast<uint32_t>(cfg_.vocab_size);
+    constexpr uint32_t kNTaps = 5;
+
+    std::vector<int32_t> all_tokens(static_cast<size_t>(n_seqs) * seq_len);
+    ifs.read(reinterpret_cast<char*>(all_tokens.data()),
+             static_cast<std::streamsize>(all_tokens.size() * sizeof(int32_t)));
+    if (!ifs) throw std::runtime_error("dump_dflash2_5tap: truncated token payload");
+    ifs.close();
+
+    std::ofstream ofs(out_5tap_path, std::ios::binary | std::ios::trunc);
+    if (!ofs) throw std::runtime_error("dump_dflash2_5tap: cannot open output " + out_5tap_path);
+    DFlash5TapHeader oh{};
+    std::memcpy(oh.magic, "CHDF0005", 8);
+    oh.n_seqs = n_seqs;
+    oh.seq_len = seq_len;
+    oh.hidden_dim = D;
+    oh.n_taps = kNTaps;
+    oh.topk = 0;
+    oh.vocab_size = V;
+    oh.hidden_dtype = 0;
+    std::memset(oh.reserved, 0, sizeof(oh.reserved));
+    ofs.write(reinterpret_cast<const char*>(&oh), sizeof(oh));
+
+    const size_t taps_elems = static_cast<size_t>(seq_len) * kNTaps * D;
+    const size_t rec_stride = static_cast<size_t>(seq_len) * sizeof(int32_t) + taps_elems * sizeof(uint16_t);
+    std::printf("\n=== spark.cu v11 --dump-dflash2-5tap (CHDF0005) ===\n"
+                "  Input : %s (n_seqs=%u, seq_len=%u, total=%zu tok)\n"
+                "  Output: %s (taps={%d,%d,%d,%d,%d} ckpt=%d, stride=%zu B -> %.2f GiB)\n",
+                tokens_bin_path.c_str(), n_seqs, seq_len, static_cast<size_t>(n_seqs) * seq_len,
+                out_5tap_path.c_str(),
+                dflash_w_.tap_layers[0], dflash_w_.tap_layers[1], dflash_w_.tap_layers[2],
+                dflash_w_.tap_layers[3], dflash_w_.tap_layers[4], dflash_w_.tap_by_ckpt_idx ? 1 : 0,
+                rec_stride,
+                static_cast<double>(sizeof(oh) + static_cast<size_t>(n_seqs) * rec_stride) / (1024.0 * 1024.0 * 1024.0));
+    std::fflush(stdout);
+
+    ensure_hidden_capacity(static_cast<int>(seq_len));
+    ensure_scratch(static_cast<int>(seq_len));
+    std::vector<uint16_t> h_taps(taps_elems);
+    const bool prev_cap = dflash_capture_taps_;
+    const int prev_row_start = dflash_tap_row_start_;
+    dflash_tap_row_start_ = 0;
+    dflash_capture_taps_ = true;
+
+    auto t0 = std::chrono::steady_clock::now();
+    try {
+        for (uint32_t s = 0; s < n_seqs; ++s) {
+            const int32_t* seq_toks = all_tokens.data() + static_cast<size_t>(s) * seq_len;
+            reset_slot(0);
+            forward_trunk(seq_toks, static_cast<int>(seq_len), 0, /*compute_logits=*/false, true, false);
+            CHONK_CUDA_CHECK(cudaMemcpyAsync(
+                h_taps.data(), d_dflash_taps_, taps_elems * sizeof(uint16_t),
+                cudaMemcpyDeviceToHost, stream_));
+            CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            ofs.write(reinterpret_cast<const char*>(seq_toks), static_cast<std::streamsize>(seq_len * sizeof(int32_t)));
+            ofs.write(reinterpret_cast<const char*>(h_taps.data()), static_cast<std::streamsize>(taps_elems * sizeof(uint16_t)));
+            if (!ofs) throw std::runtime_error("dump_dflash2_5tap: disk write error at seq " + std::to_string(s));
+            if (s == 0 || ((s + 1) % 50 == 0) || (s + 1 == n_seqs)) {
+                double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                double tps = (elapsed > 1e-6) ? (static_cast<double>(s + 1) * seq_len / elapsed) : 0.0;
+                double eta = (tps > 1e-6) ? (static_cast<double>(n_seqs - (s + 1)) * seq_len / tps) : 0.0;
+                std::printf("  [CHDF0005] seq %4u/%u (%5.1f%%) | %.0f tok/s | elapsed=%.1fs | ETA=%.1fs\n",
+                            s + 1, n_seqs, 100.0 * static_cast<double>(s + 1) / n_seqs, tps, elapsed, eta);
+                std::fflush(stdout);
+            }
+        }
+        ofs.flush();
+        ofs.close();
+    } catch (...) {
+        dflash_capture_taps_ = prev_cap;
+        dflash_tap_row_start_ = prev_row_start;
+        throw;
+    }
+    dflash_capture_taps_ = prev_cap;
+    dflash_tap_row_start_ = prev_row_start;
+    std::printf("=== dump_dflash2_5tap complete: %s (%zu bytes) ===\n",
+                out_5tap_path.c_str(), sizeof(oh) + static_cast<size_t>(n_seqs) * rec_stride);
 }
 
 // ============================================================================

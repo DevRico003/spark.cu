@@ -1465,6 +1465,7 @@ public:
     // V7 3-Tap EAGLE-3 Teacher Dataset Dumper (--dump-teacher-3tap <tokens.bin> <out_3tap.bin>, magic "CHE30002")
     // Captures exact 3-tap hidden states at canonical blocks {2, 20, 39} + exact FP32 trunk LM head Top-16 logits!
     void dump_teacher_3tap(const std::string& tokens_bin_path, const std::string& out_3tap_path);
+    void dump_dflash2_5tap(const std::string& tokens_bin_path, const std::string& out_5tap_path);
 
     // Roll back all 32 GDP layers to verify checkpoint slot `slot` (0..4)
     void rollback_gdp_to_slot(int slot);

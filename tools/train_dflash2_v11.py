@@ -45,6 +45,7 @@ import argparse
 import json
 import math
 import os
+import struct
 import sys
 import tempfile
 import time
@@ -52,6 +53,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -87,6 +89,8 @@ class DFlash2Config:
     sliding_window: int = 4096
     selector_rank: int = 256
     is_causal: bool = False
+    num_target_layers: int = 72
+    tap_mode: str = ""
     target_layer_ids: List[int] = field(default_factory=lambda: [0, 10, 19, 29, 39])
     no_rope_layers: List[int] = field(default_factory=lambda: [4])
     layer_types: List[str] = field(
@@ -114,9 +118,9 @@ class DFlash2Config:
             self.layer_types = ["sliding_attention"] * max(0, self.num_hidden_layers - 1) + ["full_attention"]
 
     def to_config_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "architectures": ["DFlash2DraftModel"],
-            "model_type": "dflash2",
+            "model_type": "qwen3" if self.tap_mode == "readout" else "dflash2",
             "num_hidden_layers": int(self.num_hidden_layers),
             "hidden_size": int(self.hidden_size),
             "intermediate_size": int(self.intermediate_size),
@@ -131,36 +135,60 @@ class DFlash2Config:
             "rope_theta": float(self.rope_theta),
             "rms_norm_eps": float(self.rms_norm_eps),
             "sliding_window": int(self.sliding_window),
+            "use_sliding_window": True,
+            "max_window_layers": int(self.num_hidden_layers),
             "selector_rank": int(self.selector_rank),
             "is_causal": bool(self.is_causal),
             "all_sliding": bool(self.all_sliding),
+            "num_target_layers": int(self.num_target_layers),
             "target_layer_ids": [int(x) for x in self.target_layer_ids],
             "no_rope_layers": [int(x) for x in self.no_rope_layers],
             "layer_types": list(self.layer_types[: self.num_hidden_layers]),
         }
+        if self.tap_mode:
+            out["dflash_config"] = {
+                "block_size": int(self.block_size),
+                "mask_token_id": int(self.mask_token_id),
+                "target_layer_ids": [int(x) for x in self.target_layer_ids],
+                "tap_mode": str(self.tap_mode),
+                "conv_kernel_size": int(self.conv_kernel_size),
+                "conv_group_size": int(self.conv_group_size),
+                "selector_rank": int(self.selector_rank),
+                "selector_top_k": 32,
+                "arch": "A",
+            }
+        return out
 
     @classmethod
     def from_config_json(cls, path: Path) -> "DFlash2Config":
         with open(path, "r", encoding="utf-8") as fp:
             d = json.load(fp)
+        sub = d.get("dflash_config", {}) if isinstance(d.get("dflash_config"), dict) else {}
+        merged = {**d, **sub}
         cfg = cls()
         for k in (
             "num_hidden_layers", "hidden_size", "intermediate_size",
             "num_attention_heads", "num_key_value_heads", "head_dim",
             "conv_kernel_size", "conv_group_size", "block_size",
             "mask_token_id", "vocab_size", "sliding_window", "selector_rank",
+            "num_target_layers",
         ):
-            if k in d:
-                setattr(cfg, k, int(d[k]))
+            if k in merged:
+                setattr(cfg, k, int(merged[k]))
         for k in ("rope_theta", "rms_norm_eps"):
-            if k in d:
-                setattr(cfg, k, float(d[k]))
-        if "is_causal" in d:
-            cfg.is_causal = bool(d["is_causal"])
-        if "target_layer_ids" in d:
-            cfg.target_layer_ids = [int(x) for x in d["target_layer_ids"]]
-        if "no_rope_layers" in d:
-            cfg.no_rope_layers = [int(x) for x in d["no_rope_layers"]]
+            if k in merged:
+                setattr(cfg, k, float(merged[k]))
+        if "is_causal" in merged:
+            cfg.is_causal = bool(merged["is_causal"])
+        if "tap_mode" in merged:
+            cfg.tap_mode = str(merged["tap_mode"])
+        if "target_layer_ids" in merged:
+            cfg.target_layer_ids = [int(x) for x in merged["target_layer_ids"]]
+        if "no_rope_layers" in merged:
+            cfg.no_rope_layers = [int(x) for x in merged["no_rope_layers"]]
+        elif cfg.tap_mode == "readout" or (cfg.target_layer_ids and cfg.target_layer_ids[-1] == cfg.num_target_layers):
+            # Matches src/model.cu::load_dflash2 line 15241: readout checkpoints use RoPE on all layers unless specified
+            cfg.no_rope_layers = []
         if "layer_types" in d:
             cfg.layer_types = [str(x) for x in d["layer_types"]]
         else:
@@ -742,8 +770,93 @@ def cosine_lr_multiplier(step: int, total_steps: int, warmup_steps: int = 0, min
 
 
 # ============================================================================
-# 6. On-Policy Trace Cache Loader (.pt or JSONL) & Training Loops
+# 6. On-Policy Trace Cache Loader (CHDF0005 memmap, .pt, or JSONL) & Training Loops
 # ============================================================================
+CHDF_MAGIC = b"CHDF0005"
+CHDF_HDR_FMT = "<8sIIIIIII28s"
+CHDF_HDR_SIZE = struct.calcsize(CHDF_HDR_FMT)
+
+
+class Chdf5TapDataset:
+    """Zero-RAM-bloat streaming memmap reader for `spark-cu --dump-dflash2-5tap` (`CHDF0005`) files."""
+
+    def __init__(self, path: str | Path, block_size: int = 16, ctx_len: int = 256, seed: int = 42) -> None:
+        self.path = Path(path)
+        with open(self.path, "rb") as fp:
+            hdr = fp.read(CHDF_HDR_SIZE)
+        magic, n_seqs, seq_len, hidden_dim, n_taps, _topk, vocab_size, _dtype, _res = struct.unpack(CHDF_HDR_FMT, hdr)
+        if magic != CHDF_MAGIC:
+            raise ValueError(f"Expected CHDF0005 magic in {self.path}, got {magic!r}")
+        self.n_seqs = int(n_seqs)
+        self.seq_len = int(seq_len)
+        self.hidden_dim = int(hidden_dim)
+        self.n_taps = int(n_taps)
+        self.vocab_size = int(vocab_size)
+        self.block_size = int(block_size)
+        self.ctx_len = int(min(ctx_len, max(16, self.seq_len - self.block_size - 1)))
+        self.rec_tok_bytes = self.seq_len * 4
+        self.rec_tap_elems = self.seq_len * self.n_taps * self.hidden_dim
+        self.rec_stride = self.rec_tok_bytes + self.rec_tap_elems * 2
+        self._mm = np.memmap(self.path, dtype=np.uint8, mode="r", offset=CHDF_HDR_SIZE)
+        self.rng = np.random.default_rng(seed)
+
+    def sample_batch(self, batch_size: int, device: torch.device, dtype: torch.dtype = torch.bfloat16) -> Dict[str, torch.Tensor]:
+        B = int(batch_size)
+        K = self.block_size - 1
+        L = self.ctx_len
+        taps_out = torch.empty((B, L, self.n_taps * self.hidden_dim), dtype=dtype)
+        anc_out = torch.empty((B,), dtype=torch.int64)
+        tgt_out = torch.empty((B, K), dtype=torch.int64)
+        for b in range(B):
+            s = int(self.rng.integers(0, self.n_seqs))
+            base = s * self.rec_stride
+            toks = np.frombuffer(self._mm[base : base + self.rec_tok_bytes], dtype="<i4")
+            taps_u16 = np.frombuffer(
+                self._mm[base + self.rec_tok_bytes : base + self.rec_stride], dtype="<u2"
+            ).reshape(self.seq_len, self.n_taps * self.hidden_dim)
+            # Pick random anchor position >= L and <= seq_len - 1 - K
+            hi = max(L + 1, self.seq_len - K)
+            anc_pos = int(self.rng.integers(L, hi))
+            ctx_slice = taps_u16[anc_pos - L : anc_pos].copy()
+            taps_bf16 = torch.from_numpy(ctx_slice).view(torch.bfloat16)
+            taps_out[b] = taps_bf16.to(dtype)
+            anc_out[b] = int(toks[anc_pos])
+            tgt_out[b] = torch.from_numpy(toks[anc_pos + 1 : anc_pos + 1 + K].astype(np.int64))
+        return {
+            "ctx_taps": taps_out.to(device, non_blocking=True),
+            "anchor_ids": anc_out.to(device, non_blocking=True),
+            "target_ids": tgt_out.to(device, non_blocking=True),
+        }
+
+
+def load_base_embed_and_lm_head(base_model_dir: str | Path, model: DFlash2DraftModel, device: torch.device) -> None:
+    """Load frozen target embed_tokens & lm_head from NemoChonk-Nano safetensors directory."""
+    from safetensors import safe_open
+    bdir = Path(base_model_dir)
+    idx_file = bdir / "model.safetensors.index.json"
+    weight_map: Dict[str, str] = {}
+    if idx_file.exists():
+        weight_map = json.loads(idx_file.read_text(encoding="utf-8")).get("weight_map", {})
+    else:
+        for sf in sorted(bdir.glob("*.safetensors")):
+            with safe_open(str(sf), framework="pt", device="cpu") as f:
+                for k in f.keys():
+                    weight_map[k] = sf.name
+    emb_keys = ("language_model.model.embed_tokens.weight", "model.embed_tokens.weight", "tok_embeddings.weight", "embed_tokens.weight")
+    lm_keys = ("language_model.lm_head.weight", "lm_head.weight", "output.weight")
+    found_emb = next((k for k in emb_keys if k in weight_map), None)
+    found_lm = next((k for k in lm_keys if k in weight_map), None)
+    if not found_emb or not found_lm:
+        raise FileNotFoundError(f"Could not find embed/lm_head keys in {bdir} (found emb={found_emb}, lm={found_lm})")
+    with safe_open(str(bdir / weight_map[found_emb]), framework="pt", device="cpu") as f:
+        model.embed_tokens.weight.data.copy_(f.get_tensor(found_emb).to(device=device, dtype=model.embed_tokens.weight.dtype))
+    with safe_open(str(bdir / weight_map[found_lm]), framework="pt", device="cpu") as f:
+        model.lm_head.weight.data.copy_(f.get_tensor(found_lm).to(device=device, dtype=model.lm_head.weight.dtype))
+    model.embed_tokens.weight.requires_grad_(False)
+    model.lm_head.weight.requires_grad_(False)
+    print(f"[train_dflash2_v11] Loaded frozen base embed ({found_emb}) & lm_head ({found_lm}) from {bdir}")
+
+
 def load_dflash2_trace_batches(
     data_path: str | Path,
     device: torch.device,
@@ -772,18 +885,27 @@ def load_dflash2_trace_batches(
                         "target_ids": torch.tensor(rec["target_ids"], dtype=torch.int64, device=device),
                     })
         return batches
-    raise ValueError(f"Unsupported trace format: {p} (expected .pt or .jsonl)")
+    raise ValueError(f"Unsupported trace format: {p} (expected .bin CHDF0005, .pt, or .jsonl)")
+
+
+def _get_batch(batches: Any, step: int, batch_size: int, device: torch.device, dtype: torch.dtype) -> Dict[str, torch.Tensor]:
+    if isinstance(batches, Chdf5TapDataset):
+        return batches.sample_batch(batch_size, device=device, dtype=dtype)
+    return batches[step % len(batches)]
 
 
 def train_stock_v2(
     model: DFlash2DraftModel,
-    batches: Sequence[Dict[str, torch.Tensor]],
+    batches: Any,
     steps: int,
     lr: float = 3e-4,
     weight_decay: float = 0.01,
     decay_gamma: float = 0.85,
     early_positions: int = 4,
     early_boost: float = 1.75,
+    batch_size: int = 4,
+    grad_accum: int = 1,
+    log_every: int = 25,
 ) -> List[Dict[str, float]]:
     """Train DFlash2-v2 (`all_sliding=True`, WHT16-NVFP4 QAT on `fc`, streak-weighted CE)."""
     model.cfg.set_all_sliding(True)
@@ -793,6 +915,9 @@ def train_stock_v2(
     model.embed_tokens.weight.requires_grad_(False)
     model.lm_head.weight.requires_grad_(False)
 
+    device = next(model.parameters()).device
+    use_bf16 = device.type == "cuda"
+    in_dtype = torch.bfloat16 if use_bf16 else torch.float32
     opt = torch.optim.AdamW(
         [p for p in model.parameters() if p.requires_grad],
         lr=lr,
@@ -802,29 +927,38 @@ def train_stock_v2(
     model.train()
     history: List[Dict[str, float]] = []
     warmup = max(1, steps // 10)
+    t0 = time.time()
     for step in range(steps):
         mult = cosine_lr_multiplier(step, steps, warmup_steps=warmup)
         for pg in opt.param_groups:
             pg["lr"] = lr * mult
 
-        batch = batches[step % len(batches)]
         opt.zero_grad(set_to_none=True)
-        logits, _ = model(batch["ctx_taps"], batch["anchor_ids"], block_size=batch["target_ids"].shape[1] + 1)
-        loss, metrics = compute_streak_weighted_ce(
-            logits, batch["target_ids"], decay_gamma=decay_gamma, early_positions=early_positions, early_boost=early_boost
-        )
-        loss.backward()
+        loss_acc = 0.0
+        metrics: Dict[str, float] = {}
+        for g in range(max(1, grad_accum)):
+            batch = _get_batch(batches, step * max(1, grad_accum) + g, batch_size, device, in_dtype)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                logits, _ = model(batch["ctx_taps"], batch["anchor_ids"], block_size=batch["target_ids"].shape[1] + 1)
+                loss, m = compute_streak_weighted_ce(
+                    logits.float(), batch["target_ids"], decay_gamma=decay_gamma, early_positions=early_positions, early_boost=early_boost
+                )
+            (loss / float(max(1, grad_accum))).backward()
+            loss_acc += float(loss.item()) / float(max(1, grad_accum))
+            metrics = m
         torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
         opt.step()
-        metrics["loss"] = float(loss.item())
+        metrics["loss"] = loss_acc
         metrics["lr"] = float(lr * mult)
         history.append(metrics)
+        if log_every > 0 and (step == 0 or (step + 1) % log_every == 0 or step + 1 == steps):
+            print(f"  [stock-v2] step {step+1:4d}/{steps} | loss={loss_acc:.4f} | E[L]={metrics['e_streak']:.2f} | lr={lr*mult:.2e} | {time.time()-t0:.1f}s", flush=True)
     return history
 
 
 def train_blackfrost_adapter(
     model: DFlash2DraftModel,
-    batches: Sequence[Dict[str, torch.Tensor]],
+    batches: Any,
     stage1_steps: int,
     stage2_steps: int,
     stage1_lr: float = 1e-3,
@@ -833,9 +967,16 @@ def train_blackfrost_adapter(
     decay_gamma: float = 0.85,
     early_positions: int = 4,
     early_boost: float = 1.75,
+    batch_size: int = 4,
+    grad_accum: int = 1,
+    log_every: int = 25,
 ) -> Tuple[List[Dict[str, float]], List[Dict[str, float]]]:
     """2-stage fast alignment for Uncensored Blackfrost."""
     model.train()
+    device = next(model.parameters()).device
+    use_bf16 = device.type == "cuda"
+    in_dtype = torch.bfloat16 if use_bf16 else torch.float32
+    t0 = time.time()
 
     # Stage 1: Freeze all 5 transformer layers; train fc + norms + output projection
     set_blackfrost_stage(model, stage=1)
@@ -847,17 +988,25 @@ def train_blackfrost_adapter(
     )
     hist1: List[Dict[str, float]] = []
     for step in range(stage1_steps):
-        batch = batches[step % len(batches)]
         opt1.zero_grad(set_to_none=True)
-        logits, _ = model(batch["ctx_taps"], batch["anchor_ids"], block_size=batch["target_ids"].shape[1] + 1)
-        loss, metrics = compute_streak_weighted_ce(
-            logits, batch["target_ids"], decay_gamma=decay_gamma, early_positions=early_positions, early_boost=early_boost
-        )
-        loss.backward()
+        loss_acc = 0.0
+        metrics: Dict[str, float] = {}
+        for g in range(max(1, grad_accum)):
+            batch = _get_batch(batches, step * max(1, grad_accum) + g, batch_size, device, in_dtype)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                logits, _ = model(batch["ctx_taps"], batch["anchor_ids"], block_size=batch["target_ids"].shape[1] + 1)
+                loss, m = compute_streak_weighted_ce(
+                    logits.float(), batch["target_ids"], decay_gamma=decay_gamma, early_positions=early_positions, early_boost=early_boost
+                )
+            (loss / float(max(1, grad_accum))).backward()
+            loss_acc += float(loss.item()) / float(max(1, grad_accum))
+            metrics = m
         torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
         opt1.step()
-        metrics["loss"] = float(loss.item())
+        metrics["loss"] = loss_acc
         hist1.append(metrics)
+        if log_every > 0 and (step == 0 or (step + 1) % log_every == 0 or step + 1 == stage1_steps):
+            print(f"  [bf-S1] step {step+1:4d}/{stage1_steps} | loss={loss_acc:.4f} | E[L]={metrics['e_streak']:.2f} | {time.time()-t0:.1f}s", flush=True)
 
     # Stage 2: Low-LR full unfreeze with cosine schedule
     set_blackfrost_stage(model, stage=2)
@@ -873,18 +1022,26 @@ def train_blackfrost_adapter(
         mult = cosine_lr_multiplier(step, stage2_steps, warmup_steps=warmup2)
         for pg in opt2.param_groups:
             pg["lr"] = stage2_lr * mult
-        batch = batches[step % len(batches)]
         opt2.zero_grad(set_to_none=True)
-        logits, _ = model(batch["ctx_taps"], batch["anchor_ids"], block_size=batch["target_ids"].shape[1] + 1)
-        loss, metrics = compute_streak_weighted_ce(
-            logits, batch["target_ids"], decay_gamma=decay_gamma, early_positions=early_positions, early_boost=early_boost
-        )
-        loss.backward()
+        loss_acc = 0.0
+        metrics = {}
+        for g in range(max(1, grad_accum)):
+            batch = _get_batch(batches, (stage1_steps + step) * max(1, grad_accum) + g, batch_size, device, in_dtype)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                logits, _ = model(batch["ctx_taps"], batch["anchor_ids"], block_size=batch["target_ids"].shape[1] + 1)
+                loss, m = compute_streak_weighted_ce(
+                    logits.float(), batch["target_ids"], decay_gamma=decay_gamma, early_positions=early_positions, early_boost=early_boost
+                )
+            (loss / float(max(1, grad_accum))).backward()
+            loss_acc += float(loss.item()) / float(max(1, grad_accum))
+            metrics = m
         torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
         opt2.step()
-        metrics["loss"] = float(loss.item())
+        metrics["loss"] = loss_acc
         metrics["lr"] = float(stage2_lr * mult)
         hist2.append(metrics)
+        if log_every > 0 and (step == 0 or (step + 1) % log_every == 0 or step + 1 == stage2_steps):
+            print(f"  [bf-S2] step {step+1:4d}/{stage2_steps} | loss={loss_acc:.4f} | E[L]={metrics['e_streak']:.2f} | lr={stage2_lr*mult:.2e} | {time.time()-t0:.1f}s", flush=True)
 
     return hist1, hist2
 
@@ -1059,8 +1216,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--self-test", action="store_true", help="Run full self-test for both modes and exit 0")
     ap.add_argument("--mode", choices=["stock-v2", "blackfrost-adapter"], default="stock-v2")
     ap.add_argument("--init-dir", type=str, default="", help="Warm-start DFlash2 directory (e.g. tlwu/NemoChonk-Nano-95B-A7B-DFlash2)")
-    ap.add_argument("--data-path", type=str, default="", help="On-policy trace dump (.pt hidden-tap cache or .jsonl)")
+    ap.add_argument("--base-model-dir", type=str, default="", help="Target base model directory to load frozen embed_tokens & lm_head")
+    ap.add_argument("--data-path", type=str, default="", help="On-policy trace dump (CHDF0005 .bin, .pt cache, or .jsonl)")
     ap.add_argument("--out-dir", type=str, default="", help="Output directory for spark.cu --dflash compatible checkpoint")
+    ap.add_argument("--batch-size", type=int, default=4, help="Micro-batch size for CHDF0005 streaming")
+    ap.add_argument("--grad-accum", type=int, default=4, help="Gradient accumulation steps")
+    ap.add_argument("--ctx-len", type=int, default=256, help="Context tap window length sampled per CHDF0005 block")
     ap.add_argument("--all-sliding", action="store_true", default=True, help="Force all_sliding=true (1M context safe)")
     ap.add_argument("--no-all-sliding", dest="all_sliding", action="store_false")
     ap.add_argument("--qat-fc", action="store_true", default=True, help="Enable WHT16-NVFP4 fake-quant QAT on fc")
@@ -1109,21 +1270,30 @@ def main() -> int:
     ).to(device)
     if sd:
         model.load_dflash2_state_dict(sd)
+    if args.base_model_dir:
+        load_base_embed_and_lm_head(args.base_model_dir, model, device=device)
 
-    batches = load_dflash2_trace_batches(args.data_path, device=device)
-    if not batches:
-        print(f"Error: No valid trace batches loaded from {args.data_path}", file=sys.stderr)
-        return 2
+    dp = Path(args.data_path)
+    if dp.suffix == ".bin":
+        batches: Any = Chdf5TapDataset(dp, block_size=cfg.block_size, ctx_len=args.ctx_len)
+        n_batches_desc = f"CHDF0005(n_seqs={batches.n_seqs}, seq_len={batches.seq_len}, ctx={batches.ctx_len})"
+    else:
+        batches = load_dflash2_trace_batches(dp, device=device)
+        if not batches:
+            print(f"Error: No valid trace batches loaded from {args.data_path}", file=sys.stderr)
+            return 2
+        n_batches_desc = str(len(batches))
 
     print(
         f"[train_dflash2_v11] mode={args.mode} | layers={cfg.num_hidden_layers} | "
-        f"all_sliding={cfg.all_sliding} | qat_fc={args.qat_fc} | batches={len(batches)} | device={device}"
+        f"all_sliding={cfg.all_sliding} | qat_fc={args.qat_fc} | data={n_batches_desc} | device={device}"
     )
 
     if args.mode == "stock-v2":
         hist = train_stock_v2(
             model, batches, steps=args.steps, lr=args.lr, weight_decay=args.weight_decay,
             decay_gamma=args.streak_gamma, early_positions=args.early_positions, early_boost=args.early_boost,
+            batch_size=args.batch_size, grad_accum=args.grad_accum,
         )
         print(
             f"  [stock-v2] Done {len(hist)} steps in {time.time() - t0:.1f}s | "
@@ -1135,6 +1305,7 @@ def main() -> int:
             stage1_steps=args.stage1_steps, stage2_steps=args.stage2_steps,
             stage1_lr=args.stage1_lr, stage2_lr=args.stage2_lr, weight_decay=args.weight_decay,
             decay_gamma=args.streak_gamma, early_positions=args.early_positions, early_boost=args.early_boost,
+            batch_size=args.batch_size, grad_accum=args.grad_accum,
         )
         print(
             f"  [blackfrost-adapter] Done S1={len(h1)} + S2={len(h2)} steps in {time.time() - t0:.1f}s | "

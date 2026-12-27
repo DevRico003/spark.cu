@@ -3733,6 +3733,8 @@ int main(int argc, char** argv) {
     bool eval_kl_write_ref = false;
     std::string dump_teacher_3tap_tokens;
     std::string dump_teacher_3tap_out;
+    std::string dump_dflash2_5tap_tokens;
+    std::string dump_dflash2_5tap_out;
     std::string prompt_text;
     std::vector<int32_t> prompt_ids;
     int max_tokens = 64;
@@ -4069,6 +4071,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-gpu-leviathan") { opts.use_gpu_leviathan = false; set_gpu_leviathan = true; val_gpu_leviathan = false; }
         else if (a == "--eagle3-mtp" && i + 1 < argc) { opts.eagle3_mtp_patch = argv[++i]; set_eagle3_mtp = true; val_eagle3_mtp = opts.eagle3_mtp_patch; }
         else if (a == "--dump-teacher-3tap" && i + 2 < argc) { dump_teacher_3tap_tokens = argv[++i]; dump_teacher_3tap_out = argv[++i]; }
+        else if (a == "--dump-dflash2-5tap" && i + 2 < argc) { dump_dflash2_5tap_tokens = argv[++i]; dump_dflash2_5tap_out = argv[++i]; }
         else if (a == "--dflash" && i + 1 < argc) { opts.dflash_dir = argv[++i]; set_dflash_dir = true; val_dflash_dir = opts.dflash_dir; }
         else if (a == "--dflash-block" && i + 1 < argc) { opts.dflash_block_size = std::stoi(argv[++i]); set_dflash_block = true; val_dflash_block = opts.dflash_block_size; }
         else if (a == "--quant-dflash" && i + 1 < argc) { opts.quant_dflash = parse_weight_dtype(argv[++i]); set_quant_dflash = true; val_quant_dflash = opts.quant_dflash; }
@@ -4237,11 +4240,35 @@ int main(int argc, char** argv) {
             opts.fast_lm_head = false;
         }
 
+        if (!dump_dflash2_5tap_tokens.empty()) {
+            std::ifstream tifs(dump_dflash2_5tap_tokens, std::ios::binary);
+            if (!tifs) throw std::runtime_error("Cannot open --dump-dflash2-5tap tokens file: " + dump_dflash2_5tap_tokens);
+            char magic[8] = {};
+            uint32_t n_seqs = 0, seq_len = 0;
+            tifs.read(magic, 8);
+            tifs.read(reinterpret_cast<char*>(&n_seqs), sizeof(uint32_t));
+            tifs.read(reinterpret_cast<char*>(&seq_len), sizeof(uint32_t));
+            if (!tifs || std::memcmp(magic, "CHTK0001", 8) != 0 || n_seqs == 0 || seq_len == 0) {
+                throw std::runtime_error("Invalid CHTK0001 header in " + dump_dflash2_5tap_tokens);
+            }
+            if (static_cast<int>(seq_len) > opts.max_seq_len) {
+                opts.max_seq_len = static_cast<int>(seq_len) + 64;
+            }
+            opts.load_mtp = false;
+            opts.enable_prefix_cache = false;
+            opts.draft_head = chonk::DraftHeadMode::None;
+            opts.fast_lm_head = false;
+        }
+
         chonk::NemoChonkEngine eng;
         eng.load(model_dir, opts);
 
         if (!dump_teacher_3tap_tokens.empty()) {
             eng.dump_teacher_3tap(dump_teacher_3tap_tokens, dump_teacher_3tap_out);
+            return 0;
+        }
+        if (!dump_dflash2_5tap_tokens.empty()) {
+            eng.dump_dflash2_5tap(dump_dflash2_5tap_tokens, dump_dflash2_5tap_out);
             return 0;
         }
 
