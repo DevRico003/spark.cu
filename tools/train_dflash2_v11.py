@@ -833,9 +833,9 @@ def load_base_embed_and_lm_head(base_model_dir: str | Path, model: DFlash2DraftM
     """Load frozen target embed_tokens & lm_head from NemoChonk-Nano safetensors directory."""
     from safetensors import safe_open
     bdir = Path(base_model_dir)
-    idx_file = bdir / "model.safetensors.index.json"
+    idx_file = next((bdir / n for n in ("consolidated.safetensors.index.json", "model.safetensors.index.json") if (bdir / n).exists()), None)
     weight_map: Dict[str, str] = {}
-    if idx_file.exists():
+    if idx_file is not None:
         weight_map = json.loads(idx_file.read_text(encoding="utf-8")).get("weight_map", {})
     else:
         for sf in sorted(bdir.glob("*.safetensors")):
