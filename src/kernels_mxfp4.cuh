@@ -1096,23 +1096,25 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) moe_mxfp4_w2_atomic_h2_k
 // ============================================================================
 template <int MAX_M = 4>
 __global__ void build_moe_dedup_kernel(
-    const int32_t* __restrict__ topk_ids, // [T * 10]
-    const float* __restrict__ topk_w,     // [T * 10]
+    const int32_t* __restrict__ topk_ids, // [T * k_stride]
+    const float* __restrict__ topk_w,     // [T * k_stride]
     int32_t* __restrict__ d_num_unique,   // [1]
-    int32_t* __restrict__ d_unique_exp,   // [MAX_M * 10]
-    uint8_t* __restrict__ d_unique_mask,  // [MAX_M * 10] bit t set iff token t routes to exp
-    int32_t* __restrict__ d_unique_slot,  // [MAX_M * 10 * MAX_M] slot index (t*10 + k) in H_mid
-    float* __restrict__ d_unique_rw,      // [MAX_M * 10 * MAX_M] routing weight for (u, t)
-    int T) {
+    int32_t* __restrict__ d_unique_exp,   // [MAX_M * k_stride]
+    uint8_t* __restrict__ d_unique_mask,  // [MAX_M * k_stride] bit t set iff token t routes to exp
+    int32_t* __restrict__ d_unique_slot,  // [MAX_M * k_stride * MAX_M] slot index (t*k_stride + k) in H_mid
+    float* __restrict__ d_unique_rw,      // [MAX_M * k_stride * MAX_M] routing weight for (u, t)
+    int T,
+    int k_stride = 10) {
 
     static_assert(MAX_M <= 8, "build_moe_dedup_kernel uses uint8_t token mask (MAX_M <= 8)");
     if (threadIdx.x != 0) return;
-    int32_t s_exp[MAX_M * 10];
-    uint8_t s_mask[MAX_M * 10];
+    int32_t s_exp[MAX_M * 16];
+    uint8_t s_mask[MAX_M * 16];
+    const int ks = (k_stride < 1) ? 1 : ((k_stride > 16) ? 16 : k_stride);
     int U = 0;
-    const int total = T * 10;
+    const int total = T * ks;
     for (int s = 0; s < total; ++s) {
-        int tok = s / 10;
+        int tok = s / ks;
         int exp_id = topk_ids[s];
         if (exp_id < 0) continue;
         float rw = topk_w[s];
@@ -4072,16 +4074,17 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) moe_mxfp4_grouped_prefil
 //    - 100% CUDA-Graph safe, exact signatures preserved, zero register spills!
 // ============================================================================
 __global__ void build_moe_dedup_m16_kernel(
-    const int32_t* __restrict__ topk_ids, // [T * 10] (T <= 64 -> max 512 unique experts)
-    const float*   __restrict__ topk_w,   // [T * 10]
+    const int32_t* __restrict__ topk_ids, // [T * k_stride] (T <= 64 -> max 512 unique experts)
+    const float*   __restrict__ topk_w,   // [T * k_stride]
     int32_t* __restrict__ d_num_unique,   // [1]
-    int32_t* __restrict__ d_u_exp,        // [512] (or [160] for T <= 16)
+    int32_t* __restrict__ d_u_exp,        // [512]
     int32_t* __restrict__ d_u_cnt,        // [512]
     int32_t* __restrict__ d_u_toks,       // [U * max_cnt_stride]
     int32_t* __restrict__ d_u_slots,      // [U * max_cnt_stride]
     float*   __restrict__ d_u_rws,        // [U * max_cnt_stride]
     int T,
-    int max_cnt_stride = 16) {
+    int max_cnt_stride = 16,
+    int k_stride = 10) {
 
     __shared__ int16_t exp_to_u[512];
     __shared__ int32_t s_cnt[512];
@@ -4092,10 +4095,11 @@ __global__ void build_moe_dedup_m16_kernel(
     __syncwarp();
 
     if (lane == 0) {
+        const int ks = (k_stride < 1) ? 1 : ((k_stride > 16) ? 16 : k_stride);
         int U = 0;
-        const int total = T * 10;
+        const int total = T * ks;
         for (int s = 0; s < total; ++s) {
-            const int tok = s / 10;
+            const int tok = s / ks;
             const int e = topk_ids[s];
             if (e < 0 || e >= 512) continue;
             int u = static_cast<int>(exp_to_u[e]);

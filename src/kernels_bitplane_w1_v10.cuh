@@ -2255,7 +2255,7 @@ __global__ void __launch_bounds__(128, 5) moe_w1_bitplane_v10_m9_16_list_kernel(
     const float c_e_scale = 0.625f * c_eff;
     const float c_b_scale = 0.75f  * c_eff;
 
-    static constexpr int kMaxW1Chunks = 224;
+    static constexpr int kMaxW1Chunks = 256;
     __shared__ uint8_t  s_ch_u[kMaxW1Chunks];
     __shared__ uint8_t  s_ch_meta[kMaxW1Chunks]; // bits 0..3: cnt(1..8), bits 4..5: c_off>>3, bit 6: l2_keep
     __shared__ int32_t  s_num_ch;
@@ -3002,14 +3002,14 @@ __global__ void __launch_bounds__(128, 6) moe_w1_bitplane_hybrid_v107_list_kerne
     const float c_e_scale = 0.625f * c_eff;
     const float c_b_scale = 0.75f  * c_eff;
 
-    static constexpr int kMaxW1Chunks = 192;
+    static constexpr int kMaxW1Chunks = 256;
     static constexpr int kHalf        = 384;
     static constexpr int kBlocks      = 24;
     static constexpr int kBpSlots     = (BP_MAX_CNT > 0) ? BP_MAX_CNT : 1;
 
-    __shared__ uint8_t  s_ch_u[kMaxW1Chunks];     // 192 B
-    __shared__ uint8_t  s_ch_off[kMaxW1Chunks];   // 192 B
-    __shared__ uint8_t  s_ch_meta[kMaxW1Chunks];  // 192 B (bits 0..3: cnt(1..8), bit 4: use_bp, bit 5: l2_keep)
+    __shared__ uint8_t  s_ch_u[kMaxW1Chunks];     // 256 B
+    __shared__ uint8_t  s_ch_off[kMaxW1Chunks];   // 256 B
+    __shared__ uint8_t  s_ch_meta[kMaxW1Chunks];  // 256 B (bits 0..3: cnt(1..8), bit 4: use_bp, bit 5: l2_keep)
     __shared__ int32_t  s_num_ch;                 //   4 B
     __shared__ int32_t  s_tok[8];                 //  32 B
     __shared__ int32_t  s_slot[8];                //  32 B
