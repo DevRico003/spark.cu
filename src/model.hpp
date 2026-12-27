@@ -775,6 +775,7 @@ struct ShortcutMoeWeights {
     // V8 All-4-Site ReLU^2 Activation-Sparse w2_col + s2_col_s2
     kernels::S2ColS2Table s2_col_s2;
     bool has_w2_col = false;
+    bool has_w2_col_t128 = false;                 // V11 Zero-VRAM in-place [E, 3, N_mid, 128 B] 128B cache-line W2 layout!
     // Wave 2A Zero-KL Static Dead-Neuron Mask (1 bit/neuron = 512 B/expert = 256 KiB/layer)
     uint32_t* w1_alive_mask = nullptr;            // [E * (N_mid / 32)]
     int32_t*  d_n_mid_alive = nullptr;            // Wave 5A [E] per-expert compacted alive neuron count
@@ -1718,6 +1719,8 @@ private:
     uint8_t* d_moe_sa_lo_ = nullptr;            // [B * 24]  2-term residual SA_lo
     uint8_t* d_moe_w1_prefill_raw_[2] = {nullptr, nullptr};   // [E*N_mid*(K_lat/2)] per-stream raw MXFP4 W1 for bit-plane-inplace prefill (no repack)
     size_t   d_moe_w1_prefill_raw_bytes_[2] = {0, 0};
+    uint8_t* d_moe_w2_prefill_col_[2] = {nullptr, nullptr};   // [E*N_mid*(K_lat/2)] lazy per-stream unpacked [E, N_mid, 384] W2 for T>64 prefill when w2_col_t128 is active
+    size_t   d_moe_w2_prefill_col_bytes_[2] = {0, 0};
     uint8_t* d_prefill_s2_col_tmp_ = nullptr;   // [512 * 128 * 768] lazy 48 MiB unpacked s2_col for prefill (lets us free 1.43 GiB exp_s2_slab!)
     uint8_t* d_qmma_x_e4m3_ = nullptr;          // [B * 12288] MXFP8 QMMA X_e4m3
     uint32_t* d_qmma_x_sf_T_ = nullptr;         // [(12288/128) * B] MXFP8 QMMA X_sf_T
