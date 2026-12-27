@@ -3744,8 +3744,11 @@ __global__ void __launch_bounds__(384, 3) wide_residual_write_and_dual_read_rmsn
                 if constexpr (EMIT_MXFP8_ANY) {
                     if (X_e4m3_a != nullptr) {
                         uint2* qa_u2 = reinterpret_cast<uint2*>(X_e4m3_a + row_off);
+                        // Path A feeds Shortcut MoE *after* DSA/GDP runs -> always stream (st.global.cs)
+                        // when Y_out_a == nullptr so Path B's L2-hot head rows [0..1023] stay pinned!
+                        const bool stream_a = (Y_out_a == nullptr) ? true : stream_y;
                         detail_wr_i8::emit_rmsnorm_chunk_i8<false, true, EMIT_WHT16_AMAX_ANY>(
-                            mfa_bf16x2, sa, active, stream_y, tid, tid, t, D, T_stride,
+                            mfa_bf16x2, sa, active, stream_a, tid, tid, t, D, T_stride,
                             nwa_u4, ya_u4, qa_u2, nullptr, X_sf_swiz_a, do_amax_a, cta_amax_a);
                         detail_wr_i8::zero_mxfp8_pad_rows<false, true>(
                             X_e4m3_a, nullptr, X_sf_swiz_a, D, T, T_stride, t, tid, 384, true);
