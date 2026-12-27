@@ -3704,11 +3704,12 @@ __global__ void __launch_bounds__(128, 4) gemv_w2_g64_draft_lm_head_h2_kernel(
 #define CHONK_AFFQ4_CERT_STATE_DEFINED
 struct AffQ4CertState {
     static constexpr int kMaxM = 16;
-    static constexpr uint32_t kDefaultStage1Cap = 131072u;
+    static constexpr uint32_t kDefaultStage1Cap = 262144u;
     static constexpr uint32_t kDefaultStage2Cap = 4096u;
 
     uint32_t tau_u32[kMaxM];          // Monotonic ordered-u32 lower bound per token m
     float    eta[kMaxM];              // Round-up ||h_m / alpha||_2 per token m
+    uint64_t best_hi_packed[kMaxM];   // Stage 1 Plane-Hi argmax: (ordered_u32(y_hi) << 32) | (V - 1 - row_id)
     uint32_t stage1_surv_cnt;         // Surviving rows pushed to d_hi_surv (capped at stage1_cap)
     uint32_t stage2_ovf_cnt[kMaxM];   // Per-token surviving vocab IDs pushed to d_ovf_ids (capped at stage2_cap)
     int32_t  j_max;                   // Speculative prefix early-rejection cutoff (0..M-1)
@@ -4022,93 +4023,113 @@ __global__ void __launch_bounds__(128, 4) affq4_stage1_plane_hi_m1_kernel(
 
     __shared__ alignas(16) uint4 s_xh_u4[512];
     __shared__ float s_gsum[64];
+    __shared__ uint64_t s_best_hi_m1[8];
     const uint4* x8_g = reinterpret_cast<const uint4*>(X_h);
+    if (tid < 8) s_best_hi_m1[tid] = 0ULL;
     if (use_smem) {
         for (int i = tid; i < n_u4; i += 128) s_xh_u4[i] = ld_nc_u4(x8_g + i);
         if (tid < k_groups) s_gsum[tid] = __ldg(X_gsum + tid);
-        __syncthreads();
     }
-    if (row >= V) return;
+    __syncthreads();
 
-    const uint4* w_row = reinterpret_cast<const uint4*>(W_hi2 + static_cast<size_t>(row) * (K >> 2));
-    const __half2* sm_row = SM_g64 + static_cast<size_t>(row) * k_groups;
-    const __half2 k1024 = __float2half2_rn(1024.0f);
-    const uint4* x_src = use_smem ? s_xh_u4 : x8_g;
+    if (row < V) {
+        const uint4* w_row = reinterpret_cast<const uint4*>(W_hi2 + static_cast<size_t>(row) * (K >> 2));
+        const __half2* sm_row = SM_g64 + static_cast<size_t>(row) * k_groups;
+        const __half2 k1024 = __float2half2_rn(1024.0f);
+        const uint4* x_src = use_smem ? s_xh_u4 : x8_g;
 
-    float acc = 0.0f;
-    for (int g = lane; g < k_groups; g += 16) {
-        const uint4 wp = ld_mxfp4_cs_l2_256b_u4(w_row + g);
-        const float2 sm = __half22float2(__ldg(sm_row + g));
-        const float sc16 = sm.x * 16.0f;
-        const float mn = sm.y;
-        const uint32_t words[4] = {wp.x, wp.y, wp.z, wp.w};
+        float acc = 0.0f;
+        for (int g = lane; g < k_groups; g += 16) {
+            const uint4 wp = ld_mxfp4_cs_l2_256b_u4(w_row + g);
+            const float2 sm = __half22float2(__ldg(sm_row + g));
+            const float sc16 = sm.x * 16.0f;
+            const float mn = sm.y;
+            const uint32_t words[4] = {wp.x, wp.y, wp.z, wp.w};
 
-        float gdot = 0.0f;
-        const uint4* xg = x_src + g * 8;
+            float gdot = 0.0f;
+            const uint4* xg = x_src + g * 8;
 #pragma unroll
-        for (int w = 0; w < 4; ++w) {
-            const uint32_t word = words[w];
-            const uint4 xv0 = xg[w * 2];
-            const uint4 xv1 = xg[w * 2 + 1];
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t word = words[w];
+                const uint4 xv0 = xg[w * 2];
+                const uint4 xv1 = xg[w * 2 + 1];
 
-            const uint32_t r0 = ((word      ) & 0x00030003u) | 0x64006400u;
-            const uint32_t r1 = ((word >>  2) & 0x00030003u) | 0x64006400u;
-            const uint32_t r2 = ((word >>  4) & 0x00030003u) | 0x64006400u;
-            const uint32_t r3 = ((word >>  6) & 0x00030003u) | 0x64006400u;
-            const uint32_t r4 = ((word >>  8) & 0x00030003u) | 0x64006400u;
-            const uint32_t r5 = ((word >> 10) & 0x00030003u) | 0x64006400u;
-            const uint32_t r6 = ((word >> 12) & 0x00030003u) | 0x64006400u;
-            const uint32_t r7 = ((word >> 14) & 0x00030003u) | 0x64006400u;
+                const uint32_t r0 = ((word      ) & 0x00030003u) | 0x64006400u;
+                const uint32_t r1 = ((word >>  2) & 0x00030003u) | 0x64006400u;
+                const uint32_t r2 = ((word >>  4) & 0x00030003u) | 0x64006400u;
+                const uint32_t r3 = ((word >>  6) & 0x00030003u) | 0x64006400u;
+                const uint32_t r4 = ((word >>  8) & 0x00030003u) | 0x64006400u;
+                const uint32_t r5 = ((word >> 10) & 0x00030003u) | 0x64006400u;
+                const uint32_t r6 = ((word >> 12) & 0x00030003u) | 0x64006400u;
+                const uint32_t r7 = ((word >> 14) & 0x00030003u) | 0x64006400u;
 
-            auto acc_pair = [&](uint32_t rq, uint32_t xq) {
-                const float2 wf = __half22float2(__hsub2(*reinterpret_cast<const __half2*>(&rq), k1024));
-                const float2 xf = __half22float2(*reinterpret_cast<const __half2*>(&xq));
-                gdot = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, gdot));
-            };
-            acc_pair(r0, xv0.x); acc_pair(r1, xv0.y); acc_pair(r2, xv0.z); acc_pair(r3, xv0.w);
-            acc_pair(r4, xv1.x); acc_pair(r5, xv1.y); acc_pair(r6, xv1.z); acc_pair(r7, xv1.w);
+                auto acc_pair = [&](uint32_t rq, uint32_t xq) {
+                    const float2 wf = __half22float2(__hsub2(*reinterpret_cast<const __half2*>(&rq), k1024));
+                    const float2 xf = __half22float2(*reinterpret_cast<const __half2*>(&xq));
+                    gdot = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, gdot));
+                };
+                acc_pair(r0, xv0.x); acc_pair(r1, xv0.y); acc_pair(r2, xv0.z); acc_pair(r3, xv0.w);
+                acc_pair(r4, xv1.x); acc_pair(r5, xv1.y); acc_pair(r6, xv1.z); acc_pair(r7, xv1.w);
+            }
+            const float gs = use_smem ? s_gsum[g] : __ldg(X_gsum + g);
+            acc = fmaf(gdot, sc16, fmaf(gs, mn, acc));
         }
-        const float gs = use_smem ? s_gsum[g] : __ldg(X_gsum + g);
-        acc = fmaf(gdot, sc16, fmaf(gs, mn, acc));
-    }
 
 #pragma unroll
-    for (int offset = 8; offset > 0; offset >>= 1) {
-        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, offset, 16);
-    }
+        for (int offset = 8; offset > 0; offset >>= 1) {
+            acc += __shfl_xor_sync(0xFFFFFFFFu, acc, offset, 16);
+        }
 
-    if (lane == 0) {
-        if (d_bias_tok != nullptr && d_bias_val != nullptr && bias_B > 0) {
-            const int b = (bias_V_per > 1) ? (bias_base_row / bias_V_per) : bias_base_row;
-            if (b < bias_B) {
-                const int32_t bt = __ldg(d_bias_tok + b);
-                if (bt >= 0) {
-                    const int32_t vid = (row_to_vocab != nullptr) ? __ldg(row_to_vocab + row) : row;
-                    if (vid == bt) acc += __ldg(d_bias_val + b);
+        if (lane == 0) {
+            if (d_bias_tok != nullptr && d_bias_val != nullptr && bias_B > 0) {
+                const int b = (bias_V_per > 1) ? (bias_base_row / bias_V_per) : bias_base_row;
+                if (b < bias_B) {
+                    const int32_t bt = __ldg(d_bias_tok + b);
+                    if (bt >= 0) {
+                        const int32_t vid = (row_to_vocab != nullptr) ? __ldg(row_to_vocab + row) : row;
+                        if (vid == bt) acc += __ldg(d_bias_val + b);
+                    }
+                }
+            }
+            if (isfinite(acc)) {
+                s_best_hi_m1[grp] = (static_cast<uint64_t>(affq4_float_to_ordered_u32(acc)) << 32) |
+                                    static_cast<uint64_t>(V - 1 - row);
+            }
+            const float rho = __half2float(__ldg(rho_hi + row));
+            const float delta = rho * state->eta[0];
+            uint32_t cur_tau_u = *reinterpret_cast<const volatile uint32_t*>(&state->tau_u32[0]);
+            const float lb = acc - delta;
+            if (isfinite(lb)) {
+                const uint32_t lb_u = affq4_float_to_ordered_u32(lb);
+                if (lb_u > cur_tau_u) {
+                    atomicMax(&state->tau_u32[0], lb_u);
+                    cur_tau_u = lb_u;
+                }
+            }
+            const float ub = acc + delta;
+            const float cur_tau = affq4_ordered_u32_to_float(cur_tau_u);
+            if (cur_tau_u == 0u || isnan(ub) || (ub >= cur_tau - gamma_cut)) {
+                const uint32_t slot = atomicAdd(&state->stage1_surv_cnt, 1u);
+                if (slot < stage1_cap) {
+                    d_hi_surv[slot] = row;
+                    d_hi_surv_y[static_cast<size_t>(slot) * AffQ4CertState::kMaxM] = acc;
+                } else {
+                    atomicOr(&state->overflow_flag, 1u);
                 }
             }
         }
-        const float rho = __half2float(__ldg(rho_hi + row));
-        const float delta = rho * state->eta[0];
-        uint32_t cur_tau_u = *reinterpret_cast<const volatile uint32_t*>(&state->tau_u32[0]);
-        const float lb = acc - delta;
-        if (isfinite(lb)) {
-            const uint32_t lb_u = affq4_float_to_ordered_u32(lb);
-            if (lb_u > cur_tau_u) {
-                atomicMax(&state->tau_u32[0], lb_u);
-                cur_tau_u = lb_u;
-            }
+    }
+
+    // 1 global atomicMax per CTA to track global Plane-Hi argmax for Stage 1->2 exact seed!
+    __syncthreads();
+    if (tid == 0) {
+        uint64_t cta_best = 0ULL;
+        for (int i = 0; i < 8; ++i) {
+            if (s_best_hi_m1[i] > cta_best) cta_best = s_best_hi_m1[i];
         }
-        const float ub = acc + delta;
-        const float cur_tau = affq4_ordered_u32_to_float(cur_tau_u);
-        if (cur_tau_u == 0u || isnan(ub) || (ub >= cur_tau - gamma_cut)) {
-            const uint32_t slot = atomicAdd(&state->stage1_surv_cnt, 1u);
-            if (slot < stage1_cap) {
-                d_hi_surv[slot] = row;
-                d_hi_surv_y[static_cast<size_t>(slot) * AffQ4CertState::kMaxM] = acc;
-            } else {
-                atomicOr(&state->overflow_flag, 1u);
-            }
+        if (cta_best != 0ULL) {
+            atomicMax(reinterpret_cast<unsigned long long*>(&state->best_hi_packed[0]),
+                      static_cast<unsigned long long>(cta_best));
         }
     }
 }
@@ -4176,6 +4197,7 @@ __global__ void __launch_bounds__(128, (N_TILE == 8) ? 4 : 2) affq4_stage1_plane
     __shared__ uint32_t            s_tau_u[N_TILE];
     __shared__ int32_t             s_bt[N_TILE];
     __shared__ float               s_bv[N_TILE];
+    __shared__ uint64_t            s_cta_hi_best[N_TILE];
 
     if (tid < N_TILE) {
         s_eta[tid]   = (tid < active_m) ? state->eta[tid] : 0.0f;
@@ -4352,10 +4374,20 @@ __global__ void __launch_bounds__(128, (N_TILE == 8) ? 4 : 2) affq4_stage1_plane
 
     // Refresh freshest global tau_u32 once right before pruning epilogue (~5 ns L2 hit!)
     __syncthreads();
-    if (tid < active_m) {
-        s_tau_u[tid] = *reinterpret_cast<const volatile uint32_t*>(&state->tau_u32[tid]);
+    if (tid < N_TILE) {
+        s_cta_hi_best[tid] = 0ULL;
+        if (tid < active_m) {
+            s_tau_u[tid] = *reinterpret_cast<const volatile uint32_t*>(&state->tau_u32[tid]);
+        }
     }
     __syncthreads();
+
+    uint64_t loc_hi_best[N_SUB][2];
+#pragma unroll
+    for (int in = 0; in < N_SUB; ++in) {
+        loc_hi_best[in][0] = 0ULL;
+        loc_hi_best[in][1] = 0ULL;
+    }
 
     auto emit_row_epilogue = [&](bool valid, int row_id, int d_off) {
         const float rho = valid ? __half2float(__ldg(rho_hi + row_id)) : 0.0f;
@@ -4369,9 +4401,14 @@ __global__ void __launch_bounds__(128, (N_TILE == 8) ? 4 : 2) affq4_stage1_plane
                 if (in == 1 && !do_hi_n) continue;
                 const int tok0 = in * 8 + 2 * t;
                 const int tok1 = tok0 + 1;
-                auto check_tok = [&](int tok, float& yval) {
+                auto check_tok = [&](int tok, float& yval, uint64_t& best_ref) {
                     if (tok >= active_m) return;
                     if (has_bias && vid == s_bt[tok]) yval += s_bv[tok];
+                    if (isfinite(yval)) {
+                        const uint64_t key = (static_cast<uint64_t>(affq4_float_to_ordered_u32(yval)) << 32) |
+                                             static_cast<uint64_t>(V - 1 - row_id);
+                        if (key > best_ref) best_ref = key;
+                    }
                     const float delta = rho * s_eta[tok];
                     uint32_t cur_tu = s_tau_u[tok];
                     const float lb = yval - delta;
@@ -4388,8 +4425,8 @@ __global__ void __launch_bounds__(128, (N_TILE == 8) ? 4 : 2) affq4_stage1_plane
                         keep_u = 1u;
                     }
                 };
-                check_tok(tok0, d[in][d_off]);
-                check_tok(tok1, d[in][d_off + 1]);
+                check_tok(tok0, d[in][d_off],     loc_hi_best[in][0]);
+                check_tok(tok1, d[in][d_off + 1], loc_hi_best[in][1]);
             }
         }
         // Uniform warp shuffle across the 4 lanes t=0..3 sharing this row!
@@ -4421,6 +4458,27 @@ __global__ void __launch_bounds__(128, (N_TILE == 8) ? 4 : 2) affq4_stage1_plane
 
     emit_row_epilogue(v0, r0, 0);
     emit_row_epilogue(v1, r1, 2);
+
+    // Per-CTA SMEM max -> 1 global atomicMax per CTA per active token for Stage 1->2 exact seed!
+#pragma unroll
+    for (int in = 0; in < N_SUB; ++in) {
+        if (in == 1 && !do_hi_n) continue;
+        const int tok0 = in * 8 + 2 * t;
+        const int tok1 = tok0 + 1;
+        if (tok0 < active_m && loc_hi_best[in][0] != 0ULL) {
+            atomicMax(reinterpret_cast<unsigned long long*>(&s_cta_hi_best[tok0]),
+                      static_cast<unsigned long long>(loc_hi_best[in][0]));
+        }
+        if (tok1 < active_m && loc_hi_best[in][1] != 0ULL) {
+            atomicMax(reinterpret_cast<unsigned long long*>(&s_cta_hi_best[tok1]),
+                      static_cast<unsigned long long>(loc_hi_best[in][1]));
+        }
+    }
+    __syncthreads();
+    if (tid < active_m && s_cta_hi_best[tid] != 0ULL) {
+        atomicMax(reinterpret_cast<unsigned long long*>(&state->best_hi_packed[tid]),
+                  static_cast<unsigned long long>(s_cta_hi_best[tid]));
+    }
 }
 
 // Stage 2 (M = 1): Persistent Plane Lo Refinement (reads ONLY W_lo2 + SM_g64 + rho_4b for surviving rows!)

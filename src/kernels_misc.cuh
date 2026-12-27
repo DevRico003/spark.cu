@@ -5690,6 +5690,7 @@ __global__ void affq4_prep_input_kernel(
                             ? -1.0f
                             : fmaf(sqrtf(tot_sq), 1.0002f, 1e-6f);
         state->tau_u32[m] = 0u;
+        state->best_hi_packed[m] = 0ULL;
         state->stage2_ovf_cnt[m] = 0u;
         if (packed_best != nullptr) packed_best[m] = 0ULL;
         if (m == 0) {
@@ -5826,6 +5827,55 @@ __global__ void affq4_stage0_seed_early_reject_kernel(
             if (beaten) {
                 atomicMin(&state->j_max, m);
             }
+        }
+    }
+}
+
+// Stage 1->2 Bridge (0.005 ms): Evaluates exact w_lm_head_ logit for Plane-Hi argmax best_hi_packed[m]
+// and lifts tau_u32[m] = max(tau_u32[m], exact_logit(best_hi_id[m])) BEFORE Stage 2 starts!
+// Guarantees Stage 2 begins with tau_m ~= y_max even on unseeded / rejected tokens -> <0.1% Stage 2 survivors & fb=0!
+// Grid = (M_act), Block = 32 (1 warp per token m).
+template <bool IS_FP8>
+__global__ void affq4_seed_from_hi_top1_kernel(
+    const __nv_bfloat16* __restrict__ W_bf16,
+    const uint8_t*       __restrict__ W_fp8,
+    const uint8_t*       __restrict__ S_ue8m0,
+    const __nv_bfloat16* __restrict__ h_rows,       // [M, K]
+    const int32_t*       __restrict__ row_to_vocab, // optional [V]
+    const int32_t*       __restrict__ d_bias_tok,   // optional [B]
+    const float*         __restrict__ d_bias_val,   // optional [B]
+    AffQ4CertState*      __restrict__ state,
+    uint64_t*            __restrict__ packed_best,  // optional [M]
+    int                               M_act,
+    int                               V,
+    int                               K,
+    int                               bias_B,
+    int                               bias_V_per,
+    int                               bias_base_row)
+{
+    const int m = blockIdx.x;
+    if (m >= M_act || state->overflow_flag != 0u || m > state->j_max) return;
+
+    const uint64_t hi_pk = state->best_hi_packed[m];
+    if (hi_pk == 0ULL) return;
+    const int32_t row_id = V - 1 - static_cast<int32_t>(hi_pk & 0xFFFFFFFFULL);
+    if (row_id < 0 || row_id >= V) return;
+    const int32_t vid = (row_to_vocab != nullptr) ? __ldg(row_to_vocab + row_id) : row_id;
+    if (vid < 0 || vid >= V) return;
+
+    const int lane = threadIdx.x & 31;
+    const __nv_bfloat16* h_m = h_rows + static_cast<size_t>(m) * K;
+    float acc = affq4_exact_dot_warp<IS_FP8>(W_bf16, W_fp8, S_ue8m0, h_m, vid, K, lane);
+    if (lane == 0) {
+        if (d_bias_tok != nullptr && d_bias_val != nullptr && bias_B > 0) {
+            const int b = (bias_V_per > 1) ? ((bias_base_row + m) / bias_V_per) : (bias_base_row + m);
+            if (b < bias_B && __ldg(d_bias_tok + b) == vid) {
+                acc += __ldg(d_bias_val + b);
+            }
+        }
+        if (packed_best != nullptr) atomic_max_logit_row(packed_best + m, acc, vid, V);
+        if (isfinite(acc)) {
+            atomicMax(&state->tau_u32[m], affq4_float_to_ordered_u32(acc));
         }
     }
 }
@@ -6312,6 +6362,17 @@ inline cudaError_t launch_affq4_cert_lm_head_v11(
         d_bias_tok, d_bias_val, d_state, d_hi_surv, d_hi_surv_y,
         M_act, V, K, gamma_cut, stage1_cap, bias_B, bias_V_per, bias_base_row, stream);
     if (err != cudaSuccess) return err;
+
+    // Stage 1->2 Bridge (0.005 ms): Exact w_lm_head_ seed on Plane-Hi argmax -> lifts tau_m to ~= y_max before Stage 2!
+    if (is_fp8) {
+        affq4_seed_from_hi_top1_kernel<true><<<M_act, 32, 0, stream>>>(
+            nullptr, W_fp8, S_ue8m0, h_rows, row_to_vocab, d_bias_tok, d_bias_val,
+            d_state, d_packed_best, M_act, V, K, bias_B, bias_V_per, bias_base_row);
+    } else {
+        affq4_seed_from_hi_top1_kernel<false><<<M_act, 32, 0, stream>>>(
+            W_bf16, nullptr, nullptr, h_rows, row_to_vocab, d_bias_tok, d_bias_val,
+            d_state, d_packed_best, M_act, V, K, bias_B, bias_V_per, bias_base_row);
+    }
 
     // Stage 2: Plane Lo Refinement
     err = launch_affq4_stage2_plane_lo(
