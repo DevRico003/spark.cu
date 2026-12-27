@@ -623,6 +623,7 @@ struct LinearWeight {
     bool dense_w2_col_fp8_tilemajor = false;   // Wave 5B CTA-tile-major repacked DenseW2ColFp8
     bool dense_w2_col_nvfp4_tilemajor = false; // Wave 5B CTA-tile-major packed DenseW2ColNvfp4
     bool l2_persist = false;                   // Wave 5E 18 MiB L2-pinned MTP hot slab (use L2::evict_last!)
+    uint8_t nv4_pf_group = 0;                  // V10.7 per-projection NVFP4 prefill routing bitmask group
     uint8_t* w_sp24_mxfp4 = nullptr;   // V10 optional MXFP4 E2M1 row-major shadow for 2:4 OMMA.SF.SP prefill W2
     uint8_t* s_sp24_ue8m0 = nullptr;   // V10 optional UE8M0 scales for 2:4 OMMA.SF.SP prefill W2
     FitqDense2DGpu fitq_dense;         // V11 FITQ-EoRA Family A Dense 2D 16x16 WHT + EoRA (+ optional SmoothQuant)
@@ -726,6 +727,7 @@ struct ShortcutMoeWeights {
     __nv_bfloat16* ffn_norm = nullptr;            // [3072]
     WideResConnWeights ffn_conn;                  // unused for MTP
     LinearWeight gate;                            // [512, 3072] BF16 (forced FP32 output)
+    LinearWeight gate_pf;                         // V10.7 [512, 3072] MXFP8 wide-prefill router (shares X_e4m3 w/ down_proj!)
     float* router_biases = nullptr;               // [512] F32
     LinearWeight down_proj;                       // [768, 3072] BF16 (or opt FP8)
     __nv_bfloat16* latent_norm = nullptr;         // [768]
@@ -832,6 +834,9 @@ struct DFlashWeights {
     float rms_eps = 1e-6f;
     float rope_theta = 10000.0f;
     int tap_layers[5] = {0, 10, 19, 29, 39};
+    bool is_causal = false;
+    bool tap_by_ckpt_idx = false;
+    bool all_sliding = false;
     LinearWeight fc;                                   // [3072, 15360] BF16
     __nv_bfloat16* hidden_norm = nullptr;              // [3072]
     __nv_bfloat16* norm = nullptr;                     // [3072]
@@ -1011,13 +1016,30 @@ public:
     //   - B=1..3: up to k_draft=3; B=4: K=2 at short ctx (<=4096, 229+ tok/s C4) & K=1 at long ctx (>4096, leanest 16K C4); B=5..8: K=1!
     //   - Supports per-slot Think-Guard logit bias & mixed greedy / stochastic requests!
     int batch_mtp_k_draft(int B, int max_kv_pos = 0) const {
-        if (B >= 5) return 1;
-        if (B == 4) return (max_kv_pos > 65536) ? 1 : 2;
+        if (B >= 5) {
+            static const int b8_k = []() {
+                const char* e = std::getenv("SPARK_V107_B8_K");
+                return e ? std::max(1, std::min(3, std::atoi(e))) : 1;
+            }();
+            return (B <= 8 && max_kv_pos <= 32768) ? b8_k : 1;
+        }
+        if (B == 4) {
+            static const int b4_k = []() {
+                const char* e = std::getenv("SPARK_V107_B4_K");
+                return e ? std::max(1, std::min(3, std::atoi(e))) : 2;
+            }();
+            static const int b4_long_ctx = []() {
+                const char* e = std::getenv("SPARK_V107_B4_LONG_CTX");
+                return e ? std::atoi(e) : 4096;
+            }();
+            return (max_kv_pos > b4_long_ctx) ? 1 : b4_k;
+        }
         if (B >= 3 && opts_.batch_mtp_depth >= 1 && opts_.batch_mtp_depth <= 3) return opts_.batch_mtp_depth;
         return 3;
     }
     int batch_mtp_sync_stride(int B, int k_draft) const {
-        return (B >= 5) ? 2 : ((B >= 3 && k_draft < 3) ? (k_draft + 1) : 4);
+        (void)B;
+        return std::max(2, std::min(4, k_draft + 1));
     }
     void step_mtp_batch(int B, const int* slots, const BatchStepIn* in, BatchStepOut* out);
 
@@ -1053,6 +1075,9 @@ public:
     }
     void dflash_reset_cache(int slot = -1) { dflash_cache_slot_ = slot; dflash_cache_ctx_len_ = 0; }
     void dflash_ingest_from_last_taps(int slot, int n_tokens, int pos_start);
+    void dflash_ingest_tree_alt_taps(int slot, int pos_start, int alt_row);
+    void dflash_stage_last_taps(int slot, int n_tokens, int staged_off, int alt_row = -1);
+    void dflash_flush_staged_taps(int slot, int n_staged, int pos_start);
     void step_dflash_draft_c1(
         int slot,
         int32_t anchor_tok,
@@ -1636,13 +1661,18 @@ private:
 
     // Reusable activation scratchpads (chunked at 4096 across ALL context lengths up to 1M:
     // keeps Blackwell NVFP4/FP8 GEMMs in their peak tile sweet spot while tiling d_idx_scores_ in 256-row slabs!)
-    static constexpr int kPrefillChunkSize = 16384;
+    static constexpr int kPrefillChunkSize = 32768;
     static constexpr int kIdxScoreTile = 256;
     static constexpr int kIdxStreamTile = 2048; // V10.6: 8x larger streaming indexer tile (saturates 48 SMs, 8x fewer K-cache reads!)
     static constexpr int kIdxCandCap = 8192;   // candidate arena per row (compact-select template caps at 8192)
     static constexpr int kIdxPilotStride = 3328; // round_up_64(max(256, 524288/160))
     int effective_prefill_chunk() const {
-        return opts_.use_prefill_v8 ? 16384 : 4096;
+        static const int env_chunk = []() {
+            const char* e = std::getenv("SPARK_PREFILL_CHUNK");
+            return e ? std::atoi(e) : 0;
+        }();
+        if (env_chunk >= 4096 && env_chunk <= 32768) return env_chunk;
+        return opts_.use_prefill_v8 ? 32768 : 4096;
     }
     static constexpr size_t kPrefillWMaxElems = 18432ULL * 3072ULL; // 108 MiB reusable BF16 Tensor Core weight buf
     int max_batch_tokens_ = 64;
@@ -1880,6 +1910,7 @@ private:
     int dflash_max_ctx_ = 0;
     int dflash_tap_cap_ = 0;
     bool dflash_capture_taps_ = false;
+    int  dflash_tap_row_start_ = 0;
     __nv_bfloat16* d_dflash_taps_ = nullptr;        // [dflash_tap_cap_, 5 * 3072] packed trunk block_readout taps
     __nv_bfloat16* d_dflash_k_cache_[5] = {};       // L0..L3: [4096, 1024], L4: [dflash_max_ctx_, 1024]
     __nv_bfloat16* d_dflash_v_cache_[5] = {};

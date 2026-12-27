@@ -623,15 +623,21 @@ static void run_generation_core(
             if (!keep_going) break;
         }
     } else if (use_dflash) {
-        // Native CUDA 13 DFlash 2 Parallel Block-Diffusion Speculative Decode (1-Graph Zero-Sync, 100% Lossless!)
+        // Native CUDA 13 DFlash 2 Parallel Block-Diffusion Speculative Decode (Adaptive S=5/8/16, 100% Lossless!)
         const int df_B_cfg = eng.dflash_block_size();
+        static const bool df_fixed_block = []() {
+            const char* e = std::getenv("SPARK_DFLASH_FIXED_BLOCK");
+            return (e && std::atoi(e) != 0);
+        }();
+        int df_cur_block = (!df_fixed_block && df_B_cfg >= 12) ? 8 : df_B_cfg;
+        float df_ema_acc = 3.5f;
         int32_t df_cand_ids[kMaxV * 32];
         float   df_cand_probs[kMaxV * 32];
         int df_pending_ingest = 0;
         while (stats.completion_tokens < sp.max_tokens) {
             const int max_rem = std::max(1, sp.max_tokens - stats.completion_tokens);
             const int kv_avail = eng.options().max_seq_len - kv_pos - 1;
-            const int B = std::min({df_B_cfg, max_rem, kv_avail + 1});
+            const int B = std::min({df_cur_block, df_B_cfg, max_rem, kv_avail + 1});
             if (B < 2 || !eng.dflash_slot_ready(0, kv_pos - df_pending_ingest)) {
                 if (df_pending_ingest > 0) {
                     eng.dflash_ingest_from_last_taps(0, df_pending_ingest, kv_pos - df_pending_ingest);
@@ -687,6 +693,17 @@ static void run_generation_core(
 
             stats.mtp_proposed += K;
             stats.mtp_accepted += n_acc;
+            if (!df_fixed_block && df_B_cfg >= 12) {
+                df_ema_acc = 0.65f * df_ema_acc + 0.35f * static_cast<float>(n_acc);
+                if (B == 5) {
+                    if (n_acc >= 3 || df_ema_acc >= 2.6f) df_cur_block = 8;
+                } else if (B == 8) {
+                    if (n_acc >= 6 || df_ema_acc >= 4.8f) df_cur_block = df_B_cfg;
+                    else if (n_acc <= 2 && df_ema_acc < 2.2f) df_cur_block = 5;
+                } else {
+                    if (n_acc <= 4 && df_ema_acc < 4.3f) df_cur_block = 8;
+                }
+            }
 
             bool keep_going = true;
             int stop_slot = n_acc;
@@ -1243,7 +1260,7 @@ public:
                     nullptr, nullptr, 0,
                     /*compute_logits=*/final_now,
                     /*kv_pos_start=*/cur_off,
-                    /*skip_tail_l43_hint=*/final_now && skip_tail_l43,
+                    /*skip_tail_l43_hint=*/(!final_now) || skip_tail_l43,
                     /*save_final_snap=*/false,
                     /*need_full_hidden=*/false);
             }
@@ -1875,15 +1892,38 @@ public:
             const int slot_k_cap = std::max(0, eng_.gdp_rollback_capacity(sd.slot_id) - 1);
             const int sam_hard_cap = is_greedy ? (kMaxV - 1) : 16; // K<=31 greedy, K<=16 lossless T>0 SAM!
             const int max_k = std::min({sam_hard_cap, slot_k_cap, max_rem - 1, kv_avail});
-            // V10.6: When EAGLE-3 4-Way DynMorph (up to Chain-11 M=12) is active, only let SAM preempt on
-            // genuine >=12-token verbatim matches (prevents 5-9 token repeating JSON keys like `}, {"rank": `
-            // from hijacking EAGLE-3 and rejecting on incrementing numbers!).
+            // V10.6: When DFlash2 (S=5/8/16) or EAGLE-3 4-Way DynMorph is active, only let SAM preempt on
+            // genuine verbatim matches that beat the active drafter (prevents short repeating JSON keys from
+            // hijacking DFlash2/EAGLE-3 and rejecting on incrementing numbers!).
+            const bool dflash_active = eng_.dflash_loaded() &&
+                                       eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps);
+            const bool df_pref = dflash_active && ss.prefer_dflash;
             const bool eagle_active = (ss.use_mtp && eng_.options().load_mtp && mtp_depth_ >= 3);
-            const int min_match = is_greedy ? (eagle_active ? 12 : 4) : 12;
-            const int min_draft_len = eagle_active ? 8 : 3;
+            static const int sam_eagle_min_match = []() {
+                const char* e = std::getenv("SPARK_SAM_MIN_MATCH");
+                return e ? std::max(2, std::atoi(e)) : 12;
+            }();
+            static const int sam_eagle_min_draft = []() {
+                const char* e = std::getenv("SPARK_SAM_MIN_DRAFT");
+                return e ? std::max(2, std::atoi(e)) : 8;
+            }();
+            const int min_match = df_pref ? 16 : (is_greedy ? (eagle_active ? sam_eagle_min_match : 4) : 12);
+            const int min_draft_len = df_pref ? 16 : (eagle_active ? sam_eagle_min_draft : 3);
             if (sd.slot_id < kMaxMtpB && !sd.force_close_think && sd.think_end_logit_bias <= 0.0f && max_k >= min_draft_len && ss.sam.slot_sam().size() >= 6) {
                 const chonk::SamDraft sdraft = ss.sam.propose(max_k, min_match);
                 if (sdraft.match_len >= min_match && sdraft.len >= min_draft_len) {
+                    if (ss.dflash_staged_taps > 0 &&
+                        eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps)) {
+                        eng_.dflash_flush_staged_taps(
+                            sd.slot_id, ss.dflash_staged_taps, sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps);
+                        ss.dflash_staged_taps = 0;
+                    }
+                    if (ss.dflash_pending_ingest > 0 &&
+                        eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_pending_ingest)) {
+                        eng_.dflash_ingest_from_last_taps(
+                            sd.slot_id, ss.dflash_pending_ingest, sd.kv_pos - ss.dflash_pending_ingest);
+                        ss.dflash_pending_ingest = 0;
+                    }
                     const int K = std::min(sdraft.len, max_k);
                     int32_t verify_toks[kMaxV] = {};
                     int32_t target_toks[kMaxV] = {};
@@ -1945,6 +1985,7 @@ public:
                     eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, K + 1);
                     if (eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos)) {
                         eng_.dflash_ingest_from_last_taps(sd.slot_id, n_emit, sd.kv_pos);
+                        ss.dflash_pending_ingest = 0;
                     }
                     if (eng_.peagle3_loaded() && sd.slot_id < 4 && ss.peagle3_ctx_len > 0) {
                         eng_.peagle3_sync_slot(sd.slot_id, n_emit, ss.peagle3_ctx_len,
@@ -2079,17 +2120,33 @@ public:
         }
 
         // ====================================================================
-        // V5/V10.4 C1 Fast Path 1B: 1-Graph Zero-Sync DFlash 2 Parallel Block-Diffusion (100% Lossless!)
+        // V5/V10.6 C1 Fast Path 1B: 1-Graph Zero-Sync DFlash 2 Parallel Block-Diffusion (100% Lossless!)
         //   Supports BOTH greedy (T=0) AND stochastic (T>0) in ONE captured CUDA Graph!
-        //   Falls through seamlessly to EAGLE-3 Dyn-Morph on prefix-cache Turn 2+ or B >= 2 concurrency!
+        //   V10.6 Unified Dual-Drafter Router: starts greedy C=1 in EAGLE-3 DynMorph (faster on prose/code!)
+        //   and seamlessly promotes to DFlash2 B=16 on structured/high-acceptance bursts (and demotes back)!
         // ====================================================================
         if (B == 1 && eng_.dflash_loaded()) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
             const int max_rem = effective_max_emit_tokens(sd);
             const int kv_avail = eng_.options().max_seq_len - sd.kv_pos - 1;
-            const int df_B = std::min({eng_.dflash_block_size(), max_rem, kv_avail + 1});
-            if (!sd.force_close_think && sd.think_end_logit_bias <= 0.0f &&
+            const int df_B_cfg = eng_.dflash_block_size();
+            static const bool df_fixed_block = []() {
+                const char* e = std::getenv("SPARK_DFLASH_FIXED_BLOCK");
+                return (e && std::atoi(e) != 0);
+            }();
+            static const bool df_hybrid_env = []() {
+                const char* e = std::getenv("SPARK_HYBRID_DFLASH");
+                return !(e && std::atoi(e) == 0);
+            }();
+            const bool hybrid_dflash = (df_hybrid_env && ss.use_mtp && eng_.options().load_mtp &&
+                                        mtp_depth_ >= 3 && eng_.options().v10_dyn_morph &&
+                                        sd.sampling.temperature <= 0.0f &&
+                                        eng_.options().spec_tree_nodes == 0 && !eng_.options().mtp_while &&
+                                        eng_.options().max_mtp_depth < 2);
+            const int df_target_B = (!df_fixed_block && df_B_cfg >= 12) ? ss.dflash_cur_block : df_B_cfg;
+            const int df_B = std::min({df_target_B, df_B_cfg, max_rem, kv_avail + 1});
+            if ((!hybrid_dflash || ss.prefer_dflash) && !sd.force_close_think && sd.think_end_logit_bias <= 0.0f &&
                 df_B >= 2 && eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_pending_ingest)) {
                 const int K = df_B - 1;
                 int32_t verify_toks[kMaxV] = {};
@@ -2143,8 +2200,57 @@ public:
                 }
                 eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, df_B);
                 ss.dflash_pending_ingest = n_emit;
-                // Mark MTP KV behind; Dynamic Tail MTP Re-Promotion seamlessly re-enables MTP if B grows later!
-                ss.use_mtp = false;
+                if (!df_fixed_block && df_B_cfg >= 12) {
+                    ss.dflash_ema_acc = 0.65f * ss.dflash_ema_acc + 0.35f * static_cast<float>(n_acc);
+                    if (df_B == 5) {
+                        if (n_acc >= 3 || ss.dflash_ema_acc >= 2.5f) ss.dflash_cur_block = 8;
+                    } else if (df_B == 8) {
+                        if (n_acc >= 6 || ss.dflash_ema_acc >= 4.5f) ss.dflash_cur_block = df_B_cfg;
+                        else if (n_acc <= 2 && ss.dflash_ema_acc < 2.2f) ss.dflash_cur_block = 5;
+                    } else {
+                        if (n_acc <= 4 && ss.dflash_ema_acc < 4.0f) ss.dflash_cur_block = 8;
+                    }
+                }
+                if (hybrid_dflash) {
+                    // Keep EAGLE-3 verify hidden/taps & sync_toks warm for instant demotion or B>=2 transition!
+                    ss.n_sync = n_emit;
+                    for (int j = 0; j < n_emit; ++j) ss.sync_toks[j] = emitted[j];
+                    ++ss.dflash_rounds_in_burst;
+                    bool demote_df = false;
+                    if (ss.dflash_probe_rounds > 0) {
+                        --ss.dflash_probe_rounds;
+                        ss.dflash_probe_acc += n_acc;
+                        // Round 1 abort on clear low-acc prose (n_acc <= 1); Round 2 abort if 2-round sum <= 5!
+                        if ((ss.dflash_rounds_in_burst == 1 && n_acc <= 1) ||
+                            (ss.dflash_probe_rounds == 0 && ss.dflash_probe_acc <= 5)) {
+                            demote_df = true;
+                            ss.dflash_cooldown = 10;
+                        }
+                    } else if (n_acc <= 3) {
+                        if (++ss.dflash_low_streak >= 2 && ss.dflash_ema_acc < 3.8f) {
+                            demote_df = true;
+                            ss.dflash_cooldown = 8;
+                        }
+                    } else {
+                        ss.dflash_low_streak = 0;
+                    }
+                    if (demote_df) {
+                        eng_.dflash_ingest_from_last_taps(sd.slot_id, n_emit, sd.kv_pos);
+                        ss.dflash_pending_ingest = 0;
+                        ss.prefer_dflash = false;
+                        // If only 1 DFlash2 round ran, EAGLE-3 MTP KV is STILL 100% contiguous with saved verify taps!
+                        // Only reset mtp_pos=0 when 2+ DFlash2 rounds skipped MTP KV sync!
+                        if (ss.dflash_rounds_in_burst >= 2) ss.mtp_pos = 0;
+                        ss.eagle_high_streak = 0;
+                        ss.dflash_low_streak = 0;
+                        ss.dflash_probe_rounds = 0;
+                        ss.dflash_probe_acc = 0;
+                        ss.dflash_rounds_in_burst = 0;
+                    }
+                } else {
+                    // Mark MTP KV behind; Dynamic Tail MTP Re-Promotion seamlessly re-enables MTP if B grows later!
+                    ss.use_mtp = false;
+                }
                 for (int j = 0; j < n_emit; ++j) {
                     ss.processed_tokens.push_back(verify_toks[j]);
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
@@ -2412,6 +2518,18 @@ public:
                 sd.kv_pos + 7 < eng_.options().max_seq_len &&
                 ss.mtp_pos + ss.n_sync + 5 < eng_.options().max_seq_len) {
                 const int max_rem = effective_max_emit_tokens(sd);
+                if (ss.dflash_pending_ingest > 0 &&
+                    eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps)) {
+                    if (ss.dflash_staged_taps > 0) {
+                        eng_.dflash_flush_staged_taps(
+                            sd.slot_id, ss.dflash_staged_taps,
+                            sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps);
+                        ss.dflash_staged_taps = 0;
+                    }
+                    eng_.dflash_ingest_from_last_taps(
+                        sd.slot_id, ss.dflash_pending_ingest, sd.kv_pos - ss.dflash_pending_ingest);
+                    ss.dflash_pending_ingest = 0;
+                }
                 int dyn_mode = 0;
                 int m_ver = 5;
                 int32_t verify_toks[12] = {};
@@ -2467,6 +2585,38 @@ public:
                     }
                 } else {
                     eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, m_ver);
+                }
+                if (eng_.dflash_loaded() && eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_staged_taps)) {
+                    // V10.6 Zero-Overhead Buffered Tap Staging (0.004 ms D2D copy vs 0.52 ms per-round ingest!):
+                    // Only flush into DFlash2 KV cache when buffer reaches 512 tokens OR right on promotion!
+                    const int alt_r = (dyn_mode == 1 && alt_won && n_emit >= 2) ? 4 : -1;
+                    eng_.dflash_stage_last_taps(sd.slot_id, n_emit, ss.dflash_staged_taps, alt_r);
+                    ss.dflash_staged_taps += n_emit;
+                    ss.dflash_pending_ingest = 0;
+                    bool promote_df = false;
+                    if (ss.dflash_cooldown > 0) {
+                        --ss.dflash_cooldown;
+                        ss.eagle_high_streak = 0;
+                    } else if (n_acc >= 6) {
+                        promote_df = true;
+                        ss.dflash_ema_acc = 5.5f;
+                    } else {
+                        ss.eagle_high_streak = 0;
+                    }
+                    if (promote_df || ss.dflash_staged_taps >= 512) {
+                        eng_.dflash_flush_staged_taps(
+                            sd.slot_id, ss.dflash_staged_taps, sd.kv_pos + n_emit - ss.dflash_staged_taps);
+                        ss.dflash_staged_taps = 0;
+                    }
+                    if (promote_df) {
+                        ss.prefer_dflash = true;
+                        ss.dflash_cur_block = eng_.dflash_block_size();
+                        ss.eagle_high_streak = 0;
+                        ss.dflash_low_streak = 0;
+                        ss.dflash_probe_rounds = 2;
+                        ss.dflash_probe_acc = 0;
+                        ss.dflash_rounds_in_burst = 0;
+                    }
                 }
                 ss.mtp_pos += ss.n_sync;
                 for (int j = 0; j < n_emit; ++j) {
@@ -2793,6 +2943,16 @@ public:
                 if (sd.sampling.temperature > 0.0f) any_stoch = true;
                 if (!slots_[sd.slot_id].allow_shortlist) all_shortlist = false;
             }
+            if (B == 1 && eng_.dflash_loaded()) {
+                const auto& sd0 = active_slots[0];
+                auto& ss0 = slots_[sd0.slot_id];
+                if (ss0.dflash_pending_ingest > 0 &&
+                    eng_.dflash_slot_ready(sd0.slot_id, sd0.kv_pos - ss0.dflash_pending_ingest)) {
+                    eng_.dflash_ingest_from_last_taps(
+                        sd0.slot_id, ss0.dflash_pending_ingest, sd0.kv_pos - ss0.dflash_pending_ingest);
+                    ss0.dflash_pending_ingest = 0;
+                }
+            }
             eng_.step_m1_batch(B, slot_arr, tok_ids, kv_pos, bias_tok, bias_val, argmax_out,
                                any_stoch ? cand_ids : nullptr, any_stoch ? cand_vals : nullptr, all_shortlist);
             for (int b = 0; b < B; ++b) {
@@ -2813,6 +2973,20 @@ public:
                 ss.last_hidden_row = 0;
                 if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(chosen);
                 eng_.update_slot_draft_context(sd.slot_id, &chosen, 1);
+                if (B == 1 && eng_.dflash_loaded() &&
+                    eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_staged_taps)) {
+                    if (ss.dflash_staged_taps > 0) {
+                        eng_.dflash_stage_last_taps(sd.slot_id, 1, ss.dflash_staged_taps, -1);
+                        ss.dflash_staged_taps += 1;
+                        if (ss.dflash_staged_taps >= 512) {
+                            eng_.dflash_flush_staged_taps(
+                                sd.slot_id, ss.dflash_staged_taps, sd.kv_pos + 1 - ss.dflash_staged_taps);
+                            ss.dflash_staged_taps = 0;
+                        }
+                    } else {
+                        ss.dflash_pending_ingest = 1;
+                    }
+                }
                 // Keep MTP alive on ALL slots! step_m1_batch updated d_slot_verify_hidden_[slot, 0],
                 // so resetting sync_toks[0]=chosen resumes Batched 1-Graph MTP on the very next step!
                 if (ss.use_mtp) {
@@ -3094,6 +3268,16 @@ private:
         int mtp_pos = 0;
         int peagle3_ctx_len = 0;
         int dflash_pending_ingest = 0;
+        int dflash_staged_taps = 0;
+        int dflash_cur_block = 16;
+        float dflash_ema_acc = 5.5f;
+        bool prefer_dflash = true;
+        int eagle_high_streak = 0;
+        int dflash_low_streak = 0;
+        int dflash_probe_rounds = 2;
+        int dflash_probe_acc = 0;
+        int dflash_rounds_in_burst = 0;
+        int dflash_cooldown = 0;
         int n_sync = 0;
         int last_hidden_row = 0;
         int last_snapped_len = 0;
@@ -3112,6 +3296,20 @@ private:
             mtp_pos = 0;
             peagle3_ctx_len = 0;
             dflash_pending_ingest = 0;
+            dflash_staged_taps = 0;
+            static const bool df_start_on = []() {
+                const char* e = std::getenv("SPARK_HYBRID_START_DFLASH");
+                return !(e && std::atoi(e) == 0);
+            }();
+            dflash_cur_block = df_start_on ? 16 : 8;
+            dflash_ema_acc = df_start_on ? 5.5f : 3.5f;
+            prefer_dflash = df_start_on;
+            eagle_high_streak = 0;
+            dflash_low_streak = 0;
+            dflash_probe_rounds = df_start_on ? 2 : 0;
+            dflash_probe_acc = 0;
+            dflash_rounds_in_burst = 0;
+            dflash_cooldown = 0;
             n_sync = 0;
             last_hidden_row = 0;
             last_snapped_len = 0;
@@ -3744,7 +3942,11 @@ int main(int argc, char** argv) {
             sched_cfg.special_ids = tokenizer.special();
             sched_cfg.enable_think_guard = enable_think_guard;
             sched_cfg.prefill_chunk_tokens = chonk::kDefaultPrefillChunkTokens;
-            sched_cfg.prefill_token_budget_per_tick = chonk::kDefaultPrefillChunkTokens;
+            if (const char* e = std::getenv("SPARK_PREFILL_CHUNK")) {
+                int v = std::atoi(e);
+                if (v >= 2048 && v <= 32768) sched_cfg.prefill_chunk_tokens = v;
+            }
+            sched_cfg.prefill_token_budget_per_tick = sched_cfg.prefill_chunk_tokens;
             sched_cfg.is_paragraph_boundary = [&](int32_t tok) {
                 std::string_view b = tokenizer.token_bytes(tok, false);
                 return b.find('\n') != std::string_view::npos;

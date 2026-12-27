@@ -48,12 +48,12 @@ namespace chonk {
 //      tile_idx = (row / 128) * (pad4(K / 16) / 4) + (k_blk / 4)
 //      offset   = tile_idx * 512 + (row % 32) * 16 + ((row % 128) / 32) * 4 + (k_blk % 4)
 // ============================================================================
-static constexpr int    kNvfp4MaxN             = 18432;
-static constexpr int    kNvfp4MaxK             = 12288;
-static constexpr int    kNvfp4DefaultMaxW_N    = 18432;
+static constexpr int    kNvfp4MaxN             = 18560;
+static constexpr int    kNvfp4MaxK             = 16384;
+static constexpr int    kNvfp4DefaultMaxW_N    = 18560;
 static constexpr int    kNvfp4DefaultMaxW_K    = 3072;
 static constexpr int    kNvfp4DefaultMaxX_M    = 8192;
-static constexpr int    kNvfp4DefaultMaxX_K    = 12288;
+static constexpr int    kNvfp4DefaultMaxX_K    = 16384;
 static constexpr size_t kNvfp4DefaultWorkspace = 32ULL * 1024ULL * 1024ULL;
 static constexpr float  kNvfp4E2M1Max          = 6.0f;
 static constexpr float  kNvfp4E4M3Max          = 448.0f;
@@ -1675,13 +1675,21 @@ public:
             {8192, 18432,  3072, 18432}, // 32x GDP wqkv_gate M=8192 (single-call N=18432)
             {8192,  6144,  3072, 18432}, // 32x GDP wqkv_gate M=8192 (strided 3-split fallback)
             {4096,  3072,  1536,  3072}, // 32x GDP wo (24 * 64 = 1536, WHT16_NVFP4)
+            {4096,  4608,  3072,  4608}, // 8x DSA wqkv (V10.7 NVFP4 prefill)
+            {4096,  3072,   768,  3072}, // 28x MoE up_proj (V10.7 NVFP4 prefill)
+            {4096,   768,  3072,   768}, // 28x MoE down_proj (V10.7 NVFP4 prefill)
             {4096,  4096,  3072,  4096}, // 28x Shared w1
-            {4096,  3072,  4096,  3072}, // 28x Shared w2
+            {4096,  3072,  4096,  3072}, // 28x Shared w2 / 8x DSA wo
             {4096, 12288,  3072, 12288}, // 4x Dense w1
             {4096,  3072, 12288,  3072}, // 4x Dense w2
+            {2048,  3072, 15360,  3072}, // DFlash2 fc (5 * 3072 = 15360)
+            {4096,    96,  3072,    96}, // 32x GDP w_decay_beta WHT16-NVFP4 reuse_x M=4096
+            {8192,    96,  3072,    96}, // 32x GDP w_decay_beta WHT16-NVFP4 reuse_x M=8192
+            {4096, 18560,  3072, 18560}, // 32x GDP fused wqkv_gate+w_bd M=4096
+            {8192, 18560,  3072, 18560}, // 32x GDP fused wqkv_gate+w_bd M=8192
         };
-        if (!ensure_w_cap(18432, 3072) || !ensure_w_cap(3072, 12288) ||
-            !ensure_x_cap(8192, 3072)  || !ensure_x_cap(4096, 12288)) {
+        if (!ensure_w_cap(18560, 3072) || !ensure_w_cap(3072, 15360) ||
+            !ensure_x_cap(8192, 3072)  || !ensure_x_cap(4096, 15360)) {
             return;
         }
         size_t need_y = 0;
@@ -2623,8 +2631,36 @@ private:
             }
         }
 
-        float best_ms = 1e30f;
-        int best_idx = -1;
+        struct CandScore { float ms; int idx; };
+        CandScore cands[16];
+        int n_cands = 0;
+
+        auto time_algo_burst = [&](const cublasLtMatmulAlgo_t& algo, int n_warm, int n_rep) -> float {
+            cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
+            for (int w = 0; w < n_warm; ++w) {
+                st = cublasLtMatmul(
+                    handle_, plan.op_desc, d_alpha_,
+                    W_e2m1, plan.a_desc, X_e2m1, plan.b_desc, d_beta_,
+                    Y_bf16, plan.c_desc, Y_bf16, plan.c_desc,
+                    &algo, d_workspace_, workspace_bytes_, stream);
+                if (st != CUBLAS_STATUS_SUCCESS) return -1.0f;
+            }
+            cudaEventRecord(ev[0], stream);
+            for (int r = 0; r < n_rep; ++r) {
+                st = cublasLtMatmul(
+                    handle_, plan.op_desc, d_alpha_,
+                    W_e2m1, plan.a_desc, X_e2m1, plan.b_desc, d_beta_,
+                    Y_bf16, plan.c_desc, Y_bf16, plan.c_desc,
+                    &algo, d_workspace_, workspace_bytes_, stream);
+                if (st != CUBLAS_STATUS_SUCCESS) return -1.0f;
+            }
+            cudaEventRecord(ev[1], stream);
+            if (cudaEventSynchronize(ev[1]) != cudaSuccess) return -1.0f;
+            float total_ms = 0.0f;
+            cudaEventElapsedTime(&total_ms, ev[0], ev[1]);
+            return (total_ms > 0.0f) ? (total_ms / static_cast<float>(n_rep)) : -1.0f;
+        };
+
         for (int i = 0; i < limit; ++i) {
             if (heurs[i].state != CUBLAS_STATUS_SUCCESS) continue;
             if (heurs[i].workspaceSize > workspace_bytes_) continue;
@@ -2663,10 +2699,42 @@ private:
                 ? ((t1 <= t2) ? t1 : ((t0 <= t2) ? t2 : t0))
                 : ((t0 <= t2) ? t0 : ((t1 <= t2) ? t2 : t1));
 
-            // 0.5% noise margin tie-breaker: deterministically keeps lower heuristic index on ties!
-            if (med_ms > 0.0f && (best_idx < 0 || med_ms < best_ms * 0.995f)) {
-                best_ms = med_ms;
-                best_idx = i;
+            if (med_ms > 0.0f) {
+                cands[n_cands++] = CandScore{med_ms, i};
+            }
+        }
+
+        // V10.6 Deterministic 2-Pass Top-3 Verification: re-time the top-3 candidates back-to-back in
+        // 2 alternating passes (5 launches each) so dynamic boost-clock transitions NEVER lock in a slow algo!
+        int best_idx = -1;
+        if (n_cands == 1) {
+            best_idx = cands[0].idx;
+        } else if (n_cands > 1) {
+            for (int a = 0; a < n_cands; ++a) {
+                for (int b = a + 1; b < n_cands; ++b) {
+                    if (cands[b].ms < cands[a].ms) {
+                        CandScore tmp = cands[a];
+                        cands[a] = cands[b];
+                        cands[b] = tmp;
+                    }
+                }
+            }
+            const int top_k = (n_cands < 3) ? n_cands : 3;
+            float sum_ms[3] = {0.0f, 0.0f, 0.0f};
+            for (int pass = 0; pass < 2; ++pass) {
+                for (int k = 0; k < top_k; ++k) {
+                    const int slot_k = (pass == 0) ? k : (top_k - 1 - k);
+                    const float m = time_algo_burst(heurs[cands[slot_k].idx].algo, 1, 5);
+                    sum_ms[slot_k] += (m > 0.0f) ? m : 1e6f;
+                }
+            }
+            float best_sum = 1e30f;
+            for (int k = 0; k < top_k; ++k) {
+                if (best_idx < 0 || sum_ms[k] < best_sum * 0.995f ||
+                    (sum_ms[k] <= best_sum * 1.005f && cands[k].idx < best_idx)) {
+                    best_sum = sum_ms[k];
+                    best_idx = cands[k].idx;
+                }
             }
         }
         if (use_local) {
