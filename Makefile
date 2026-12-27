@@ -23,7 +23,8 @@ LDFLAGS   := -pthread
 EXACT ?= 0
 
 ARCH_NUM    := $(patsubst sm_%,%,$(ARCH))
-NVCC_COMMON := -gencode arch=compute_$(ARCH_NUM),code=$(ARCH) -O3 -std=c++17 -I$(SRC_DIR) -Xcompiler -Wall,-Wextra,-pthread
+CUDA_INC    ?= $(abspath $(dir $(NVCC))/../include)
+NVCC_COMMON := -gencode arch=compute_$(ARCH_NUM),code=$(ARCH) -O3 -std=c++17 -I$(SRC_DIR) -Xcompiler -Wall,-Wextra,-pthread -Xcompiler -isystem,$(CUDA_INC)
 NVCC_FAST   := $(NVCC_COMMON)
 NVCC_EXACT  := $(NVCC_COMMON) -DCHONK_EXACT_MATH=1 --fmad=false
 
@@ -37,7 +38,7 @@ CORE_SRCS   := $(SRC_DIR)/safetensors.cpp
 HOST_SRCS   := $(SRC_DIR)/tekken.cpp $(SRC_DIR)/http_server.cpp $(SRC_DIR)/scheduler.cpp
 CORE_HDRS   := $(SRC_DIR)/json_min.hpp $(SRC_DIR)/config.hpp $(SRC_DIR)/safetensors.hpp \
                $(SRC_DIR)/think_guard.hpp $(SRC_DIR)/scheduler.hpp $(SRC_DIR)/vision.hpp \
-               $(SRC_DIR)/prefix_plan.hpp $(SRC_DIR)/kv_budget.hpp \
+               $(SRC_DIR)/prefix_plan.hpp $(SRC_DIR)/kv_budget.hpp $(SRC_DIR)/draft_context.hpp \
                $(SRC_DIR)/image_decode.hpp $(SRC_DIR)/suffix_automaton.hpp \
                $(SRC_DIR)/vmm_slab.hpp $(SRC_DIR)/kv_disk_store.hpp $(SRC_DIR)/cpu_affinity.hpp
 KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DIR)/kernels_fp8.cuh \
@@ -57,7 +58,7 @@ KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DI
 
 .PHONY: all host cuda bench engine spark-cu test_host test_loader test_tekken test_http_server \
         test_spec_tree test_suffix_automaton test_sparse_w2 test_nvfp4_wht16 test_gdp_v8 test_prefill_v8 \
-        test_topk_equiv test_v107_wr_race bench_indexer clean
+        test_topk_equiv test_v107_wr_race test_draft_context test_batched_suffix test_mtp_adaptive bench_indexer clean
 
 all: engine
 
@@ -82,6 +83,12 @@ test_prefix_plan: $(BUILD_DIR)/test_prefix_plan
 test_scheduler: $(BUILD_DIR)/test_scheduler
 test_kv_headroom: $(BUILD_DIR)/test_kv_headroom
 test_v107_wr_race: $(BUILD_DIR)/test_v107_wr_race
+test_draft_context: $(BUILD_DIR)/test_draft_context
+	./$(BUILD_DIR)/test_draft_context
+test_batched_suffix: $(BUILD_DIR)/test_batched_suffix
+	./$(BUILD_DIR)/test_batched_suffix
+test_mtp_adaptive: $(BUILD_DIR)/test_mtp_adaptive
+	./$(BUILD_DIR)/test_mtp_adaptive
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -104,10 +111,22 @@ $(BUILD_DIR)/test_scheduler: $(TEST_DIR)/test_scheduler.cpp $(SRC_DIR)/scheduler
 $(BUILD_DIR)/test_kv_headroom: $(TEST_DIR)/test_kv_headroom.cpp $(SRC_DIR)/kv_budget.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_kv_headroom.cpp $(LDFLAGS) -o $@
 
-test_host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server
+$(BUILD_DIR)/test_draft_context: $(TEST_DIR)/test_draft_context.cpp $(SRC_DIR)/draft_context.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_draft_context.cpp $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/test_batched_suffix: $(TEST_DIR)/test_batched_suffix.cpp $(SRC_DIR)/batched_suffix.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_batched_suffix.cpp $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/test_mtp_adaptive: $(TEST_DIR)/test_mtp_adaptive.cpp $(SRC_DIR)/mtp_adaptive.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_mtp_adaptive.cpp $(LDFLAGS) -o $@
+
+test_host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_draft_context $(BUILD_DIR)/test_batched_suffix $(BUILD_DIR)/test_mtp_adaptive
 	./$(BUILD_DIR)/test_loader
 	./$(BUILD_DIR)/test_tekken
 	./$(BUILD_DIR)/test_http_server
+	./$(BUILD_DIR)/test_draft_context
+	./$(BUILD_DIR)/test_batched_suffix
+	./$(BUILD_DIR)/test_mtp_adaptive
 
 $(BUILD_DIR)/bench_mxfp4_fp8: $(TEST_DIR)/bench_mxfp4_fp8.cu $(KERNEL_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@

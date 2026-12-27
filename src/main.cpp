@@ -5,6 +5,8 @@
 #include "http_server.hpp"
 #include "scheduler.hpp"
 #include "suffix_automaton.hpp"
+#include "batched_suffix.hpp"
+#include "mtp_adaptive.hpp"
 #include "vision.hpp"
 #include "prefix_plan.hpp"
 #include "cpu_affinity.hpp"
@@ -1996,7 +1998,7 @@ public:
                         ss.processed_tokens.push_back(verify_toks[j]);
                         ss.sync_toks[j] = emitted[j];
                         ss.sam.feed_one(emitted[j]);
-                        // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
+                        // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-512 + >=3 Band-1 tier expansion)
                     }
                     // Lazy MTP sync: leave latest n_emit tokens in ss.sync_toks[] (matches d_slot_verify_hidden_[0..n_emit-1]!)
                     ss.n_sync = n_emit;
@@ -2051,7 +2053,7 @@ public:
                     ss.processed_tokens.push_back(verify_toks[j]);
                     ss.sync_toks[j] = emitted[j];
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-512 + >=3 Band-1 tier expansion)
                 }
                 ss.n_sync = n_emit;
                 ss.last_hidden_row = n_emit - 1;
@@ -2103,7 +2105,7 @@ public:
                 for (int j = 0; j < n_emit; ++j) {
                     ss.processed_tokens.push_back(verify_toks[j]);
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-512 + >=3 Band-1 tier expansion)
                 }
                 ss.last_hidden_row = n_emit - 1;
 
@@ -2366,7 +2368,7 @@ public:
                     ss.processed_tokens.push_back(path_fed[j]);
                     ss.sync_toks[j] = emitted[j];
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-512 + >=3 Band-1 tier expansion)
                 }
                 eng_.update_slot_draft_context(sd.slot_id, emitted, n_emit);
                 ss.n_sync = n_emit;
@@ -2431,7 +2433,7 @@ public:
                     ss.processed_tokens.push_back(verify_toks[node_j]);
                     ss.sync_toks[j] = emitted[j];
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-512 + >=3 Band-1 tier expansion)
                 }
                 ss.n_sync = n_emit;
                 ss.last_hidden_row = n_emit - 1;
@@ -2488,7 +2490,7 @@ public:
                     ss.processed_tokens.push_back(fed);
                     ss.sync_toks[j] = emitted[j];
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-512 + >=3 Band-1 tier expansion)
                 }
                 ss.n_sync = n_emit;
                 ss.last_hidden_row = n_emit - 1;
@@ -2623,7 +2625,7 @@ public:
                     ss.processed_tokens.push_back(path_fed[j]);
                     ss.sync_toks[j] = emitted[j];
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-512 + >=3 Band-1 tier expansion)
                 }
                 eng_.update_slot_draft_context(sd.slot_id, emitted, n_emit);
                 ss.n_sync = n_emit;
@@ -2714,7 +2716,7 @@ public:
                     ss.processed_tokens.push_back(path_fed[j]);
                     ss.sync_toks[j] = emitted[j];
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-512 + >=3 Band-1 tier expansion)
                 }
                 eng_.update_slot_draft_context(sd.slot_id, emitted, n_emit);
                 ss.n_sync = n_emit;
@@ -2778,7 +2780,7 @@ public:
                     ss.processed_tokens.push_back(verify_toks[j]);
                     ss.sync_toks[j] = emitted[j];
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-512 + >=3 Band-1 tier expansion)
                 }
                 ss.n_sync = n_emit;
                 ss.last_hidden_row = n_emit - 1;
@@ -2871,7 +2873,7 @@ public:
                     ss.processed_tokens.push_back(verify_toks[j]);
                     ss.sync_toks[j] = emitted[j];
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-512 + >=3 Band-1 tier expansion)
                 }
                 eng_.update_slot_draft_context(sd.slot_id, emitted, n_emit);
                 ss.n_sync = n_emit;
@@ -2895,8 +2897,7 @@ public:
         for (int b = 0; b < B; ++b) {
             if (active_slots[b].kv_pos > max_batch_kv_pos) max_batch_kv_pos = active_slots[b].kv_pos;
         }
-        const int k_draft = eng_.batch_mtp_k_draft(B, max_batch_kv_pos);
-        const int sync_stride = eng_.batch_mtp_sync_stride(B, k_draft);
+        const int base_k_draft = eng_.batch_mtp_k_draft(B, max_batch_kv_pos);
         const int max_mtp_b = std::max(1, std::min(eng_.options().batch_mtp_max_b, kMaxMtpB));
         // Wave 5E / V10.4: Dynamic Tail MTP Re-Promotion (also promotes slots that started C1 under DFlash2 when B grows to >= 2!)
         if (B <= max_mtp_b && mtp_depth_ >= 3 && eng_.options().load_mtp) {
@@ -2905,8 +2906,9 @@ public:
                 auto& ss = slots_[sd.slot_id];
                 if (!ss.use_mtp && sd.slot_id < kMaxMtpB &&
                     (sd.sampling.max_tokens - sd.generated_tokens) >= 8 &&
-                    sd.kv_pos + k_draft + 1 < eng_.options().max_seq_len) {
+                    sd.kv_pos + base_k_draft + 1 < eng_.options().max_seq_len) {
                     ss.use_mtp = true;
+                    ss.mtp_accept_ema.reset();
                     ss.dflash_pending_ingest = 0;
                     ss.mtp_pos = 0;
                     ss.n_sync = 1;
@@ -2919,7 +2921,7 @@ public:
             const auto& sd = active_slots[b];
             // V9 Wave A3: Keep force_close_think per-slot WITHOUT kicking the entire batch out of step_mtp_batch!
             if (!slots_[sd.slot_id].use_mtp ||
-                sd.kv_pos + k_draft + 1 >= eng_.options().max_seq_len) {
+                sd.kv_pos + base_k_draft + 1 >= eng_.options().max_seq_len) {
                 all_mtp = false;
             }
         }
@@ -2998,6 +3000,81 @@ public:
             return results;
         }
 
+        // Per-slot acceptance-EMA adaptive MTP depth (opt-in): choose a uniform batch width
+        // from active slot EMAs, clamped to engine limits and slot capacity.
+        int adaptive_target_k = base_k_draft;
+        if (B > 1 && eng_.options().block_mtp_adaptive) {
+            float slot_emas[kMaxMtpB] = {};
+            bool slot_valid[kMaxMtpB] = {};
+            for (int b = 0; b < B; ++b) {
+                const auto& ss = slots_[active_slots[b].slot_id];
+                slot_emas[b] = ss.mtp_accept_ema.ema;
+                slot_valid[b] = ss.mtp_accept_ema.valid;
+            }
+            const int max_k = eng_.batch_mtp_max_k(B);
+            int k_adapt = chonk::choose_batched_mtp_k(
+                slot_emas, slot_valid, B, base_k_draft, max_k, chonk::MtpAdaptiveConfig{});
+            if (k_adapt > base_k_draft) {
+                const int stride_c = eng_.batch_mtp_sync_stride(B, k_adapt);
+                const int max_seq = eng_.options().max_seq_len;
+                bool fits = true;
+                for (int b = 0; b < B; ++b) {
+                    const auto& sd = active_slots[b];
+                    const auto& ss = slots_[sd.slot_id];
+                    int mtp_pos_after = ss.mtp_pos;
+                    int n_sync_after = ss.n_sync;
+                    if (n_sync_after > stride_c) {
+                        mtp_pos_after += n_sync_after;
+                        n_sync_after = 0;
+                    }
+                    const int slen = std::min(stride_c, n_sync_after);
+                    if (sd.kv_pos + k_adapt + 1 > max_seq ||
+                        mtp_pos_after + slen + k_adapt > max_seq) {
+                        fits = false;
+                        break;
+                    }
+                }
+                if (!fits) k_adapt = base_k_draft;
+            }
+            adaptive_target_k = k_adapt;
+        }
+
+        // Per-slot suffix drafting for batched decode: mix suffix drafts with MTP drafts and
+        // truncate all active slots to the uniform minimum draft length k.
+        int k_draft = adaptive_target_k;
+        int sync_stride = eng_.batch_mtp_sync_stride(B, k_draft);
+        int suffix_len[kMaxB] = {};
+        int32_t suffix_toks[kMaxB][chonk::kMaxBatchedDraftTokens] = {};
+        chonk::BatchedSuffixPlan suffix_plan{};
+        if (B > 1 && eng_.options().enable_prompt_lookup) {
+            for (int b = 0; b < B; ++b) {
+                const auto& sd = active_slots[b];
+                auto& ss = slots_[sd.slot_id];
+                if (sd.slot_id >= kMaxMtpB || sd.force_close_think || sd.think_end_logit_bias > 0.0f) continue;
+                if (ss.sam.slot_sam().size() < 6) continue;
+                const int max_rem = effective_max_emit_tokens(sd);
+                const int target_k = std::min(adaptive_target_k, chonk::kMaxBatchedDraftTokens);
+                if (max_rem - 1 < target_k) continue;
+                const bool is_greedy = (sd.sampling.temperature <= 0.0f);
+                const bool eagle_active = (ss.use_mtp && eng_.options().load_mtp && mtp_depth_ >= 3);
+                static const int batched_sam_eagle_min_match = []() {
+                    const char* e = std::getenv("SPARK_SAM_MIN_MATCH");
+                    return e ? std::max(2, std::atoi(e)) : 12;
+                }();
+                const int min_match = is_greedy ? (eagle_active ? batched_sam_eagle_min_match : 4) : 12;
+                const chonk::SamDraft sdraft = ss.sam.propose(target_k, min_match);
+                if (sdraft.match_len < min_match || sdraft.len < target_k) continue;
+                const int len = target_k;
+                suffix_len[b] = len;
+                for (int k = 0; k < len; ++k) suffix_toks[b][k] = sdraft.tokens[k];
+            }
+            suffix_plan = chonk::plan_batched_suffix_drafts(suffix_len, B, adaptive_target_k);
+            if (suffix_plan.any_suffix && suffix_plan.uniform_k >= 1) {
+                k_draft = suffix_plan.uniform_k;
+                sync_stride = eng_.batch_mtp_sync_stride(B, k_draft);
+            }
+        }
+
         // Fast Path 3: 1-Graph Fused Batched MTP across all B=1..8 concurrent slots!
         int slot_arr[kMaxMtpB] = {};
         chonk::BatchStepIn bin[kMaxMtpB];
@@ -3025,13 +3102,20 @@ public:
             bin[b].allow_shortlist = ss.allow_shortlist;
             bin[b].bias_token_id = (sd.think_end_logit_bias > 0.0f) ? sd.think_end_token_id : -1;
             bin[b].bias_value = sd.think_end_logit_bias;
+            bin[b].n_draft_override = 0;
+            if (suffix_len[b] > 0) {
+                std::memset(bin[b].draft_override, 0, sizeof(bin[b].draft_override));
+                bin[b].n_draft_override = chonk::fill_batched_suffix_override(
+                    bin[b].draft_override, suffix_toks[b], suffix_len[b], k_draft);
+            }
             if (sd.sampling.temperature > 0.0f) {
                 bout[b].out_cand_ids = cand_ids[b];
                 bout[b].out_cand_vals = cand_vals[b];
             }
         }
 
-        eng_.step_mtp_batch(B, slot_arr, bin, bout);
+        const bool need_k_override = suffix_plan.any_suffix || (k_draft != base_k_draft);
+        eng_.step_mtp_batch(B, slot_arr, bin, bout, need_k_override ? k_draft : 0);
 
         int cgb_acc[kMaxMtpB] = {};
         int cgb_mver[kMaxMtpB] = {};
@@ -3090,6 +3174,13 @@ public:
                 if (emitted[i] == eos_id) { n_emit = i + 1; break; }
             }
 
+            // Raw accepted/proposed is draft-quality signal: continuing rounds have
+            // n_emit == n_acc + 1 (emitted and raw acceptance match); truncation only occurs on
+            // terminal EOS/max_tokens rounds and force_close_think rounds are skipped above.
+            if (eng_.options().block_mtp_adaptive && !sd.force_close_think && k_draft > 0 &&
+                n_emit == n_acc + 1) {
+                ss.mtp_accept_ema.update(static_cast<float>(n_acc) / static_cast<float>(k_draft));
+            }
             cgb_acc[b]  = n_emit - 1;
             cgb_mver[b] = k_draft + 1;
             ss.mtp_pos += ss.n_sync;
@@ -3141,6 +3232,7 @@ public:
         ss.active = false;
         ss.processed_tokens.clear();
         ss.prompt_key.clear();
+        ss.mtp_accept_ema.reset();
         ss.sam.reset();
         eng_.free_slot(slot_id);
     }
@@ -3283,6 +3375,7 @@ private:
         int last_snapped_len = 0;
         int chunk_initial_cached = 0;
         bool chunk_mtp_cache_valid = false;
+        chonk::MtpAcceptanceEma mtp_accept_ema;
         int32_t sync_toks[chonk::NemoChonkEngine::kMaxVerifySlots] = {};
         std::vector<int32_t> processed_tokens;
         std::vector<int32_t> prompt_key; // cache key of a prompt with images (empty: the tokens are the key)
@@ -3315,6 +3408,7 @@ private:
             last_snapped_len = 0;
             chunk_initial_cached = 0;
             chunk_mtp_cache_valid = false;
+            mtp_accept_ema.reset();
             std::memset(sync_toks, 0, sizeof(sync_toks));
             processed_tokens.clear();
             prompt_key.clear();
@@ -3441,6 +3535,7 @@ int main(int argc, char** argv) {
     bool set_prefill_sp24 = false; bool val_prefill_sp24 = false;
     bool set_dflash_v10 = false; std::string val_dflash_v10;
     bool set_batch_mtp_max_b = false; int val_batch_mtp_max_b = 8;
+    bool set_block_mtp_adaptive = false; bool val_block_mtp_adaptive = false;
     bool set_qtip_eora_w1 = false; std::string val_qtip_eora_w1;
     bool set_qtip_eora_c = false; float val_qtip_eora_c = 0.45f;
     bool set_fitq_eora = false; std::string val_fitq_eora;
@@ -3573,6 +3668,7 @@ int main(int argc, char** argv) {
             if (set_prefill_sp24) opts.prefill_sp24 = val_prefill_sp24;
             if (set_dflash_v10) opts.dflash_v10_path = val_dflash_v10;
             if (set_batch_mtp_max_b) opts.batch_mtp_max_b = val_batch_mtp_max_b;
+            if (set_block_mtp_adaptive) opts.block_mtp_adaptive = val_block_mtp_adaptive;
             if (set_qtip_eora_w1) opts.qtip_eora_w1_file = val_qtip_eora_w1;
             if (set_qtip_eora_c) opts.qtip_eora_c = val_qtip_eora_c;
             if (set_fitq_eora) opts.fitq_eora_file = val_fitq_eora;
@@ -3675,6 +3771,8 @@ int main(int argc, char** argv) {
         else if (a == "--no-keep-gdp-wo-fp8") { opts.keep_gdp_wo_fp8 = false; set_keep_gdp_wo_fp8 = true; val_keep_gdp_wo_fp8 = false; }
         else if (a == "--keep-last-dense-fp8") { opts.keep_last_dense_fp8 = true; set_keep_last_dense_fp8 = true; val_keep_last_dense_fp8 = true; }
         else if (a == "--no-keep-last-dense-fp8") { opts.keep_last_dense_fp8 = false; set_keep_last_dense_fp8 = true; val_keep_last_dense_fp8 = false; }
+        else if (a == "--block-mtp-adaptive") { opts.block_mtp_adaptive = true; set_block_mtp_adaptive = true; val_block_mtp_adaptive = true; }
+        else if (a == "--no-block-mtp-adaptive") { opts.block_mtp_adaptive = false; set_block_mtp_adaptive = true; val_block_mtp_adaptive = false; }
         else if (a == "--mtp-kv-refresh") { opts.use_mtp_kv_refresh = true; set_mtp_kv_refresh = true; val_mtp_kv_refresh = true; }
         else if (a == "--no-mtp-kv-refresh") { opts.use_mtp_kv_refresh = false; set_mtp_kv_refresh = true; val_mtp_kv_refresh = false; }
         else if (a == "--gpu-leviathan") { opts.use_gpu_leviathan = true; set_gpu_leviathan = true; val_gpu_leviathan = true; }
@@ -3765,7 +3863,7 @@ int main(int argc, char** argv) {
                 "       [--fitq-eora <path.bin>] [--fitq-c <f>] [--fitq-nonmoe 0|1] [--fitq-w1 0|1] [--fitq-w2 0|1] [--fitq-max-m 1..16]\n"
                 "       [--qtip-eora-w1 <path.bin>] [--qtip-eora-c <f>] [--v10-turbo-adaptive]\n"
                 "       [--w1-bitplane-c <f>] [--w1-bitplane-csign <f>] [--w1-bitplane-inplace] [--gdp-state-fp16] [--shared-w2-sparse-v10] [--w2-mlp768-det]\n"
-                "       [--bushy-tree5] [--bushy-draft-inv-temp <f>] [--dosa-v10] [--prefill-sp24] [--dflash-v10 <path.safetensors>] [--batch-mtp 1..16]\n"
+                "       [--bushy-tree5] [--bushy-draft-inv-temp <f>] [--dosa-v10] [--prefill-sp24] [--dflash-v10 <path.safetensors>] [--batch-mtp 1..16] [--block-mtp-adaptive|--no-block-mtp-adaptive]\n"
                 "       [--w1-spectral-c <f>] [--w1-spectral-tau <f>] [--w1-spectral-r1] [--w1-spectral-hfile <path>] [--v9-kl-arbitrage|--no-v9-kl-arbitrage] [--v9-wo-topk 5|8] [--v9-shared-w2-fp8|--no-v9-shared-w2-fp8]\n"
                 "       [--gdp-state-fp8|--gdp-state-fp32] [--fuse-onorm-gated|--no-fuse-onorm-gated] [--w2-cluster4] [--w2-mlp768] [--mtp-morph|--no-mtp-morph] [--mtp-morph-tau <f>] [--mtp-while] [--peagle3 <path.safetensors>]\n"
                 "       [--moe-adaptive-ratio <f>] [--moe-layer-schedule 0..6] [--moe-adaptive-mass 0..1]\n"

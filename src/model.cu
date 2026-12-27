@@ -707,41 +707,6 @@ __global__ static void mtp_local_window_topk_kernel(
     if (tid == 0) topk_len[t] = topk;
 }
 
-// V8: Unpack compact bit-exact s2_col_s2 -> [E, KG, D_lat] s2_col into reusable 48 MiB prefill scratch!
-// 1 CTA per expert (512 CTAs x 256 threads instead of 196,608 CTAs): reads base once & del4 once per 4 kg!
-__global__ static void unpack_s2_col_s2_to_s2_col_kernel(
-    S2ColS2View s2,
-    uint8_t* __restrict__ dst_s2_col,
-    int E, int D_lat, int KG) {
-
-    const int e = blockIdx.x;
-    if (e >= E) return;
-    const uint8_t* del_e = s2.deltas + static_cast<size_t>(e) * s2.kg4_stride * D_lat;
-    const int32_t* oidx_e = s2.outlier_idx ? (s2.outlier_idx + static_cast<size_t>(e) * D_lat) : nullptr;
-    uint8_t* dst_e = dst_s2_col + static_cast<size_t>(e) * KG * D_lat;
-    const int kg4_n = KG >> 2;
-
-    for (int d = threadIdx.x; d < D_lat; d += blockDim.x) {
-        const uint8_t base_val = __ldg(s2.base + static_cast<size_t>(e) * D_lat + d);
-        if (base_val != 0xFFu) {
-#pragma unroll 4
-            for (int kg4 = 0; kg4 < kg4_n; ++kg4) {
-                const uint8_t del4 = __ldg(del_e + static_cast<size_t>(kg4) * D_lat + d);
-                const int kg0 = kg4 << 2;
-                dst_e[static_cast<size_t>(kg0 + 0) * D_lat + d] = static_cast<uint8_t>(base_val + ((del4 >> 0) & 3u));
-                dst_e[static_cast<size_t>(kg0 + 1) * D_lat + d] = static_cast<uint8_t>(base_val + ((del4 >> 2) & 3u));
-                dst_e[static_cast<size_t>(kg0 + 2) * D_lat + d] = static_cast<uint8_t>(base_val + ((del4 >> 4) & 3u));
-                dst_e[static_cast<size_t>(kg0 + 3) * D_lat + d] = static_cast<uint8_t>(base_val + ((del4 >> 6) & 3u));
-            }
-        } else {
-            for (int kg = 0; kg < KG; ++kg) {
-                dst_e[static_cast<size_t>(kg) * D_lat + d] =
-                    decode_s2_col_s2_byte(base_val, 0u, kg & 3, del_e, s2.outliers, oidx_e, d, D_lat, kg, KG);
-            }
-        }
-    }
-}
-
 // V8: Build causal seq_lens [T] on GPU for Grouped-Slot HMMA DSA Indexer (100% CUDA Graph safe!)
 __global__ static void build_dsa_seq_lens_single_kernel(
     const int32_t* __restrict__ d_pos,
@@ -1335,10 +1300,14 @@ void NemoChonkEngine::destroy_graphs() {
         }
     }
     for (int b = 0; b <= kMaxMtpBatchSlots; ++b) {
-        if (g_batch_mtp3_[b]) { cudaGraphExecDestroy(g_batch_mtp3_[b]); g_batch_mtp3_[b] = nullptr; }
-        g_batch_mtp3_key_[b] = -1;
-        if (g_batch_mtp3_sample_[b]) { cudaGraphExecDestroy(g_batch_mtp3_sample_[b]); g_batch_mtp3_sample_[b] = nullptr; }
-        g_batch_mtp3_sample_key_[b] = -1;
+        for (int kk = 0; kk < 4; ++kk) {
+            if (g_batch_mtp3_[b][kk]) { cudaGraphExecDestroy(g_batch_mtp3_[b][kk]); g_batch_mtp3_[b][kk] = nullptr; }
+            g_batch_mtp3_key_[b][kk] = -1;
+            if (g_batch_mtp3_sample_[b][kk]) {
+                cudaGraphExecDestroy(g_batch_mtp3_sample_[b][kk]); g_batch_mtp3_sample_[b][kk] = nullptr;
+            }
+            g_batch_mtp3_sample_key_[b][kk] = -1;
+        }
     }
     for (int b = 0; b <= kMaxBatchSlots; ++b) {
         if (g_batch_m1_[b]) { cudaGraphExecDestroy(g_batch_m1_[b]); g_batch_m1_[b] = nullptr; }
@@ -1455,6 +1424,7 @@ void NemoChonkEngine::free_scratch() {
     f(d_moe_u_cnt_); f(d_moe_u_toks_); f(d_moe_u_slots_); f(d_moe_u_rws_);
     f(d_batch_slots_); f(d_batch_kv_pos_); f(d_batch_mtp_pos_); f(d_batch_sync_len_);
     f(d_batch_sync_toks_); f(d_batch_verify_toks_); f(d_batch_target_toks_);
+    f(d_batch_ext_draft_toks_); f(d_batch_ext_draft_n_);
     f(d_batch_bias_tok_); f(d_batch_bias_val_); f(d_img_positions_); f(d_batch_sync_h_in_);
     f(d_moe_pf_offsets_); f(d_moe_pf_tile_offsets_); f(d_moe_pf_toks_); f(d_moe_pf_slots_); f(d_moe_pf_weights_);
     f(d_moe_a_fp8_); f(d_moe_sa_); f(d_moe_h_fp8_); f(d_moe_sh_);
@@ -4822,6 +4792,8 @@ void NemoChonkEngine::ensure_scratch(int T) {
     alloc_t(d_batch_sync_toks_, kMaxBatchSlots);
     alloc_t(d_batch_verify_toks_, kMaxMtpBatchSlots * 4);
     alloc_t(d_batch_target_toks_, kMaxBatchSlots);
+    alloc_t(d_batch_ext_draft_toks_, kMaxMtpBatchSlots * 4);
+    alloc_t(d_batch_ext_draft_n_, kMaxMtpBatchSlots);
     alloc_t(d_batch_bias_tok_, kMaxBatchSlots);
     alloc_t(d_batch_bias_val_, kMaxBatchSlots);
     alloc_t(d_img_positions_, 8192);
@@ -4869,13 +4841,18 @@ void NemoChonkEngine::ensure_scratch(int T) {
     alloc_t(d_draft_tmp_i1_, static_cast<size_t>(kMaxBatchSlots) * 48 * 256);
     alloc_t(d_draft_tmp_v2_, static_cast<size_t>(kMaxBatchSlots) * 48 * 256);
     alloc_t(d_draft_tmp_i2_, static_cast<size_t>(kMaxBatchSlots) * 48 * 256);
-    alloc_t(d_draft_cands_, static_cast<size_t>(kMaxBatchSlots) * 512);
+    // OOV rescore can use up to kDraftCandCap entries; reserve the extra tail so even the
+    // last legacy 512-stride row fits without overwriting a following row.
+    static_assert(kDraftCandAlloc >=
+                      static_cast<size_t>(kMaxBatchSlots - 1) * kDraftCandRowStride + kDraftCandCap,
+                  "d_draft_cands_ must fit W2-64 + OOV candidate count from any row");
+    alloc_t(d_draft_cands_, kDraftCandAlloc);
     alloc_t(d_sample_vals_, static_cast<size_t>(kMaxBatchSlots) * 512);
     // Slot 0 = draft sampler params, Slot 1 = target verifier params (supports decoupled draft_top_p=1.0 in Tree-5!)
     CHONK_CUDA_CHECK(cudaMalloc(&d_draft_sample_params_, 2 * sizeof(Tree5SampleParamsV10)));
     CHONK_CUDA_CHECK(cudaMalloc(&d_draft_conf_, 4 * sizeof(DraftConfOut)));
     CHONK_CUDA_CHECK(cudaHostAlloc(&h_draft_conf_pinned_, sizeof(DraftConfOut), cudaHostAllocDefault));
-    alloc_t(d_draft_rescore_vals_, 512);
+    alloc_t(d_draft_rescore_vals_, kDraftCandCap);
     alloc_t(d_draft_saved_ids_, 6ULL * 512);
     alloc_t(d_draft_saved_probs_, 6ULL * 512);
 
@@ -5192,32 +5169,13 @@ void NemoChonkEngine::update_slot_draft_context(int slot, const int32_t* tokens,
     const int base_t0 = (opts_.draft_vocab_size > 0) ? std::min(band0, opts_.draft_vocab_size) : band0;
     const int lat_end = draft_shortlist_latin_size_;
     const int V = static_cast<int>(vocab_to_draft_pos_.size());
-    int32_t* buf = h_slot_oov_toks_[slot];
-    for (int i = 0; i < n; ++i) {
-        const int32_t tok = tokens[i];
-        if (tok < 0 || tok >= V) continue;
-        const int pos = vocab_to_draft_pos_[tok];
-        if (pos < base_t0) continue; // Already inside fast Tier-0 W2 scan!
-        // Check duplicate in 64-entry ring buffer (~15 ns)
-        bool found = false;
-        for (int j = 0; j < kSlotOovCap; ++j) {
-            if (buf[j] == tok) { found = true; break; }
-        }
-        if (!found) {
-            buf[slot_oov_cursor_[slot]] = tok;
-            slot_oov_cursor_[slot] = (slot_oov_cursor_[slot] + 1) & (kSlotOovCap - 1);
-            slot_oov_dirty_[slot] = true;
-            if (pos < lat_end && lat_end > base_t0) {
-                ++slot_latin_cnt_[slot];
-                if (slot_latin_cnt_[slot] >= 3) slot_use_latin_tier_[slot] = true;
-            } else if (pos >= band0) {
-                // Hysteresis: sporadic Band-1 symbols (arrows/TM/emoji in English prose) stay on DynOOV-64 exact FP8 rescore;
-                // only expand MTP W2 scan to full 262K after >= 3 distinct Band-1 tokens (genuine multilingual generation)!
-                ++slot_band1_cnt_[slot];
-                if (slot_band1_cnt_[slot] >= 3) slot_use_band1_tier_[slot] = true;
-            }
-        }
-    }
+    chonk::update_draft_context_ring(
+        h_slot_oov_toks_[slot], kSlotOovCap, slot_oov_cursor_[slot],
+        tokens, n, V, vocab_to_draft_pos_.data(),
+        base_t0, lat_end, band0,
+        slot_latin_cnt_[slot], slot_use_latin_tier_[slot],
+        slot_band1_cnt_[slot], slot_use_band1_tier_[slot],
+        slot_oov_dirty_[slot]);
 }
 
 void NemoChonkEngine::sync_slot_oov_to_device(int slot, int active_v_scan) {
@@ -5994,7 +5952,7 @@ void NemoChonkEngine::run_linear_on_stream(
     const int pf_thresh = opts_.use_prefill_v8 ? 64 : 16;
     if (M > pf_thresh && s == stream_ && cublas_handle_ != nullptr && w_elems <= kPrefillWMaxElems) {
         // V8/V9 Native QMMA.SF.16832 MXFP8 Dense Prefill (1.84x faster than cuBLAS BF16!)
-        // V9 Fix: Pass T_stride = M_pad into launch_quant_bf16_to_mxfp8_v8 so ANY arbitrary prompt length M >= 64 runs QMMA!
+        // V9 Fix: Pass T_stride = M_pad into launch_quant_bf16_to_mxfp8_v8 so ANY arbitrary prompt length M > 64 runs QMMA!
         const int M_pad = ((M + 15) & ~15);
         const bool can_pad_m = (M_pad <= max_batch_tokens_);
         const bool has_pf_wht16 = (lw.wht16.s_ue4m3_swiz != nullptr);
@@ -6791,6 +6749,7 @@ void NemoChonkEngine::run_gdp(int layer_slot, int seq_slot, const __nv_bfloat16*
             const bool wo_nv4_override = opts_.use_nvfp4_prefill &&
                                          (w.wo.wht16.s_ue4m3_swiz != nullptr || w.wo.nvfp4.w_e2m1 != nullptr) &&
                                          ((w.wo.nv4_pf_group & v107_nv4_pf_mask()) != 0);
+            // run_linear stays on decode/HMMA for M<=64, so fused quantized X is only valid for T>64.
             const bool fuse_wo_mxfp8 = opts_.use_prefill_v8 && !use_fitq_wo && !wo_nv4_override &&
                                        w.wo.dtype == WeightDType::FP8 && T > 64 &&
                                        (M_pad <= max_batch_tokens_) &&
@@ -11876,7 +11835,7 @@ void NemoChonkEngine::emit_draft_head_argmax_on_stream(
     CHONK_CUDA_CHECK(cudaMemsetAsync(d_cs_best_, 0, sizeof(uint64_t), stream_));
 
     // Auto-bypass ASCII+Special shortlist if prompt contains non-ASCII UTF-8 bytes!
-    // 3-Tier FR-Spec W2 head: Tier 0 (32K Hot ASCII+Punct) + DynOOV-64; Tier 1 (49K Western Latin);
+    // 3-Tier FR-Spec W2 head: Tier 0 (32K Hot ASCII+Punct) + DynOOV-512; Tier 1 (49K Western Latin);
     // full 262K W2 when CJK/Cyrillic/Arabic/Emoji appears -> 0.0000 trunk KL!
     const bool draft_usable = (opts_.draft_head != DraftHeadMode::None) &&
                               (allow_shortlist || draft_has_full_vocab());
@@ -11917,7 +11876,7 @@ void NemoChonkEngine::emit_draft_head_argmax_on_stream(
     };
 
     if (draft_usable && opts_.draft_head == DraftHeadMode::W2 && d_draft_w2_w_ != nullptr) {
-        // Wave 7B: Fused W2-g64 + SMEM X + Mod-256 Pass1 (zero d_logits_ traffic!) + DynOOV-64 single-wave FP8 rescore!
+        // Wave 7B: Fused W2-g64 + SMEM X + Mod-256 Pass1 (zero d_logits_ traffic!) + DynOOV-512 single-wave FP8 rescore!
         const int Vd_mtp = mtp_w2_scan_rows(allow_shortlist, slot);
         bf16_to_half_div16_and_gsum64_kernel<<<cfg_.dim / 64, 32, 0, stream_>>>(
             d_h_row, d_fp8_x_h_, d_draft_gsum_, cfg_.dim);
@@ -11983,7 +11942,7 @@ void NemoChonkEngine::emit_draft_head_top2_on_stream(
     int32_t* dst_top1, int32_t* dst_top2, int slot) {
 
     const int V = cfg_.vocab_size;
-    // 3-Tier FR-Spec W2 head + DynOOV-64 exact FP8 rescore!
+    // 3-Tier FR-Spec W2 head + DynOOV-512 exact FP8 rescore!
     const bool draft_usable = (opts_.draft_head != DraftHeadMode::None) &&
                               (allow_shortlist || draft_has_full_vocab());
     const int Vd = trunk_w2_scan_rows(allow_shortlist);
@@ -13289,17 +13248,19 @@ void NemoChonkEngine::emit_draft_head_batch_on_stream(
 }
 
 void NemoChonkEngine::step_mtp_batch(
-    int B, const int* slots, const BatchStepIn* in, BatchStepOut* out) {
+    int B, const int* slots, const BatchStepIn* in, BatchStepOut* out, int k_draft_override) {
 
     if (!mtp_w_.loaded) throw std::runtime_error("MTP weights not loaded");
     if (B < 1 || B > kMaxMtpBatchSlots) throw std::runtime_error("step_mtp_batch requires B in 1..32");
 
-    // V10.4: Single-source-of-truth k_draft + sync_stride shared with main.cpp
+    // V10.4: Single-source-of-truth k_draft + sync_stride shared with main.cpp.
+    // Optional caller override trims verify width to a uniform k across all active slots.
     int max_batch_kv_pos = 0;
     for (int b = 0; b < B; ++b) {
         if (in[b].kv_pos > max_batch_kv_pos) max_batch_kv_pos = in[b].kv_pos;
     }
-    const int k_draft = batch_mtp_k_draft(B, max_batch_kv_pos);
+    const int default_k_draft = batch_mtp_k_draft(B, max_batch_kv_pos);
+    const int k_draft = std::max(1, std::min(3, (k_draft_override > 0) ? k_draft_override : default_k_draft));
     const int V_per = k_draft + 1;
     const int sync_stride = batch_mtp_sync_stride(B, k_draft);
     const int M_ver = B * V_per;
@@ -13314,6 +13275,9 @@ void NemoChonkEngine::step_mtp_batch(
     int32_t h_sync_toks[kMaxBatchSlots] = {}, h_verify_toks[kMaxMtpBatchSlots * 4] = {};
     int32_t h_bias_tok[kMaxMtpBatchSlots];
     float   h_bias_val[kMaxMtpBatchSlots];
+    int32_t h_ext_toks[kMaxMtpBatchSlots * 4] = {};
+    int32_t h_ext_n[kMaxMtpBatchSlots] = {};
+    bool any_ext = false;
     for (int i = 0; i < kMaxMtpBatchSlots; ++i) { h_bias_tok[i] = -1; h_bias_val[i] = 0.0f; }
 
     for (int b = 0; b < B; ++b) {
@@ -13334,6 +13298,11 @@ void NemoChonkEngine::step_mtp_batch(
         for (int k = 0; k < slen; ++k) h_sync_toks[b * sync_stride + k] = in[b].sync_toks[k];
         h_verify_toks[b * 4 + 0] = in[b].next_tok;
         h_verify_toks[b * 4 + 1] = in[b].d0;
+        h_ext_n[b] = std::max(0, in[b].n_draft_override);
+        if (h_ext_n[b] > 0) {
+            any_ext = true;
+            for (int k = 0; k < 4; ++k) h_ext_toks[b * 4 + k] = in[b].draft_override[k];
+        }
         h_bias_tok[b] = in[b].bias_token_id;
         h_bias_val[b] = in[b].bias_value;
         if (!in[b].allow_shortlist) allow_shortlist = false;
@@ -13345,7 +13314,8 @@ void NemoChonkEngine::step_mtp_batch(
     const bool fast_lm = can_use_fast_trunk_lm_head(M_ver, allow_shortlist);
     // V9 Wave A3: any_bias removed from CUDA Graph key! Greedy K=64 unconditionally folds d_batch_bias_tok/val!
     const bool fp8_bias_fold = (w_lm_head_.dtype == WeightDType::FP8);
-    const int key = (allow_shortlist ? 1 : 0) | (k_draft << 1) | (fast_lm ? 16 : 0) | ((sync_stride & 7) << 5) | (need_sample ? 256 : 0);
+    const int key = (allow_shortlist ? 1 : 0) | (k_draft << 1) | (fast_lm ? 16 : 0) | ((sync_stride & 7) << 5) |
+                    (need_sample ? 256 : 0) | (any_ext ? 512 : 0);
 
     auto emit_batch_body = [&](bool extract_top512) {
         // 1. Padded Batched MTP Sync (sync_stride tokens/seq masked by d_batch_sync_len_) -> d0 for slots with n_sync > 0
@@ -13364,6 +13334,10 @@ void NemoChonkEngine::step_mtp_batch(
         batch_mtp_commit_draft_kernel<<<1, 64, 0, stream_>>>(
             d_cs_best_, nullptr, d_batch_sync_len_, d_batch_verify_toks_, B, 1, V, true);
         batch_inc_pos_kernel<<<1, 64, 0, stream_>>>(d_batch_mtp_pos_, d_batch_sync_len_, B, true);
+        if (any_ext) {
+            batch_mtp_apply_external_draft_kernel<<<1, 64, 0, stream_>>>(
+                d_batch_ext_draft_toks_, d_batch_ext_draft_n_, d_batch_verify_toks_, B, 1);
+        }
 
         // 2. Draft d1 .. d_{k_draft-1} across all B sequences simultaneously (M = B per draft step!)
         for (int s = 1; s < k_draft; ++s) {
@@ -13376,6 +13350,10 @@ void NemoChonkEngine::step_mtp_batch(
             emit_draft_head_batch_on_stream(d_mtp_h_out_, B, allow_shortlist);
             batch_mtp_commit_draft_kernel<<<1, 64, 0, stream_>>>(
                 d_cs_best_, nullptr, d_batch_sync_len_, d_batch_verify_toks_, B, s + 1, V, false);
+            if (any_ext) {
+                batch_mtp_apply_external_draft_kernel<<<1, 64, 0, stream_>>>(
+                    d_batch_ext_draft_toks_, d_batch_ext_draft_n_, d_batch_verify_toks_, B, s + 1);
+            }
         }
 
         // 3. Full 40-block Batched Trunk Verify (M = B * V_per -> Zero-Spill TC GEMMs + Sparse/OMMA MoE!)
@@ -13422,37 +13400,47 @@ void NemoChonkEngine::step_mtp_batch(
     CHONK_CUDA_CHECK(cudaMemcpyAsync(d_batch_sync_len_, h_sync_len, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     CHONK_CUDA_CHECK(cudaMemcpyAsync(d_batch_sync_toks_, h_sync_toks, M_sync * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     CHONK_CUDA_CHECK(cudaMemcpyAsync(d_batch_verify_toks_, h_verify_toks, static_cast<size_t>(B) * 4 * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    if (any_ext) {
+        CHONK_CUDA_CHECK(cudaMemcpyAsync(d_batch_ext_draft_toks_, h_ext_toks,
+            static_cast<size_t>(B) * 4 * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        CHONK_CUDA_CHECK(cudaMemcpyAsync(d_batch_ext_draft_n_, h_ext_n,
+            static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    }
     CHONK_CUDA_CHECK(cudaMemcpyAsync(d_batch_bias_tok_, h_bias_tok, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     CHONK_CUDA_CHECK(cudaMemcpyAsync(d_batch_bias_val_, h_bias_val, B * sizeof(float), cudaMemcpyHostToDevice, stream_));
 
     if (!opts_.enable_cuda_graph) {
         emit_batch_body(need_sample);
     } else if (!need_sample) {
-        if (g_batch_mtp3_[B] == nullptr || g_batch_mtp3_key_[B] != key) {
-            if (g_batch_mtp3_[B]) { cudaGraphExecDestroy(g_batch_mtp3_[B]); g_batch_mtp3_[B] = nullptr; }
+        if (g_batch_mtp3_[B][k_draft] == nullptr || g_batch_mtp3_key_[B][k_draft] != key) {
+            if (g_batch_mtp3_[B][k_draft]) {
+                cudaGraphExecDestroy(g_batch_mtp3_[B][k_draft]); g_batch_mtp3_[B][k_draft] = nullptr;
+            }
             CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
             cudaGraph_t graph = nullptr;
             CHONK_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
             emit_batch_body(false);
             CHONK_CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
-            CHONK_CUDA_CHECK(cudaGraphInstantiate(&g_batch_mtp3_[B], graph, nullptr, nullptr, 0));
+            CHONK_CUDA_CHECK(cudaGraphInstantiate(&g_batch_mtp3_[B][k_draft], graph, nullptr, nullptr, 0));
             cudaGraphDestroy(graph);
-            g_batch_mtp3_key_[B] = key;
+            g_batch_mtp3_key_[B][k_draft] = key;
         }
-        CHONK_CUDA_CHECK(cudaGraphLaunch(g_batch_mtp3_[B], stream_));
+        CHONK_CUDA_CHECK(cudaGraphLaunch(g_batch_mtp3_[B][k_draft], stream_));
     } else {
-        if (g_batch_mtp3_sample_[B] == nullptr || g_batch_mtp3_sample_key_[B] != key) {
-            if (g_batch_mtp3_sample_[B]) { cudaGraphExecDestroy(g_batch_mtp3_sample_[B]); g_batch_mtp3_sample_[B] = nullptr; }
+        if (g_batch_mtp3_sample_[B][k_draft] == nullptr || g_batch_mtp3_sample_key_[B][k_draft] != key) {
+            if (g_batch_mtp3_sample_[B][k_draft]) {
+                cudaGraphExecDestroy(g_batch_mtp3_sample_[B][k_draft]); g_batch_mtp3_sample_[B][k_draft] = nullptr;
+            }
             CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
             cudaGraph_t graph = nullptr;
             CHONK_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
             emit_batch_body(true);
             CHONK_CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
-            CHONK_CUDA_CHECK(cudaGraphInstantiate(&g_batch_mtp3_sample_[B], graph, nullptr, nullptr, 0));
+            CHONK_CUDA_CHECK(cudaGraphInstantiate(&g_batch_mtp3_sample_[B][k_draft], graph, nullptr, nullptr, 0));
             cudaGraphDestroy(graph);
-            g_batch_mtp3_sample_key_[B] = key;
+            g_batch_mtp3_sample_key_[B][k_draft] = key;
         }
-        CHONK_CUDA_CHECK(cudaGraphLaunch(g_batch_mtp3_sample_[B], stream_));
+        CHONK_CUDA_CHECK(cudaGraphLaunch(g_batch_mtp3_sample_[B][k_draft], stream_));
     }
 
     int32_t h_out_verify[kMaxMtpBatchSlots * 4] = {}, h_out_target[kMaxBatchSlots] = {};
@@ -16760,6 +16748,7 @@ void NemoChonkEngine::run_profile_breakdown(const std::vector<int32_t>& prompt_i
 
     reset_state();
     int L = static_cast<int>(prompt_ids.size());
+    update_slot_draft_context(0, prompt_ids.data(), L);
     forward_trunk(prompt_ids.data(), L, 0, true, true, false);
     int32_t first_tok = argmax_last_logits();
 
@@ -18865,6 +18854,15 @@ void NemoChonkEngine::prewarm_batch_graphs(int max_b) {
             }
             step_mtp_batch(B, dummy_slots, bin, bout);
             ++warmed_mtp;
+            if (opts_.block_mtp_adaptive && B > 1 && B <= 4) {
+                const int def_k = batch_mtp_k_draft(B, 1);
+                const int max_ak = std::min(batch_mtp_max_k(B), def_k + 1);
+                for (int ak = 1; ak <= max_ak; ++ak) {
+                    if (ak == def_k) continue;
+                    step_mtp_batch(B, dummy_slots, bin, bout, ak);
+                    ++warmed_mtp;
+                }
+            }
         }
     }
     for (int s = 0; s < max_b; ++s) {
