@@ -6,14 +6,14 @@
 //      on T = 10, 64, 512, 1000 (non-multiple of 64), 4096, 16384 with
 //      non-zero initial state S_init & conv_q/k/v (+ FP16 state check!).
 //   2. QTILE=128 K-Striped u8-Rank DSA Indexer + Active Lossless DoSA++
-//      Prefill Page Skip (`launch_dsa_indexer_u8_slab_v11_qt128` /
+//      Prefill Page Skip (`launch_dsa_indexer_u8_slab_v11_qt128`,
 //      SPARK_V11_PF_IDX_QT128=1 + SPARK_V11_PF_IDX_DOSA_SKIP=1)
 //      vs baseline v107 QTILE=64 u8-rank (`launch_dsa_indexer_u8_slab_v107`)
 //      and exact FP32 reference on T = 4096, S = 32768 and T = 4096, S = 131072!
 //
 // Build on Spark GB10 (CUDA 13.0, sm_121a):
-//   nvcc -gencode arch=compute_121a,code=sm_121a -O3 -std=c++17 -Isrc \
-//     -Xcompiler -Wall,-Wextra,-pthread -Xptxas -v \
+//   nvcc -gencode arch=compute_121a,code=sm_121a -O3 -std=c++17 -Isrc
+//     -Xcompiler -Wall,-Wextra,-pthread -Xptxas -v
 //     tests/test_v11_prefill_wave2c.cu -o build/test_v11_prefill_wave2c
 // ============================================================================
 
@@ -221,7 +221,7 @@ bool run_gdp_cluster2_suite(std::mt19937& rng) {
     CHECK_CUDA(cudaEventCreate(&ev1));
 
     bool all_ok = true;
-    const int test_Ts[] = {10, 64, 512, 1000, 4096, 16384};
+    const int test_Ts[] = {10, 25, 64, 512, 1000, 4096, 16384};
     for (int T : test_Ts) {
         const size_t y_elems = static_cast<size_t>(T) * kHHeads * kDV;
         CHECK_CUDA(cudaMemset(d_y_v8, 0, y_elems * sizeof(__nv_bfloat16)));
@@ -299,8 +299,9 @@ bool run_gdp_cluster2_suite(std::mt19937& rng) {
         CHECK_CUDA(cudaEventElapsedTime(&ms_c2, ev0, ev1));
         ms_c2 /= static_cast<float>(iters);
 
-        const bool ok = (ey.max_abs < 2e-3f) && (ey.rel_l2 < 5e-4f) &&
-                        (eS.max_abs < 2e-3f) && (eS.rel_l2 < 5e-4f) &&
+        // 1 BF16 ULP around y ~ 1.0 is 1/128 = 7.8125e-3, so y_max <= 1e-2 while keeping rel_l2 tight!
+        const bool ok = (ey.max_abs <= 1e-2f) && (ey.rel_l2 < 5e-4f) &&
+                        (eS.max_abs < 2e-3f)  && (eS.rel_l2 < 5e-4f) &&
                         (econv == 0.0f);
         printf("  [T=%5d] y_max=%.2e y_rl2=%.2e | S_max=%.2e S_rl2=%.2e | conv=%.1e | v8=%.3fms c2=%.3fms (%.2fx, 32L: %.1f->%.1fms) %s\n",
                T, ey.max_abs, ey.rel_l2, eS.max_abs, eS.rel_l2, econv,
@@ -348,8 +349,8 @@ bool run_gdp_cluster2_suite(std::mt19937& rng) {
         }
         const ErrMetrics ey = compare_bf16(hy_v8, hy_c2);
         const ErrMetrics eS = compare_f32(fS_v8, fS_c2);
-        const bool ok = (ey.max_abs < 2e-3f) && (ey.rel_l2 < 5e-4f) &&
-                        (eS.max_abs < 2e-3f) && (eS.rel_l2 < 5e-4f);
+        const bool ok = (ey.max_abs <= 1e-2f) && (ey.rel_l2 < 5e-4f) &&
+                        (eS.max_abs < 2e-3f)  && (eS.rel_l2 < 5e-4f);
         printf("  [T=%5d FP16-State] y_max=%.2e y_rl2=%.2e | S16_max=%.2e S16_rl2=%.2e %s\n",
                T, ey.max_abs, ey.rel_l2, eS.max_abs, eS.rel_l2, ok ? "PASS" : "FAIL");
         all_ok &= ok;
