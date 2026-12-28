@@ -1312,11 +1312,36 @@ static inline int v11_fitq_eff_max_m(int fitq_max_m) {
     return v11_fitq_m16_single_read_enabled() ? fitq_max_m : std::min(fitq_max_m, 12);
 }
 
+static inline int v11_fitq_dense_3instp_max_m() {
+    static const int cap = []() {
+        const char* e = std::getenv("SPARK_V11_FITQ_DENSE_3INSTP_MAX_M");
+        if (e != nullptr && e[0] != '\0') return std::max(0, std::atoi(e));
+        return 5;
+    }();
+    return cap;
+}
+
+static inline int v11_fitq_w2_3instp_max_m() {
+    static const int cap = []() {
+        const char* e = std::getenv("SPARK_V11_FITQ_W2_3INSTP_MAX_M");
+        if (e != nullptr && e[0] != '\0') return std::max(0, std::atoi(e));
+        return 5;
+    }();
+    return cap;
+}
+
 static inline int v11_fitq_dense_eff_max_m(const LinearWeight& lw, int fitq_max_m) {
     const int base = v11_fitq_eff_max_m(fitq_max_m);
-    if (v11_fitq_m16_single_read_enabled() &&
-        lw.fitq_dense.codec == static_cast<uint8_t>(spark_v11::fitq_eora::V11TrellisCodec::CODEC_3INSTP_F16)) {
-        return std::min(base, 8);
+    if (lw.fitq_dense.codec == static_cast<uint8_t>(spark_v11::fitq_eora::V11TrellisCodec::CODEC_3INSTP_F16)) {
+        return std::min(base, v11_fitq_dense_3instp_max_m());
+    }
+    return base;
+}
+
+static inline int v11_fitq_w2_eff_max_m(const LinearWeight& lw, int fitq_max_m) {
+    const int base = v11_fitq_eff_max_m(fitq_max_m);
+    if (lw.fitq_w2_colsp.codec == static_cast<uint8_t>(spark_v11::fitq_eora::V11TrellisCodec::CODEC_3INSTP_F16)) {
+        return std::min(base, v11_fitq_w2_3instp_max_m());
     }
     return base;
 }
@@ -4026,8 +4051,8 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
                                 (fitq_w1_layers.count(b.ckpt_layer_idx) > 0);
         const bool skip_dn_perm = is_qtip_layer || (fitq_w1_layers.count(b.ckpt_layer_idx) > 0) ||
                                   (fitq_w2_layers.count(b.ckpt_layer_idx) > 0);
-        const bool skip_sh_w2_col = (fitq_shared_w2_layers.count(b.ckpt_layer_idx) > 0);
-        const bool skip_dn_w2_col = (fitq_dense_w2_layers.count(b.ckpt_layer_idx) > 0);
+        const bool skip_sh_w2_col = (!opts_.keep_mxfp4_prefill) && (fitq_shared_w2_layers.count(b.ckpt_layer_idx) > 0);
+        const bool skip_dn_w2_col = (!opts_.keep_mxfp4_prefill) && (fitq_dense_w2_layers.count(b.ckpt_layer_idx) > 0);
         switch (b.kind) {
             case BlockKind::GDP:
                 load_gdp_weights(st, b.ckpt_layer_idx, gdp_w_[b.gdp_slot]);
@@ -6545,7 +6570,7 @@ void NemoChonkEngine::run_linear_on_stream(
         const bool native_missing = (lw.w_fp8 == nullptr && lw.wht16.w_e2m1 == nullptr &&
                                      lw.w_bf16 == nullptr && lw.dense_w2_col_fp8.w_col_e4m3 == nullptr &&
                                      lw.dense_w2_col_nvfp4.w_col_e2m1 == nullptr);
-        if (M <= v11_fitq_eff_max_m(opts_.fitq_max_m) || native_missing) {
+        if (M <= v11_fitq_w2_eff_max_m(lw, opts_.fitq_max_m) || native_missing) {
             const int sidx = (s == stream_) ? 0 : 1;
             const auto rate  = static_cast<spark_v11::fitq_eora::V11TrellisRate>(lw.fitq_w2_colsp.rate);
             const auto codec = static_cast<spark_v11::fitq_eora::V11TrellisCodec>(lw.fitq_w2_colsp.codec);
@@ -6868,7 +6893,7 @@ void NemoChonkEngine::run_ffn_pair(
         const bool w2_native_missing = (w2.w_fp8 == nullptr && w2.wht16.w_e2m1 == nullptr && w2.w_bf16 == nullptr &&
                                         w2.dense_w2_col_fp8.w_col_e4m3 == nullptr && w2.dense_w2_col_nvfp4.w_col_e2m1 == nullptr);
         const bool use_fitq_w1 = w1.fitq_dense.loaded && (M <= v11_fitq_dense_eff_max_m(w1, opts_.fitq_max_m) || w1_native_missing);
-        const bool use_fitq_w2 = w2.fitq_w2_colsp.loaded && (M <= v11_fitq_eff_max_m(opts_.fitq_max_m) || w2_native_missing);
+        const bool use_fitq_w2 = w2.fitq_w2_colsp.loaded && (M <= v11_fitq_w2_eff_max_m(w2, opts_.fitq_max_m) || w2_native_missing);
         if (use_fitq_w1 || use_fitq_w2) {
             if (use_fitq_w1) {
                 run_linear(w1, X, mid, M, true);
@@ -10946,7 +10971,7 @@ void NemoChonkEngine::run_trunk_body_on_stream(
         can_skip_bf16_out = false;
         if (!can_wr_wht16_nv4 || save_gdp_verify_ckpts) return false;
         if (!ngw.wqkv_gate.is_wht16() || ngw.wqkv_gate.wht16.s_ue4m3_swiz == nullptr) return false;
-        if (ngw.wqkv_gate.fitq_dense.loaded && T <= opts_.fitq_max_m) return false;
+        if (ngw.wqkv_gate.fitq_dense.loaded && T <= v11_fitq_dense_eff_max_m(ngw.wqkv_gate, opts_.fitq_max_m)) return false;
         if (ngw.wqkv_gate.in_dim != cfg_.dim) return false;
         auto* nv4 = static_cast<CublasLtNvfp4Context*>(nvfp4_prefill_ctx_);
         if (!nv4->can_run(std::min(T, 4096), ngw.wqkv_gate.out_dim, ngw.wqkv_gate.in_dim)) return false;
@@ -10960,7 +10985,7 @@ void NemoChonkEngine::run_trunk_body_on_stream(
     };
     auto can_emit_wr_sh_nv4 = [&](const ShortcutMoeWeights& mw) -> bool {
         if (!can_wr_wht16_nv4 || tap) return false;
-        if (mw.shared_w1.fitq_dense.loaded && T <= opts_.fitq_max_m) return false;
+        if (mw.shared_w1.fitq_dense.loaded && T <= v11_fitq_dense_eff_max_m(mw.shared_w1, opts_.fitq_max_m)) return false;
         if ((mw.fitq_w1.loaded && mw.exp_w1_slab == nullptr) ||
             (mw.fitq_w2.loaded && !mw.has_w2_col) ||
             (mw.qtip_eora.loaded && mw.exp_w1_slab == nullptr)) return false;
@@ -10973,7 +10998,7 @@ void NemoChonkEngine::run_trunk_body_on_stream(
     };
     auto can_emit_wr_dense_nv4 = [&](const DenseFfnWeights& ndf) -> bool {
         if (!can_wr_wht16_nv4 || tap) return false;
-        if (ndf.w1.fitq_dense.loaded && T <= opts_.fitq_max_m) return false;
+        if (ndf.w1.fitq_dense.loaded && T <= v11_fitq_dense_eff_max_m(ndf.w1, opts_.fitq_max_m)) return false;
         const bool w1_nv4_ov = (ndf.w1.dtype == WeightDType::FP8) &&
                                ((ndf.w1.nv4_pf_group & v107_nv4_pf_mask()) != 0);
         if (!(ndf.w1.is_wht16() || w1_nv4_ov) || ndf.w1.wht16.s_ue4m3_swiz == nullptr) return false;
