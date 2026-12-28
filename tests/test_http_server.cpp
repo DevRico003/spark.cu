@@ -316,10 +316,12 @@ int main(int argc, char** argv) {
             std::atomic<bool> has_schema{false};
             std::atomic<bool> city_only{false};
             std::vector<int32_t> expected_prefix;
+            std::vector<int32_t> completion;
+            std::atomic<bool> emit_completion{false};
             std::atomic<bool> prefix_matches{false};
             std::atomic<bool> prefix_enabled{false};
             uint64_t waiting_count() const override { return 0; }
-            void submit_and_stream_request(const GenerationRequest& req, const TokenEmitFn&,
+            void submit_and_stream_request(const GenerationRequest& req, const TokenEmitFn& emit,
                                            GenerationStats& stats) override {
                 ++calls;
                 const auto& prefix = req.sampling.tool_prefix;
@@ -335,11 +337,23 @@ int main(int argc, char** argv) {
                 stats.tool_key_resamples = 3;
                 stats.tool_full_scans = 1;
                 stats.tool_envelope_changes = 2;
+                if (!emit_completion) return;
+                for (int32_t id : completion) {
+                    if (!emit(id)) break;
+                    if (++stats.completion_tokens == req.sampling.max_tokens) {
+                        stats.finish_reason = "length";
+                        break;
+                    }
+                }
             }
         } scheduler;
         scheduler.expected_prefix = {tok.special().tool_calls};
         tok.encode_into("get_weather", scheduler.expected_prefix);
         scheduler.expected_prefix.push_back(tok.special().args);
+        scheduler.completion = scheduler.expected_prefix;
+        tok.encode_into("{", scheduler.completion);
+        const auto partial = scheduler.completion.size();
+        tok.encode_into(R"("city":"Lisbon"})", scheduler.completion);
         HttpServer guarded(cfg, tok, scheduler);
         int target = guarded.start(&err);
         CHECK(target > 0);
@@ -425,6 +439,26 @@ int main(int argc, char** argv) {
         CHECK(!scheduler.has_schema);
         CHECK(!scheduler.unique_only && !scheduler.closed_keys);
         CHECK(scheduler.calls == 9);
+        scheduler.emit_completion = true;
+        const auto name_only = scheduler.expected_prefix.size() - 1;
+        const auto legacy_call = schema_tool + schema_options + named;
+        for (bool streaming : {false, true}) {
+            auto call = [&](const std::string& opts, size_t limit) {
+                return chat(target, opts + (streaming ? R"("stream":true,)" : "") +
+                            R"("max_tokens":)" + std::to_string(limit) + ",");
+            };
+            const auto incomplete = call(guarded_call, partial);
+            CHECK(incomplete.find(R"("finish_reason":"length")") != std::string::npos);
+            CHECK(incomplete.find(R"("arguments":"{")") != std::string::npos);
+            const auto missing = call(guarded_call, name_only);
+            CHECK(missing.find(R"("finish_reason":"length")") != std::string::npos);
+            CHECK(missing.find(R"("tool_calls":)") == std::string::npos);
+            const auto complete = call(guarded_call, scheduler.completion.size() + 1);
+            CHECK(complete.find(R"("finish_reason":"tool_calls")") != std::string::npos);
+            const auto legacy = call(legacy_call, name_only);
+            CHECK(legacy.find(R"("finish_reason":"tool_calls")") != std::string::npos);
+            CHECK(legacy.find(R"("arguments":"{}")") != std::string::npos);
+        }
         guarded.stop();
         std::printf("[PASS] Tool key validation and opt-in usage statistics\n");
     }

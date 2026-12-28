@@ -1705,6 +1705,7 @@ public:
             };
 
             const int T_full = static_cast<int>(eff_ids.size());
+            res.prompt_tokens = T_full;
             if (T_full <= 0 || T_full >= eng_.options().max_seq_len) {
                 res.ok = false; res.error = "Prompt length out of bounds"; return res;
             }
@@ -1932,7 +1933,6 @@ public:
             auto t1 = std::chrono::steady_clock::now();
             res.first_token = first_tok;
             res.cached_prefix_tokens = initial_cached_prefix;
-            res.prompt_tokens = T_full;
             res.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             res.ok = true;
         } catch (const std::exception& e) {
@@ -4180,6 +4180,7 @@ int main(int argc, char** argv) {
             scfg.serialize_generation = (max_batch <= 1);
 
             chonk::SchedulerConfig sched_cfg;
+            sched_cfg.max_seq_len = eng.options().max_seq_len;
             sched_cfg.max_batch = std::max(1, std::min(max_batch, chonk::NemoChonkEngine::kMaxBatchSlots));
             {
                 const auto kv_check = chonk::check_kv_headroom(

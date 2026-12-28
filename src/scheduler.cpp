@@ -590,6 +590,11 @@ void ContinuousBatchScheduler::scheduler_loop() {
         slot.desc.prompt_tokens = p_len;
         slot.desc.generated_tokens = 0;
         slot.desc.sampling = slot.state->req.sampling;
+        // HTTP admission counts image placeholders. A later KV overrun would fail the entire batch.
+        const bool context_full = cfg_.max_seq_len > 0 && p_len >= cfg_.max_seq_len;
+        if (cfg_.max_seq_len > 0 && !context_full) {
+            slot.desc.sampling.max_tokens = std::min(slot.desc.sampling.max_tokens, cfg_.max_seq_len - p_len);
+        }
         slot.desc.think_end_token_id = think_end_id;
         slot.use_think_guard = cfg_.enable_think_guard && slot.state->req.enable_think_guard;
         slot.decode_start_us = now_steady_us();
@@ -604,7 +609,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
                 ThinkGuardConfig tg_cfg = ThinkGuardState::make_config(
                     slot.state->req.sampling.thinking_budget,
                     slot.state->req.sampling.reasoning_effort,
-                    slot.state->req.sampling.max_tokens,
+                    slot.desc.sampling.max_tokens,
                     cfg_.special_ids.think,
                     cfg_.special_ids.think_end,
                     cfg_.special_ids.tool_calls,
@@ -619,14 +624,15 @@ void ContinuousBatchScheduler::scheduler_loop() {
         // Fast single-lock path: coalesce prompt stats + first_token emission into ONE lock when not using on_token!
         auto& sst = slot.state;
         const bool alive = sst->client_alive.load(std::memory_order_acquire);
-        if (!alive || (first_token == eos_id && !slot.desc.sampling.ignore_eos)) {
+        if (!alive || context_full || (first_token == eos_id && !slot.desc.sampling.ignore_eos)) {
             {
                 std::lock_guard<std::mutex> lk(sst->mu);
                 sst->stats.prompt_tokens = p_len;
                 sst->stats.cached_prefix_tokens = std::max<int32_t>(0, cached_prefix);
                 sst->stats.prefill_ms = prefill_ms;
             }
-            finish_slot(slot, "stop", !alive);
+            if (alive && context_full) fail_slot(slot, "Prompt length out of bounds");
+            else finish_slot(slot, "stop", !alive);
             return;
         }
 

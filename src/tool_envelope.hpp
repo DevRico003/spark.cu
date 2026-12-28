@@ -23,9 +23,11 @@ class ToolEnvelope {
             if (token == ids.think) thinking_ = true;
         }
         if (thinking_) {
-            if (token == ids.think_end) {
+            if (token == ids.think_end || token == ids.eos) {
                 thinking_ = false;
-                return token;
+                // End reasoning without terminating the required call.
+                changed_ += token != ids.think_end;
+                return ids.think_end;
             }
             if (token != ids.tool_calls) return token;
             thinking_ = false;

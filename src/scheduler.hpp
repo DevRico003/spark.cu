@@ -167,6 +167,7 @@ struct SchedulerConfig {
     int32_t burst_coalesce_probe_us = 1200; // initial probe from cold idle (catches 2nd arrival of concurrent burst)
     int32_t burst_coalesce_gap_us   = 1500; // quiet-gap sliding debounce once >= 2 waiting or recent multi-batch
     int32_t burst_coalesce_max_us   = 8000; // hard ceiling on total coalescing wait per wave
+    int32_t max_seq_len = 0; // Backend context including expanded images. Zero leaves the limit to the backend.
 };
 
 struct ScheduledRequest {

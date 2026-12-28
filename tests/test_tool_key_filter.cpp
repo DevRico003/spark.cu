@@ -149,6 +149,27 @@ static void single_call() {
     envelope.start(token, ids, {}, false);
     CHECK(token == 3123);
     CHECK(!envelope.apply(token, ids, true, changes) && token == 3123);
+    for (bool preopened : {false, true}) {
+        changes = 0;
+        token = preopened ? ids.eos : ids.think;
+        envelope.start(token, ids, prefix, preopened);
+        if (!preopened) {
+            CHECK(token == ids.think);
+            token = ids.eos;
+            CHECK(envelope.apply(token, ids, false, changes));
+        }
+        CHECK(token == ids.think_end);
+        for (auto part : *prefix) {
+            token = part;
+            CHECK(!envelope.apply(token, ids, false, changes));
+        }
+        CHECK(changes == 1);
+        token = ids.eos;
+        CHECK(!envelope.apply(token, ids, true, changes) && token == ids.eos);
+    }
+    token = ids.eos;
+    envelope.start(token, ids, {}, true);
+    CHECK(token == ids.eos);
 }
 
 int main() {

@@ -213,6 +213,11 @@ public:
         remaining_seen_.push_back(d.remaining_think_tokens);
         BatchStepOutput o;
         o.slot_id = d.slot_id;
+        // A cancelled reader can return before the scheduler records its final guard state.
+        if (d.last_token == 35) {
+            o.token_id = 2;
+            return {o};
+        }
         o.token_id = next_base_++;
         o.num_extra_tokens = 10;
         for (int i = 0; i < 10; ++i) o.extra_tokens[i] = next_base_++;
@@ -369,6 +374,70 @@ int main(int argc, char** argv) {
         CHECK(st.prompt_tokens == want);
     }
     std::printf("[PASS] Decode position follows the expanded length of image prompts\n");
+
+    // Image expansion reduces the remaining context of this request alone.
+    {
+        struct LimitedBackend : MockBatchBackend {
+            using MockBatchBackend::MockBatchBackend;
+            int32_t limit = 0;
+            std::vector<BatchStepOutput> step_batch(const std::vector<SlotDescriptor>& slots) override {
+                for (const auto& slot : slots) {
+                    if (slot.kv_pos >= limit || slot.prompt_tokens + slot.sampling.max_tokens > limit)
+                        throw std::runtime_error("Context overrun");
+                }
+                return MockBatchBackend::step_batch(slots);
+            }
+        } backend(2, 0);
+        backend.set_plan_for_seed(1, {2000, 2001, 2002, 2003, 2});
+        ScheduledRequest image;
+        image.prompt_ids = {1, 3, 10, 13, 1001, 4};
+        image.images.resize(1);
+        image.sampling.seed = 1;
+        image.sampling.max_tokens = 16;
+        const auto expanded = static_cast<int32_t>(image.prompt_ids.size() + MockBatchBackend::kImageExtraTokens);
+        SchedulerConfig cfg;
+        cfg.max_seq_len = backend.limit = expanded + 3;
+        ContinuousBatchScheduler sched(backend, cfg);
+        sched.start();
+
+        auto peer = image;
+        peer.images.clear();
+        auto concurrent = image;
+        std::shared_ptr<RequestHandle> sibling;
+        concurrent.on_token = [&](int32_t) {
+            if (!sibling) sibling = sched.submit(std::move(peer));
+            return true;
+        };
+        const auto capped = sched.submit(std::move(concurrent))->wait();
+        CHECK(sibling);
+        const auto ok = sibling->wait();
+        CHECK(backend.peak_batch() == 2);
+        CHECK(capped.prompt_tokens == expanded && capped.completion_tokens == 3);
+        CHECK(capped.finish_reason == "length" && capped.error.empty());
+        CHECK(ok.finish_reason == "stop" && ok.error.empty() && ok.completion_tokens == 4);
+
+        // The prefill token itself counts toward the limit, including on a warm prefix.
+        for (const int32_t remaining : {1, 0, -1}) {
+            auto req = image;
+            req.prompt_ids.resize(image.prompt_ids.size() + (3 - remaining), 1002);
+            GenerationStats stats;
+            int emitted = 0;
+            sched.submit_and_stream(std::move(req), [&](int32_t) { ++emitted; return true; }, stats);
+            CHECK(stats.prompt_tokens == cfg.max_seq_len - remaining && stats.cached_prefix_tokens > 0);
+            CHECK(stats.completion_tokens == emitted);
+            if (remaining > 0) {
+                CHECK(emitted == 1 && stats.finish_reason == "length" && stats.error.empty());
+            } else {
+                CHECK(emitted == 0 && stats.finish_reason == "error" && !stats.error.empty());
+            }
+        }
+        image.sampling.max_tokens = 2;
+        const auto short_request = sched.submit(std::move(image))->wait();
+        CHECK(short_request.completion_tokens == 2 && short_request.finish_reason == "length");
+        sched.stop();
+        CHECK(backend.free_calls() == 6 && backend.active_in_backend() == 0);
+        std::puts("[PASS] Expanded image prompts respect per-slot context and preserve peer requests");
+    }
 
     // 2. Interleaved admission & completion: 8 queued requests (mix of short & long) on MAX_BATCH=4
     {
@@ -656,7 +725,6 @@ int main(int argc, char** argv) {
         GenerationStats st;
         sched.submit_and_stream(std::move(req), [&](int32_t tok) {
             out.push_back(tok);
-            if (tok == 35) return false; // stop right after forced [/THINK]
             return true;
         }, st);
         sched.stop();
@@ -693,10 +761,10 @@ int main(int argc, char** argv) {
             GenerationStats st1;
             sched1.submit_and_stream(std::move(req1), [&](int32_t tok) {
                 out1.push_back(tok);
-                if (tok == 35) return false;
                 return true;
             }, st1);
             sched1.stop();
+            CHECK(st1.think_guard_closed);
             CHECK(out1.size() == 3);
             CHECK(out1[0] == 34);
             CHECK(out1[1] == 5000);

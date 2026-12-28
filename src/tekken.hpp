@@ -225,7 +225,7 @@ public:
     void finish(const EventCallback& cb);
 
     // Non-streaming convenience parser over a full token ID vector.
-    ParsedAssistantOutput parse_all(const std::vector<int32_t>& ids);
+    ParsedAssistantOutput parse_all(const std::vector<int32_t>& ids, bool truncated = false);
 
     bool in_reasoning() const { return parser_.in_reasoning(); }
     bool in_tool_call() const { return parser_.in_tool_call(); }

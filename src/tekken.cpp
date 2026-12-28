@@ -1855,13 +1855,14 @@ void ToolCallStreamParser::finish(const EventCallback& cb) {
     parser_.finish(forward);
 }
 
-ParsedAssistantOutput ToolCallStreamParser::parse_all(const std::vector<int32_t>& ids) {
+ParsedAssistantOutput ToolCallStreamParser::parse_all(const std::vector<int32_t>& ids, bool truncated) {
     reset();
     for (int32_t id : ids) {
         if (id == tokenizer_.special().eos) break;
         feed_token(id, nullptr);
     }
-    finish(nullptr);
+    // Finalizing a bare function name would invent empty arguments.
+    if (!truncated) finish(nullptr);
     ParsedAssistantOutput out;
     out.reasoning = reasoning_;
     out.content = content_;

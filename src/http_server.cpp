@@ -1666,6 +1666,10 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     GenerationStats stats;
     stats.prompt_tokens = prompt_toks;
 
+    auto truncated_call = [&] {
+        return req.sampling.tool_prefix && stats.finish_reason == "length";
+    };
+
     if (!req.stream) {
         std::vector<int32_t> generated_ids;
         generated_ids.reserve(static_cast<size_t>(std::max(16, req.sampling.max_tokens)));
@@ -1681,8 +1685,9 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
             return;
         }
 
-        ParsedAssistantOutput parsed = tokenizer_.parse_assistant_output(generated_ids);
-        std::string finish_reason = !parsed.tool_calls.empty() ? "tool_calls" : stats.finish_reason;
+        const bool truncated = truncated_call();
+        auto parsed = ToolCallStreamParser(tokenizer_).parse_all(generated_ids, truncated);
+        std::string finish_reason = !truncated && !parsed.tool_calls.empty() ? "tool_calls" : stats.finish_reason;
 
         std::string resp;
         resp.reserve(512 + parsed.content.size() + parsed.reasoning.size());
@@ -1780,10 +1785,11 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         return;
     }
 
-    parser.finish(emit_event);
+    const bool truncated = truncated_call();
+    if (!truncated) parser.finish(emit_event);
 
     if (client_ok) {
-        std::string finish_reason = parser.has_tool_calls() ? "tool_calls" : stats.finish_reason;
+        std::string finish_reason = !truncated && parser.has_tool_calls() ? "tool_calls" : stats.finish_reason;
         // 1. Final choice chunk with finish_reason
         std::string finish_chunk = chunk_prefix + "{},\"finish_reason\":" + json_quote(finish_reason) + "}]}";
         client_ok = send_sse_data(fd, finish_chunk);

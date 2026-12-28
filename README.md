@@ -40,6 +40,14 @@ then constrains the response to the selected tool's token sequence
 and ends it after one complete argument object. This option requires
 EOS handling. The usage field `tool_envelope_changes` counts changes to
 the call prefix and end marker separately from argument replacements.
+If the model emits EOS while reasoning, the server ends that block
+and starts the requested call. If generation runs out of tokens,
+both streaming and buffered responses retain `finish_reason=length`.
+A bare function name supplies no arguments. Discard partial calls.
+
+The scheduler counts actual image tokens after vision encoding and
+limits each request to its remaining context. A prompt that fills the
+context fails before the first output token. Other slots can continue.
 
 The scheduler checks the proposed tokens before emitting them. On a
 veto the sampler masks invalid continuations in the same 512 target
