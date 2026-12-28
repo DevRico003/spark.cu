@@ -55,11 +55,13 @@ struct GenerationStats {
     double prefill_ms            = 0.0;
     double decode_ms             = 0.0;
     // Wall-clock timings measured by HttpServer around dispatch (ms).
+    // -1.0 means "not measured"; >= 0.0 is an observation (including 0.0), so
+    // Prometheus histograms can record measured-zero latencies instead of dropping them.
     // ttft_ms: dispatch start -> first emitted token (queue + prefill included).
     // e2e_ms: dispatch start -> dispatch return. queue_ms: scheduler enqueue -> admission (scheduler only).
-    double ttft_ms              = 0.0;
-    double e2e_ms               = 0.0;
-    double queue_ms             = 0.0;
+    double ttft_ms              = -1.0;
+    double e2e_ms               = -1.0;
+    double queue_ms             = -1.0;
     std::string finish_reason    = "stop"; // "stop", "length", "tool_calls", "error"
     std::string error;                     // non-empty => generation failed before/while producing tokens
     int32_t cached_prefix_tokens = 0;
@@ -162,6 +164,7 @@ struct HttpServerConfig {
     std::string host = "0.0.0.0";
     int port = 8000;
     std::string model_id = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+    std::string metrics_namespace = "spark_cu";
     int32_t max_model_len = 1048576;
     // Serialize calls into GenerateFn with a mutex (safe for single-stream GPU engine).
     // Ignored (non-blocking concurrent) when a ContinuousBatchScheduler is attached.

@@ -275,7 +275,10 @@ int main(int argc, char** argv) {
         CHECK(r_prom.find("spark_cu_prompt_seconds_total 0.02") != std::string::npos);
         CHECK(r_prom.find("spark_cu_generation_seconds_total 0.08") != std::string::npos);
         CHECK(r_prom.find("vllm:time_to_first_token_seconds_bucket{le=\"+Inf\",model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
+        CHECK(r_prom.find("vllm:time_to_first_token_seconds_count{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
         CHECK(r_prom.find("vllm:e2e_request_latency_seconds_count{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
+        CHECK(r_prom.find("vllm:request_prefill_time_seconds_count{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
+        CHECK(r_prom.find("vllm:request_decode_time_seconds_count{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
         CHECK(r_prom.find("vllm:request_prompt_tokens_count{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
         CHECK(r_prom.find("vllm:request_generation_tokens_count{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
         CHECK(r_prom.find("spark_cu_scheduler_active_slots 0") != std::string::npos);
@@ -671,6 +674,94 @@ int main(int argc, char** argv) {
 
         srv3.stop();
         std::printf("[PASS] OpenAI stop sequences & case-insensitive model validation\n");
+    }
+
+    // 14. Zero-duration observations are counted in histograms, and Prometheus
+    //     label values (model_name) are escaped.
+    {
+        HttpServerConfig scfg;
+        scfg.host = "127.0.0.1";
+        scfg.port = 0;
+        scfg.model_id = "a\"b\\c\nd";
+        const std::string escaped_model = "a\\\"b\\\\c\\nd";
+
+        auto zero_gen = [&](const GenerationRequest& req,
+                            const TokenEmitFn& emit_token,
+                            GenerationStats& st) {
+            st.prompt_tokens = static_cast<int32_t>(req.prompt_ids.size());
+            st.completion_tokens = 1;
+            st.prefill_ms = 0.0;
+            st.decode_ms = 0.0;
+            st.finish_reason = "stop";
+            emit_token(tok.special().eos);
+        };
+        HttpServer srv4(scfg, tok, zero_gen);
+        int port4 = srv4.start(&err);
+        CHECK(port4 > 0);
+
+        {
+            auto r = raw_http_call(port4, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            CHECK(r.find("200 OK") != std::string::npos);
+            CHECK(r.find("vllm:kv_cache_usage_perc{model_name=\"" + escaped_model + "\"} 0") != std::string::npos);
+        }
+
+        {
+            const std::string body = "{\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+            std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                              "Content-Type: application/json\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\n\r\n" + body;
+            auto r = raw_http_call(port4, req);
+            CHECK(r.find("200 OK") != std::string::npos);
+        }
+
+        {
+            auto r = raw_http_call(port4, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            CHECK(r.find("vllm:request_prefill_time_seconds_count{model_name=\"" + escaped_model + "\"} 1") != std::string::npos);
+            CHECK(r.find("vllm:request_decode_time_seconds_count{model_name=\"" + escaped_model + "\"} 1") != std::string::npos);
+            CHECK(r.find("vllm:e2e_request_latency_seconds_count{model_name=\"" + escaped_model + "\"} 1") != std::string::npos);
+            CHECK(r.find("vllm:time_to_first_token_seconds_count{model_name=\"" + escaped_model + "\"} 1") != std::string::npos);
+            CHECK(r.find("vllm:request_queue_time_seconds_count{model_name=\"" + escaped_model + "\"} 0") != std::string::npos);
+        }
+
+        srv4.stop();
+        std::printf("[PASS] measured-zero histogram observations & escaped Prometheus labels\n");
+    }
+
+    // 15. Configurable metrics_namespace replaces spark_cu_ prefix while keeping vllm: metrics
+    {
+        HttpServerConfig ncfg;
+        ncfg.host = "127.0.0.1";
+        ncfg.port = 0;
+        ncfg.metrics_namespace = "custom_ns_";
+        auto noop_gen = [&](const GenerationRequest&, const TokenEmitFn&, GenerationStats&) {};
+        HttpServer srv5(ncfg, tok, noop_gen);
+        int port5 = srv5.start(&err);
+        CHECK(port5 > 0);
+        auto r = raw_http_call(port5, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(r.find("200 OK") != std::string::npos);
+        CHECK(r.find("custom_ns_requests_total 0") != std::string::npos);
+        CHECK(r.find("custom_ns_scheduler_active_slots 0") != std::string::npos);
+        CHECK(r.find("spark_cu_requests_total") == std::string::npos);
+        CHECK(r.find("vllm:request_success") != std::string::npos);
+        srv5.stop();
+
+        // Invalid characters sanitized; leading digit falls back to spark_cu
+        for (const auto& [raw, expected_metric] : std::vector<std::pair<std::string, std::string>>{
+                 {"my-engine.", "my_engine_requests_total 0"},
+                 {"1engine", "spark_cu_requests_total 0"},
+             }) {
+            HttpServerConfig c;
+            c.host = "127.0.0.1";
+            c.port = 0;
+            c.metrics_namespace = raw;
+            HttpServer s(c, tok, noop_gen);
+            int p = s.start(&err);
+            CHECK(p > 0);
+            auto resp = raw_http_call(p, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            CHECK(resp.find(expected_metric) != std::string::npos);
+            s.stop();
+        }
+        std::printf("[PASS] configurable metrics_namespace\n");
     }
 
     std::printf("ALL HTTP/SSE SERVER TESTS PASSED!\n");

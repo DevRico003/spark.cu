@@ -882,7 +882,7 @@ int main(int argc, char** argv) {
         sched.submit_and_stream(std::move(req), [](int32_t) { return true; }, st);
         sched.stop();
         CHECK(st.prefill_ms >= 49.0);
-        CHECK(st.queue_ms < 25.0);
+        CHECK(st.queue_ms >= 0.0 && st.queue_ms < 25.0);
         std::printf("[PASS] queue_ms excludes prefill time (queue_ms=%.2f < prefill_ms=%.2f)\n",
                     st.queue_ms, st.prefill_ms);
     }

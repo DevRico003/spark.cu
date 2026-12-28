@@ -94,6 +94,21 @@ std::string json_quote(std::string_view s) {
     return out;
 }
 
+// Prometheus text exposition escapes \, " and newline inside label values.
+std::string prom_escape_label(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        switch (c) {
+            case '\\': out += "\\\\"; break;
+            case '"':  out += "\\\""; break;
+            case '\n': out += "\\n"; break;
+            default:   out.push_back(c); break;
+        }
+    }
+    return out;
+}
+
 void serialize_json_value(const json::Value& v, std::string& out) {
     switch (v.type) {
         case json::Type::Null:
@@ -704,7 +719,7 @@ void HttpServer::dispatch_generation(const GenerationRequest& req,
     // assigning ttft/e2e inside the emit wrapper would be lost on that path.
     const auto t0 = std::chrono::steady_clock::now();
     bool first_token = true;
-    double ttft_ms = 0.0;
+    double ttft_ms = -1.0;
     TokenEmitFn timed_emit = [&](int32_t id) -> bool {
         if (first_token) {
             first_token = false;
@@ -780,8 +795,9 @@ void HttpServer::record_metrics(const GenerationStats& st, const std::string& re
                  "mtp_accepted=%d/%d%s\n",
                  request_id.empty() ? "-" : request_id.c_str(),
                  finish_reason, prompt, completion, cached,
-                 st.prefill_ms, st.decode_ms, st.ttft_ms,
-                 st.e2e_ms, st.queue_ms, st.mtp_accepted, st.mtp_proposed,
+                 std::max(0.0, st.prefill_ms), std::max(0.0, st.decode_ms),
+                 std::max(0.0, st.ttft_ms), std::max(0.0, st.e2e_ms), std::max(0.0, st.queue_ms),
+                 st.mtp_accepted, st.mtp_proposed,
                  st.error.empty() ? "" : " error");
     std::lock_guard<std::mutex> lk(metrics_mutex_);
     total_requests_ += 1;
@@ -795,18 +811,23 @@ void HttpServer::record_metrics(const GenerationStats& st, const std::string& re
     completed_tokens_.total_completion_tokens += static_cast<uint64_t>(std::max(0, st.completion_tokens));
     total_mtp_proposed_ += static_cast<uint64_t>(std::max(0, st.mtp_proposed));
     total_mtp_accepted_ += static_cast<uint64_t>(std::max(0, st.mtp_accepted));
+    // Prefill throughput must use uncached tokens: prefill_ms covers only computed
+    // chunks, so prompt_tokens/prefill_ms inflates throughput on cache hits.
+    const int32_t uncached = prompt - cached;
+    const double prefill_ms = std::max(0.0, st.prefill_ms);
+    const double decode_ms = std::max(0.0, st.decode_ms);
     // prefill_seconds_ is the single source for vllm:request_prefill_time_seconds
-    // _sum/_count (the timed-only summary lines were dropped in reconciliation);
-    // observe every request, including measured-zero 0.0.
-    prefill_seconds_.observe(st.prefill_ms / 1000.0);
-    if (st.decode_ms > 0.0 && completion > 0) {
-        total_decode_ms_ += st.decode_ms;
-        decode_seconds_.observe(st.decode_ms / 1000.0);
-        last_decode_tok_s_ = static_cast<double>(completion) / (st.decode_ms / 1000.0);
+    // _sum/_count (the timed-only summary lines were dropped in reconciliation).
+    // Every request contributes an observation, even when measured 0.0.
+    prefill_seconds_.observe(prefill_ms / 1000.0);
+    decode_seconds_.observe(decode_ms / 1000.0);
+    if (decode_ms > 0.0 && completion > 0) {
+        total_decode_ms_ += decode_ms;
+        last_decode_tok_s_ = static_cast<double>(completion) / (decode_ms / 1000.0);
     }
-    if (st.ttft_ms > 0.0) ttft_seconds_.observe(st.ttft_ms / 1000.0);
-    if (st.e2e_ms > 0.0) e2e_seconds_.observe(st.e2e_ms / 1000.0);
-    if (st.queue_ms > 0.0) queue_seconds_.observe(st.queue_ms / 1000.0);
+    if (st.ttft_ms >= 0.0) ttft_seconds_.observe(st.ttft_ms / 1000.0);
+    if (st.e2e_ms >= 0.0) e2e_seconds_.observe(st.e2e_ms / 1000.0);
+    if (st.queue_ms >= 0.0) queue_seconds_.observe(st.queue_ms / 1000.0);
     if (prompt > 0) request_prompt_tokens_.observe(static_cast<double>(prompt));
     if (completion > 0) request_generation_tokens_.observe(static_cast<double>(completion));
 }
@@ -1035,133 +1056,143 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
     }
 
     // Prometheus exposition format (sparkDash + vLLM-compatible metric names)
+    std::string ns;
+    ns.reserve(cfg_.metrics_namespace.size());
+    for (unsigned char c : cfg_.metrics_namespace) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == ':') {
+            ns.push_back(static_cast<char>(c));
+        } else {
+            ns.push_back('_');
+        }
+    }
+    while (!ns.empty() && ns.back() == '_') ns.pop_back();
+    if (ns.empty() || (ns[0] >= '0' && ns[0] <= '9')) ns = "spark_cu";
+    const std::string model_label = prom_escape_label(cfg_.model_id);
     std::ostringstream oss;
     // Preserve small time deltas even after days of cumulative prefill time.
     oss << std::setprecision(15)
-        << "# HELP spark_cu_active_requests Number of currently running inference requests\n"
-        << "# TYPE spark_cu_active_requests gauge\n"
-        << "spark_cu_active_requests " << m.active_requests << "\n"
-        << "# HELP spark_cu_waiting_requests Number of queued inference requests\n"
-        << "# TYPE spark_cu_waiting_requests gauge\n"
-        << "spark_cu_waiting_requests " << m.waiting_requests << "\n"
+        << "# HELP " << ns << "_active_requests Number of currently running inference requests\n"
+        << "# TYPE " << ns << "_active_requests gauge\n"
+        << ns << "_active_requests " << m.active_requests << "\n"
+        << "# HELP " << ns << "_waiting_requests Number of queued inference requests\n"
+        << "# TYPE " << ns << "_waiting_requests gauge\n"
+        << ns << "_waiting_requests " << m.waiting_requests << "\n"
         << "vllm:num_requests_waiting " << m.waiting_requests << "\n"
-        << "# HELP spark_cu_requests_total Total completed requests\n"
-        << "# TYPE spark_cu_requests_total counter\n"
-        << "spark_cu_requests_total " << m.total_requests << "\n"
-        << "# HELP spark_cu_prompt_tokens_total Total prompt tokens processed\n"
-        << "# TYPE spark_cu_prompt_tokens_total counter\n"
-        << "spark_cu_prompt_tokens_total " << m.total_prompt_tokens << "\n"
+        << "# HELP " << ns << "_requests_total Total completed requests\n"
+        << "# TYPE " << ns << "_requests_total counter\n"
+        << ns << "_requests_total " << m.total_requests << "\n"
+        << "# HELP " << ns << "_prompt_tokens_total Total prompt tokens processed\n"
+        << "# TYPE " << ns << "_prompt_tokens_total counter\n"
+        << ns << "_prompt_tokens_total " << m.total_prompt_tokens << "\n"
         << "vllm:prompt_tokens_total " << m.total_prompt_tokens << "\n"
         << "# HELP vllm:prompt_tokens_cached_total Total prompt tokens served from prefix cache\n"
         << "# TYPE vllm:prompt_tokens_cached_total counter\n"
         << "vllm:prompt_tokens_cached_total " << m.total_cached_prefix_tokens << "\n"
-        << "# HELP vllm:request_prefill_time_seconds Cumulative timed prefill duration in seconds\n"
-        << "# TYPE vllm:request_prefill_time_seconds summary\n"
-        << "vllm:request_prefill_time_seconds_count " << m.timed_prefills << "\n"
-        << "vllm:request_prefill_time_seconds_sum " << m.total_prefill_ms / 1000.0 << "\n"
         << "# HELP vllm:request_prefill_kv_computed_tokens_sum Total uncached prompt tokens computed during timed prefills\n"
         << "# TYPE vllm:request_prefill_kv_computed_tokens_sum counter\n"
         << "vllm:request_prefill_kv_computed_tokens_sum " << m.computed_prefill_tokens << "\n"
-        << "# HELP spark_cu_completion_tokens_total Total completion tokens generated\n"
-        << "# TYPE spark_cu_completion_tokens_total counter\n"
-        << "spark_cu_completion_tokens_total " << m.total_completion_tokens << "\n"
+        << "# HELP " << ns << "_completion_tokens_total Total completion tokens generated\n"
+        << "# TYPE " << ns << "_completion_tokens_total counter\n"
+        << ns << "_completion_tokens_total " << m.total_completion_tokens << "\n"
         << "vllm:generation_tokens_total " << m.total_completion_tokens << "\n"
-        << "# HELP spark_cu_decode_tokens_per_second Latest request decode throughput (tok/s)\n"
-        << "# TYPE spark_cu_decode_tokens_per_second gauge\n"
-        << "spark_cu_decode_tokens_per_second " << m.last_decode_tok_s << "\n"
-        << "spark_cu_avg_decode_tokens_per_second " << m.avg_decode_tok_s << "\n"
-        << "# HELP spark_cu_prefill_tokens_per_second Latest completed request uncached prefill throughput (tok/s)\n"
-        << "# TYPE spark_cu_prefill_tokens_per_second gauge\n"
-        << "spark_cu_prefill_tokens_per_second " << m.last_prefill_tok_s << "\n"
-        << "spark_cu_avg_prefill_tokens_per_second " << m.avg_prefill_tok_s << "\n"
-        << "# HELP spark_cu_mtp_acceptance_rate MTP speculative decoding draft acceptance rate\n"
-        << "# TYPE spark_cu_mtp_acceptance_rate gauge\n"
-        << "spark_cu_mtp_acceptance_rate " << m.mtp_acceptance_rate << "\n"
+        << "# HELP " << ns << "_decode_tokens_per_second Latest request decode throughput (tok/s)\n"
+        << "# TYPE " << ns << "_decode_tokens_per_second gauge\n"
+        << ns << "_decode_tokens_per_second " << m.last_decode_tok_s << "\n"
+        << ns << "_avg_decode_tokens_per_second " << m.avg_decode_tok_s << "\n"
+        << "# HELP " << ns << "_prefill_tokens_per_second Latest completed request uncached prefill throughput (tok/s)\n"
+        << "# TYPE " << ns << "_prefill_tokens_per_second gauge\n"
+        << ns << "_prefill_tokens_per_second " << m.last_prefill_tok_s << "\n"
+        << ns << "_avg_prefill_tokens_per_second " << m.avg_prefill_tok_s << "\n"
+        << "# HELP " << ns << "_mtp_acceptance_rate MTP speculative decoding draft acceptance rate\n"
+        << "# TYPE " << ns << "_mtp_acceptance_rate gauge\n"
+        << ns << "_mtp_acceptance_rate " << m.mtp_acceptance_rate << "\n"
         << "vllm:spec_decode_draft_acceptance_rate " << m.mtp_acceptance_rate << "\n"
-        << "spark_cu_mtp_accepted_total " << m.total_mtp_accepted << "\n"
-        << "spark_cu_mtp_proposed_total " << m.total_mtp_proposed << "\n"
-        << "# HELP spark_cu_cached_prefix_tokens_total Total prompt tokens served from prefix cache\n"
-        << "# TYPE spark_cu_cached_prefix_tokens_total counter\n"
-        << "spark_cu_cached_prefix_tokens_total " << m.total_cached_prefix_tokens << "\n"
-        << "# HELP spark_cu_kv_pool_used_tokens Current paged KV pool tokens in use (active slots + prefix snapshots)\n"
-        << "# TYPE spark_cu_kv_pool_used_tokens gauge\n"
-        << "spark_cu_kv_pool_used_tokens " << m.kv_pool_used_tokens << "\n"
+        << ns << "_mtp_accepted_total " << m.total_mtp_accepted << "\n"
+        << ns << "_mtp_proposed_total " << m.total_mtp_proposed << "\n"
+        << "# HELP " << ns << "_cached_prefix_tokens_total Total prompt tokens served from prefix cache\n"
+        << "# TYPE " << ns << "_cached_prefix_tokens_total counter\n"
+        << ns << "_cached_prefix_tokens_total " << m.total_cached_prefix_tokens << "\n"
+        << "# HELP " << ns << "_kv_pool_used_tokens Current paged KV pool tokens in use (active slots + prefix snapshots)\n"
+        << "# TYPE " << ns << "_kv_pool_used_tokens gauge\n"
+        << ns << "_kv_pool_used_tokens " << m.kv_pool_used_tokens << "\n"
         << "kv_pool_used_tokens " << m.kv_pool_used_tokens << "\n"
-        << "# HELP spark_cu_kv_pool_total_tokens Total paged KV pool capacity in tokens\n"
-        << "# TYPE spark_cu_kv_pool_total_tokens gauge\n"
-        << "spark_cu_kv_pool_total_tokens " << m.kv_pool_total_tokens << "\n"
-        << "# HELP spark_cu_prefix_cache_entries Number of active radix/GDP prefix cache snapshots\n"
-        << "# TYPE spark_cu_prefix_cache_entries gauge\n"
-        << "spark_cu_prefix_cache_entries " << m.prefix_cache_entries << "\n"
+        << "# HELP " << ns << "_kv_pool_total_tokens Total paged KV pool capacity in tokens\n"
+        << "# TYPE " << ns << "_kv_pool_total_tokens gauge\n"
+        << ns << "_kv_pool_total_tokens " << m.kv_pool_total_tokens << "\n"
+        << "# HELP " << ns << "_prefix_cache_entries Number of active radix/GDP prefix cache snapshots\n"
+        << "# TYPE " << ns << "_prefix_cache_entries gauge\n"
+        << ns << "_prefix_cache_entries " << m.prefix_cache_entries << "\n"
         << "chonk_uptime_seconds " << m.uptime_seconds << "\n";
     // Seconds totals (llama.cpp-style *_seconds_total, so rate() works) and
     // derived gauges that were previously only implicit in the raw counters.
-    oss << "# HELP spark_cu_prompt_seconds_total Cumulative prefill time in seconds\n"
-        << "# TYPE spark_cu_prompt_seconds_total counter\n"
-        << "spark_cu_prompt_seconds_total " << m.total_prefill_seconds << "\n"
-        << "# HELP spark_cu_generation_seconds_total Cumulative decode time in seconds\n"
-        << "# TYPE spark_cu_generation_seconds_total counter\n"
-        << "spark_cu_generation_seconds_total " << m.total_decode_seconds << "\n"
+    oss << "# HELP " << ns << "_prompt_seconds_total Cumulative prefill time in seconds\n"
+        << "# TYPE " << ns << "_prompt_seconds_total counter\n"
+        << ns << "_prompt_seconds_total " << m.total_prefill_seconds << "\n"
+        << "# HELP " << ns << "_generation_seconds_total Cumulative decode time in seconds\n"
+        << "# TYPE " << ns << "_generation_seconds_total counter\n"
+        << ns << "_generation_seconds_total " << m.total_decode_seconds << "\n"
         << "# HELP vllm:kv_cache_usage_perc KV cache usage fraction (0..1)\n"
         << "# TYPE vllm:kv_cache_usage_perc gauge\n"
-        << "vllm:kv_cache_usage_perc{model_name=\"" << cfg_.model_id << "\"} "
+        << "vllm:kv_cache_usage_perc{model_name=\"" << model_label << "\"} "
         << (m.kv_pool_total_tokens > 0 ? static_cast<double>(m.kv_pool_used_tokens) / m.kv_pool_total_tokens : 0.0) << "\n"
-        << "# HELP spark_cu_prefix_cache_hit_rate Fraction of prompt tokens served from prefix cache\n"
-        << "# TYPE spark_cu_prefix_cache_hit_rate gauge\n"
-        << "spark_cu_prefix_cache_hit_rate "
+        << "# HELP " << ns << "_prefix_cache_hit_rate Fraction of prompt tokens served from prefix cache\n"
+        << "# TYPE " << ns << "_prefix_cache_hit_rate gauge\n"
+        << ns << "_prefix_cache_hit_rate "
         << (m.total_prompt_tokens > 0 ? static_cast<double>(m.total_cached_prefix_tokens) / m.total_prompt_tokens : 0.0) << "\n";
     // Finish-reason breakdown (vLLM request_success equivalent: success = no error).
     oss << "# HELP vllm:request_success Number of successfully processed requests\n"
         << "# TYPE vllm:request_success counter\n"
-        << "vllm:request_success{model_name=\"" << cfg_.model_id << "\"} " << m.request_success_total << "\n"
-        << "# HELP spark_cu_request_success_total Number of requests completed without error\n"
-        << "# TYPE spark_cu_request_success_total counter\n"
-        << "spark_cu_request_success_total " << m.request_success_total << "\n"
-        << "# HELP spark_cu_requests_by_finish_reason Completed requests by finish_reason\n"
-        << "# TYPE spark_cu_requests_by_finish_reason counter\n";
+        << "vllm:request_success{model_name=\"" << model_label << "\"} " << m.request_success_total << "\n"
+        << "# HELP " << ns << "_request_success_total Number of requests completed without error\n"
+        << "# TYPE " << ns << "_request_success_total counter\n"
+        << ns << "_request_success_total " << m.request_success_total << "\n"
+        << "# HELP " << ns << "_requests_by_finish_reason Completed requests by finish_reason\n"
+        << "# TYPE " << ns << "_requests_by_finish_reason counter\n";
     for (const auto& [reason, count] : m.finish_reason_counts) {
-        oss << "spark_cu_requests_by_finish_reason{finish_reason=\"" << reason << "\"} " << count << "\n";
+        oss << ns << "_requests_by_finish_reason{finish_reason=\""
+            << prom_escape_label(reason) << "\"} " << count << "\n";
     }
     // Scheduler engine truth (active + prefilling slots, not HTTP handler count).
     const uint64_t running =
         scheduler_ ? (m.scheduler.active_slots + m.scheduler.prefilling_slots) : m.active_requests;
-    oss << "# HELP spark_cu_scheduler_active_slots Scheduler slots currently decoding\n"
-        << "# TYPE spark_cu_scheduler_active_slots gauge\n"
-        << "spark_cu_scheduler_active_slots " << m.scheduler.active_slots << "\n"
-        << "# HELP spark_cu_scheduler_prefilling_slots Scheduler slots currently prefilling\n"
-        << "# TYPE spark_cu_scheduler_prefilling_slots gauge\n"
-        << "spark_cu_scheduler_prefilling_slots " << m.scheduler.prefilling_slots << "\n"
-        << "vllm:num_requests_running{model_name=\"" << cfg_.model_id << "\"} " << running << "\n"
-        << "# HELP spark_cu_scheduler_total_completed Scheduler requests completed\n"
-        << "# TYPE spark_cu_scheduler_total_completed counter\n"
-        << "spark_cu_scheduler_total_completed " << m.scheduler.total_completed << "\n"
-        << "# HELP spark_cu_scheduler_total_failed Scheduler requests failed\n"
-        << "# TYPE spark_cu_scheduler_total_failed counter\n"
-        << "spark_cu_scheduler_total_failed " << m.scheduler.total_failed << "\n"
-        << "# HELP spark_cu_scheduler_total_cancelled Scheduler requests cancelled\n"
-        << "# TYPE spark_cu_scheduler_total_cancelled counter\n"
-        << "spark_cu_scheduler_total_cancelled " << m.scheduler.total_cancelled << "\n"
-        << "# HELP spark_cu_scheduler_total_admitted Scheduler requests admitted\n"
-        << "# TYPE spark_cu_scheduler_total_admitted counter\n"
-        << "spark_cu_scheduler_total_admitted " << m.scheduler.total_admitted << "\n"
-        << "# HELP spark_cu_scheduler_total_batch_steps Scheduler batched decode steps\n"
-        << "# TYPE spark_cu_scheduler_total_batch_steps counter\n"
-        << "spark_cu_scheduler_total_batch_steps " << m.scheduler.total_batch_steps << "\n"
-        << "# HELP spark_cu_scheduler_max_concurrent_batch Peak concurrent batch observed\n"
-        << "# TYPE spark_cu_scheduler_max_concurrent_batch gauge\n"
-        << "spark_cu_scheduler_max_concurrent_batch " << m.scheduler.max_concurrent_batch_observed << "\n";
+    oss << "# HELP " << ns << "_scheduler_active_slots Scheduler slots currently decoding\n"
+        << "# TYPE " << ns << "_scheduler_active_slots gauge\n"
+        << ns << "_scheduler_active_slots " << m.scheduler.active_slots << "\n"
+        << "# HELP " << ns << "_scheduler_prefilling_slots Scheduler slots currently prefilling\n"
+        << "# TYPE " << ns << "_scheduler_prefilling_slots gauge\n"
+        << ns << "_scheduler_prefilling_slots " << m.scheduler.prefilling_slots << "\n"
+        << "vllm:num_requests_running{model_name=\"" << model_label << "\"} " << running << "\n"
+        << "# HELP " << ns << "_scheduler_total_completed Scheduler requests completed\n"
+        << "# TYPE " << ns << "_scheduler_total_completed counter\n"
+        << ns << "_scheduler_total_completed " << m.scheduler.total_completed << "\n"
+        << "# HELP " << ns << "_scheduler_total_failed Scheduler requests failed\n"
+        << "# TYPE " << ns << "_scheduler_total_failed counter\n"
+        << ns << "_scheduler_total_failed " << m.scheduler.total_failed << "\n"
+        << "# HELP " << ns << "_scheduler_total_cancelled Scheduler requests cancelled\n"
+        << "# TYPE " << ns << "_scheduler_total_cancelled counter\n"
+        << ns << "_scheduler_total_cancelled " << m.scheduler.total_cancelled << "\n"
+        << "# HELP " << ns << "_scheduler_total_admitted Scheduler requests admitted\n"
+        << "# TYPE " << ns << "_scheduler_total_admitted counter\n"
+        << ns << "_scheduler_total_admitted " << m.scheduler.total_admitted << "\n"
+        << "# HELP " << ns << "_scheduler_total_batch_steps Scheduler batched decode steps\n"
+        << "# TYPE " << ns << "_scheduler_total_batch_steps counter\n"
+        << ns << "_scheduler_total_batch_steps " << m.scheduler.total_batch_steps << "\n"
+        << "# HELP " << ns << "_scheduler_max_concurrent_batch Peak concurrent batch observed\n"
+        << "# TYPE " << ns << "_scheduler_max_concurrent_batch gauge\n"
+        << ns << "_scheduler_max_concurrent_batch " << m.scheduler.max_concurrent_batch_observed << "\n";
     // Labelled latency/token histograms (vLLM shape: _bucket{le=..}, _sum, _count).
     auto emit_hist = [&](const char* name, const char* help, const MetricHistogram& h) {
         oss << "# HELP " << name << " " << help << "\n# TYPE " << name << " histogram\n";
         char le_buf[32];
         for (size_t i = 0; i < h.buckets.size(); ++i) {
             std::snprintf(le_buf, sizeof(le_buf), "%.10g", h.buckets[i]);
-            oss << name << "_bucket{le=\"" << le_buf << "\",model_name=\"" << cfg_.model_id
+            oss << name << "_bucket{le=\"" << le_buf << "\",model_name=\"" << model_label
                 << "\"} " << h.counts[i] << "\n";
         }
-        oss << name << "_bucket{le=\"+Inf\",model_name=\"" << cfg_.model_id << "\"} " << h.total << "\n"
-            << name << "_sum{model_name=\"" << cfg_.model_id << "\"} " << h.sum << "\n"
-            << name << "_count{model_name=\"" << cfg_.model_id << "\"} " << h.total << "\n";
+        oss << name << "_bucket{le=\"+Inf\",model_name=\"" << model_label << "\"} " << h.total << "\n"
+            << name << "_sum{model_name=\"" << model_label << "\"} " << h.sum << "\n"
+            << name << "_count{model_name=\"" << model_label << "\"} " << h.total << "\n";
     };
     emit_hist("vllm:time_to_first_token_seconds", "Time to first token in seconds", m.ttft_seconds);
     emit_hist("vllm:e2e_request_latency_seconds", "End-to-end request latency in seconds", m.e2e_seconds);
