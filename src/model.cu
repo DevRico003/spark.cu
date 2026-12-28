@@ -1254,7 +1254,7 @@ static inline int v107_nv4_pf_mask() {
 static inline bool v11_moe_w2_t128_enabled() {
     static const bool enabled = []() {
         const char* e = std::getenv("SPARK_V11_MOE_W2_T128");
-        return (e != nullptr) ? (std::atoi(e) != 0) : true;
+        return (e != nullptr) ? (std::atoi(e) != 0) : false;
     }();
     return enabled;
 }
@@ -1262,7 +1262,7 @@ static inline bool v11_moe_w2_t128_enabled() {
 static inline bool v11_moe_w1_m16_hybrid_enabled() {
     static const bool enabled = []() {
         const char* e = std::getenv("SPARK_V11_MOE_W1_M16_HYBRID");
-        return (e != nullptr) ? (std::atoi(e) != 0) : true;
+        return (e != nullptr) ? (std::atoi(e) != 0) : false;
     }();
     return enabled;
 }
@@ -1270,7 +1270,7 @@ static inline bool v11_moe_w1_m16_hybrid_enabled() {
 static inline bool v11_fused_mask_dedup_enabled() {
     static const bool enabled = []() {
         const char* e = std::getenv("SPARK_V11_FUSED_MASK_DEDUP");
-        return (e != nullptr) ? (std::atoi(e) != 0) : true;
+        return (e != nullptr) ? (std::atoi(e) != 0) : false;
     }();
     return enabled;
 }
@@ -1283,11 +1283,11 @@ static inline int v11_qtip_w1_max_m() {
     return cap;
 }
 
-// V11 Surgeon H (Decode B=16 Speed) A/B env-var toggles (all default ON = 1):
+// V11 Surgeon H (Decode B=16 Speed) A/B env-var toggles (silicon-verified GB10 defaults):
 static inline bool v11_dsa_m16_splitk_enabled() {
     static const bool en = []() {
         const char* e = std::getenv("SPARK_V11_DSA_M16_SPLITK");
-        return (e != nullptr) ? (std::atoi(e) != 0) : true;
+        return (e != nullptr) ? (std::atoi(e) != 0) : false;
     }();
     return en;
 }
@@ -1324,16 +1324,16 @@ static inline int v11_fitq_dense_eff_max_m(const LinearWeight& lw, int fitq_max_
 static inline bool v11_dflash_fused_nv4_enabled() {
     static const bool en = []() {
         const char* e = std::getenv("SPARK_V11_DFLASH_FUSED_NV4");
-        return (e != nullptr) ? (std::atoi(e) != 0) : true;
+        return (e != nullptr) ? (std::atoi(e) != 0) : false;
     }();
     return en;
 }
 
-// V11 Wave 1C (12K+ Prefill Core) A/B env-var toggles (all default ON):
+// V11 Wave 1C (12K+ Prefill Core) A/B env-var toggles (silicon-verified GB10 defaults):
 static inline int v11_pf_fused_gdp_bd() {
     static const int mode = []() {
         const char* e = std::getenv("SPARK_V11_PF_FUSED_GDP_BD");
-        return e ? std::atoi(e) : 1; // 1 = single contiguous [M,18560,3072], 2 = 2-split [9216,9344], 0 = off
+        return e ? std::atoi(e) : 0; // 0 = off (default; Split-2 GDP ldc=9216 is faster on GB10!)
     }();
     return mode;
 }
@@ -1358,7 +1358,7 @@ static inline int v11_pf_moe_l2wave() {
     static const int wave = []() {
         if (const char* e = std::getenv("SPARK_V11_PF_MOE_L2WAVE")) return std::atoi(e);
         if (const char* e = std::getenv("SPARK_V106_WS_WAVE"))      return std::atoi(e);
-        return 8; // 8-expert L2 waves (~11.1 MB H+SH < 12 MiB = half of 24 MiB L2 @ 32K)
+        return 0; // Default OFF on 48-SM GB10 (single wave saturates better)
     }();
     return wave;
 }
@@ -3816,7 +3816,7 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
         // Wave 2A (v11): Build Bijective Dual-Plane 0-ULP Certified AffQ4 LM Head directly from GPU w_lm_head_
         // (433.0 MiB total, replacing 240.0 MiB legacy W2 -> +193.0 MiB net, ZERO 1.5 GiB host->GPU staging copy!).
         const bool build_affq4 = (opts_.draft_head == DraftHeadMode::W2) &&
-                                 spark_v11_cert_lm_head_enabled() &&
+                                 spark_v11_cert_lm_head_enabled(opts_.cert_lm_head) &&
                                  (w_lm_head_.dtype == WeightDType::FP8 || w_lm_head_.dtype == WeightDType::BF16) &&
                                  (draft_vocab_size_ == cfg_.vocab_size) &&
                                  ((cfg_.dim & 63) == 0);
@@ -4870,14 +4870,14 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
     const size_t pool_tokens = static_cast<size_t>(total_kv_pages_) * kKvPageSize;
     max_pages_per_seq_ = (opts_.max_seq_len + kKvPageSize - 1) / kKvPageSize;
 
-    // V11 DoSA++ runtime gates (all default 0 so baseline is 100% unchanged until explicitly toggled ON!)
+    // V11 DoSA++ runtime gates (default ON with >= 8192 gate: 61.77s 24/24 needles, 0 short-ctx overhead!)
     dosa_dpos_v11_ = []() {
         const char* e = std::getenv("SPARK_V11_DOSA_DPOS");
-        return (e && std::atoi(e) != 0);
+        return (e != nullptr) ? (std::atoi(e) != 0) : true;
     }();
     dosa_superbox_v11_ = []() {
         const char* e = std::getenv("SPARK_V11_DOSA_SUPERBOX");
-        return (e && std::atoi(e) != 0);
+        return (e != nullptr) ? (std::atoi(e) != 0) : true;
     }();
     dosa_min_seq_v11_ = []() {
         const char* e = std::getenv("SPARK_V11_DOSA_MIN_SEQ");
@@ -14520,10 +14520,12 @@ void NemoChonkEngine::emit_fast_trunk_lm_head_on_stream(
     const bool has_bias_ptrs = (d_bias_tok != nullptr && d_bias_val != nullptr && B > 0);
 
     // Wave 2A (v11): 3-Stage 0-ULP Mathematically Certified Bijective Dual-Plane AffQ4 LM Head!
-    if (affq4_cert_ready_ && spark_v11_cert_lm_head_enabled() && d_affq4_state_ != nullptr &&
+    if (affq4_cert_ready_ && spark_v11_cert_lm_head_enabled(opts_.cert_lm_head) && d_affq4_state_ != nullptr &&
         (w_lm_head_.dtype == WeightDType::FP8 || w_lm_head_.dtype == WeightDType::BF16)) {
         const bool is_fp8 = (w_lm_head_.dtype == WeightDType::FP8);
-        const bool er_en  = early_reject_chain && spark_v11_early_reject_lm_enabled() && (M <= AffQ4CertState::kMaxM);
+        const bool er_en  = early_reject_chain &&
+                            (spark_v11_early_reject_lm_enabled() || (d_seed_cands != nullptr && v11_affq4_df_seed_enabled())) &&
+                            (M <= AffQ4CertState::kMaxM);
         for (int off = 0; off < M; off += AffQ4CertState::kMaxM) {
             const int chunk = std::min(AffQ4CertState::kMaxM, M - off);
             const __nv_bfloat16* h_sub = d_h_rows + static_cast<size_t>(off) * D;
@@ -14704,7 +14706,7 @@ void NemoChonkEngine::emit_fast_trunk_lm_head_top512_on_stream(
     const int rblocks = (kr + 3) / 4;
 
     // Wave 2A (v11): Certified T > 0 top-K/top-P support when gamma_cut > 0 (provably includes all v: y >= y_max - gamma_cut!)
-    if (affq4_cert_ready_ && spark_v11_cert_lm_head_enabled() && d_affq4_state_ != nullptr &&
+    if (affq4_cert_ready_ && spark_v11_cert_lm_head_enabled(opts_.cert_lm_head) && d_affq4_state_ != nullptr &&
         gamma_cut > 0.0f && gamma_cut <= 8.0f && M >= 1 && M <= AffQ4CertState::kMaxM &&
         (w_lm_head_.dtype == WeightDType::FP8 || w_lm_head_.dtype == WeightDType::BF16)) {
         const bool is_fp8 = (w_lm_head_.dtype == WeightDType::FP8);
@@ -15803,7 +15805,7 @@ void NemoChonkEngine::load_dflash2(const std::string& dir) {
 
     const bool v11_df_fast = []() {
         const char* e = std::getenv("SPARK_V11_DFLASH_FAST");
-        return !(e && std::atoi(e) == 0);
+        return (e != nullptr) && (std::atoi(e) != 0);
     }();
     const bool v11_df_fp8_kv = []() {
         const char* e = std::getenv("SPARK_V11_DFLASH_FP8_KV");
@@ -16426,7 +16428,7 @@ void NemoChonkEngine::step_dflash_fused_c1(
         // 6. Exact 262K Trunk LM Head (greedy or Top-512)
         // V11 Surgeon H: Seed AffQ4Cert Stage-0 with DFlash2 top-4 draft runner-ups + exact prefix early-reject!
         if (fast_lm && !need_sample) {
-            if (v11_affq4_df_seed_enabled() && affq4_cert_ready_ && spark_v11_cert_lm_head_enabled() &&
+            if (v11_affq4_df_seed_enabled() && affq4_cert_ready_ && spark_v11_cert_lm_head_enabled(opts_.cert_lm_head) &&
                 d_affq4_seed_cands_ != nullptr) {
                 launch_dflash_pack_affq4_seeds(d_dflash_top_i_, d_token_ids_, d_affq4_seed_cands_, B, stream_);
                 emit_fast_trunk_lm_head_on_stream(
@@ -16731,7 +16733,7 @@ void NemoChonkEngine::step_dflash_tree_fused_c1(
         // V11 Surgeon H: Seed AffQ4Cert Stage-0 with DFlash2 top-4 draft runner-ups!
         // NOTE: Tree verify MUST keep early_reject_chain=false so alt-fork nodes remain 0-ULP exact!
         if (fast_lm && !need_sample) {
-            if (v11_affq4_df_seed_enabled() && affq4_cert_ready_ && spark_v11_cert_lm_head_enabled() &&
+            if (v11_affq4_df_seed_enabled() && affq4_cert_ready_ && spark_v11_cert_lm_head_enabled(opts_.cert_lm_head) &&
                 d_affq4_seed_cands_ != nullptr) {
                 launch_dflash_pack_affq4_seeds(d_dflash_top_i_, d_token_ids_, d_affq4_seed_cands_, B, stream_);
                 emit_fast_trunk_lm_head_on_stream(

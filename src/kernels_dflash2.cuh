@@ -1135,7 +1135,7 @@ __device__ __forceinline__ void dflash_fp8x4_to_f32x4(
 inline bool dflash_shared_kv_enabled() {
     static const bool en = []() {
         const char* e = std::getenv("SPARK_V11_DFLASH_SHARED_KV");
-        return (e != nullptr) ? (std::atoi(e) != 0) : true;
+        return (e != nullptr) ? (std::atoi(e) != 0) : false;
     }();
     return en;
 }

@@ -633,7 +633,7 @@ static void run_generation_core(
         }();
         static const bool v11_df_router = []() {
             const char* e = std::getenv("SPARK_V11_DFLASH_ROUTER");
-            return !(e && std::atoi(e) == 0);
+            return (e != nullptr) && (std::atoi(e) != 0);
         }();
         int df_cur_block = (!df_fixed_block && df_B_cfg >= 12) ? 8 : df_B_cfg;
         float df_ema_acc = 3.5f;
@@ -1917,7 +1917,7 @@ public:
             // genuine verbatim matches that beat the active drafter.
             static const bool v11_df_router = []() {
                 const char* e = std::getenv("SPARK_V11_DFLASH_ROUTER");
-                return !(e && std::atoi(e) == 0);
+                return (e != nullptr) && (std::atoi(e) != 0);
             }();
             const bool dflash_active = eng_.dflash_loaded() &&
                                        eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps);
@@ -2190,7 +2190,7 @@ public:
             }();
             static const bool v11_df_router = []() {
                 const char* e = std::getenv("SPARK_V11_DFLASH_ROUTER");
-                return !(e && std::atoi(e) == 0);
+                return (e != nullptr) && (std::atoi(e) != 0);
             }();
             static const bool df_hybrid_env = []() {
                 const char* e = std::getenv("SPARK_HYBRID_DFLASH");
@@ -2846,7 +2846,7 @@ public:
                     ss.dflash_pending_ingest = 0;
                     static const bool v11_df_router = []() {
                         const char* e = std::getenv("SPARK_V11_DFLASH_ROUTER");
-                        return !(e && std::atoi(e) == 0);
+                        return (e != nullptr) && (std::atoi(e) != 0);
                     }();
                     bool promote_df = false;
                     if (v11_df_router) {
@@ -3680,7 +3680,7 @@ private:
             }();
             static const bool v11_df_router = []() {
                 const char* e = std::getenv("SPARK_V11_DFLASH_ROUTER");
-                return !(e && std::atoi(e) == 0);
+                return (e != nullptr) && (std::atoi(e) != 0);
             }();
             dflash_cur_block = (df_start_on && !v11_df_router) ? 16 : 8;
             dflash_ema_acc = df_start_on ? (v11_df_router ? 4.5f : 5.5f) : 3.5f;
@@ -3879,7 +3879,8 @@ int main(int argc, char** argv) {
             opts = chonk::EngineOptions::from_preset(preset_name);
             if (preset_name == "v10-lossless" || preset_name == "v10-exact" ||
                 preset_name == "v10-crown" || preset_name == "v10-lossless-turbo" ||
-                preset_name == "v10-turbo" || preset_name == "v10-fitq-turbo") {
+                preset_name == "v10-turbo" || preset_name == "v10-fitq-turbo" ||
+                preset_name == "v11-lossless" || preset_name == "v11-crown" || preset_name == "v11-turbo") {
                 // Wave 2C: v9 depth-3 Tree-5 (0->a0->a1->a2, 0->b0, max_emitted=4, draft_top_p=1.0)
                 // beats Bushy Tree-5 (max_emitted=3) on eagle3_v9_stock_20k at T=1.0 top_p=0.95;
                 // keep --bushy-tree5 opt-in for high-entropy T>=1.0 top_p=1.0!
@@ -4152,7 +4153,7 @@ int main(int argc, char** argv) {
         else {
             const bool is_help = (a == "--help" || a == "-h");
             std::fprintf(is_help ? stdout : stderr,
-                "Usage: %s --model <dir> [--preset exact|fp8|turbo|e32|ultra|hyper|v4|v6-lossless|v6-lossless-k10|v6-crown|v6-turbo|v7-lossless|v7-lossless-k10|v8-lossless|v8-lossless-k10|v8-lossless-turbo|v9-exact|v9-lossless|v9-lossless-turbo|v10-exact|v10-lossless|v10-crown|v10-turbo|v10-fitq-turbo] [--serve --port 8091]\n"
+                "Usage: %s --model <dir> [--preset exact|fp8|turbo|e32|ultra|hyper|v4|v6-lossless|v6-lossless-k10|v6-crown|v6-turbo|v7-lossless|v7-lossless-k10|v8-lossless|v8-lossless-k10|v8-lossless-turbo|v9-exact|v9-lossless|v9-lossless-turbo|v10-exact|v10-lossless|v10-crown|v10-turbo|v10-fitq-turbo|v11-lossless|v11-crown|v11-turbo] [--serve --port 8091]\n"
                 "       [--fitq-eora <path.bin>] [--fitq-c <f>] [--fitq-nonmoe 0|1] [--fitq-w1 0|1] [--fitq-w2 0|1] [--fitq-max-m 1..16]\n"
                 "       [--qtip-eora-w1 <path.bin>] [--qtip-eora-c <f>] [--v10-turbo-adaptive]\n"
                 "       [--w1-bitplane-c <f>] [--w1-bitplane-csign <f>] [--w1-bitplane-inplace] [--gdp-state-fp16] [--shared-w2-sparse-v10] [--w2-mlp768-det]\n"

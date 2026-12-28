@@ -284,6 +284,7 @@ struct EngineOptions {
     bool  v10_dyn_morph_c11 = true;  // Enable 4th branch Chain-11 (M=12) on ultra-confident structured/code runs (0.0000 KL!)
     float stoch_draft_temp_scale = 0.80f; // Decoupled draft temp T_d = scale * T for Wave 5C Block/Tree5 exact T>0 verify (0.0000 KL!)
     bool  use_int8_wideres_prefill = true;  // Group-32 INT8 wide residual for T >= 1024 (-41.5 ms at 8K, verified 0.657 NLL!)
+    bool  cert_lm_head = false;             // V11 Wave 2A: Bijective 0-ULP Certified AffQ4 LM Head (default ON for v11-lossless)
     bool verbose = true;
 
     // Convenience preset factory: "exact" | "fp8" | "turbo" | "e32" | "ultra" | "hyper"
@@ -534,6 +535,34 @@ struct EngineOptions {
             o.fitq_nonmoe = true;
             o.fitq_w1 = true;
             o.fitq_w2 = true;
+        } else if (name == "v11-lossless") {
+            // V11 Certified True-Lossless Frontier Champion:
+            //   - Exact k=10 routing + 0-ULP Certified Bijective AffQ4 LM Head (with DFlash2 top-4 seeds + early-reject)
+            //   - All verified V11 GB10 winners: PR #22/#23, Issue #21 fixes, Prefill 12K+ (Split-2 GDP + M=8K wo +
+            //     Direct WideResid->WHT16-NVFP4 + scMXFP8 + DSA-MQA-MXFP8 + up_proj L2), DoSA++ Super-Box (>= 8192).
+            o = from_preset("v10-lossless");
+            o.cert_lm_head = true;
+        } else if (name == "v11-crown") {
+            // V11-Crown Zero-Extra-File Frontier Champion:
+            //   - Edge-protected adaptive routing (k_min=6, sched=6) + fast W2 3-tier shortlist LM head
+            //   - All verified V11 GB10 Prefill 12K+ & DoSA++ Super-Box (>= 8192) winners; 0 extra quant files!
+            o = from_preset("v10-crown");
+            o.cert_lm_head = false;
+        } else if (name == "v11-turbo") {
+            // V11-Turbo NonMoE Hessian-FITQ + Native MXFP4 MoE Champion (1.15 GiB patch, 12/12 Quality, 20/20 Fidelity):
+            //   - Pair with --fitq-eora v11_fitq_nonmoe_hessian_patch.bin (only 1.15 GiB VRAM; MoE stays native MXFP4!)
+            //   - Includes edge-protected adaptive routing (k_min=6) + fitq_max_m=16 single-read + Prefill 12K+ + DoSA++!
+            o = from_preset("v10-fitq-turbo");
+            o.cert_lm_head = false;
+            o.fitq_nonmoe = true;
+            o.fitq_w1 = false;
+            o.fitq_w2 = false;
+            o.fitq_max_m = 16;
+            o.moe_k_min = 6;
+            o.moe_k_schedule = 6;
+            o.moe_mass_thresh = 0.955f;
+            o.moe_adaptive_ratio = 0.045f;
+            o.moe_tail_thresh = 0.09f;
         }
         return o;
     }

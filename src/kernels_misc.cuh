@@ -5818,18 +5818,18 @@ __global__ void rescore_candidates_int4_g32_batch_kernel(
 //     - Stage 3: Exact w_lm_head_ (BF16 or FP8) Overflow Refinement + Certified Top-K Compaction
 //     - Fallback: 100% CUDA-Graph-safe deterministic exact scan if overflow_flag != 0
 // ============================================================================
-inline bool spark_v11_cert_lm_head_enabled() {
-    static const bool en = []() {
+inline bool spark_v11_cert_lm_head_enabled(bool preset_default = false) {
+    static const int env_override = []() {
         const char* e = std::getenv("SPARK_V11_CERT_LM_HEAD");
-        return (e == nullptr) ? true : (std::atoi(e) != 0);
+        return (e == nullptr) ? -1 : ((std::atoi(e) != 0) ? 1 : 0);
     }();
-    return en;
+    return (env_override >= 0) ? (env_override != 0) : preset_default;
 }
 
 inline bool spark_v11_early_reject_lm_enabled() {
     static const bool en = []() {
         const char* e = std::getenv("SPARK_V11_EARLY_REJECT_LM");
-        return (e == nullptr) ? true : (std::atoi(e) != 0);
+        return (e == nullptr) ? false : (std::atoi(e) != 0);
     }();
     return en;
 }
