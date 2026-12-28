@@ -13,6 +13,10 @@
 #include <thread>
 #include <vector>
 
+namespace sparkcu {
+class ToolKeySchema;
+}
+
 namespace chonk {
 
 struct SamplingParams {
@@ -31,8 +35,9 @@ struct SamplingParams {
     int32_t thinking_budget = -1;
     // Raw client reasoning effort ("minimal", "low", "medium", "high", "xhigh", "max", "none", "").
     std::string reasoning_effort;
-    // Null disables validation. An empty set allows any key once per object.
+    // Null disables validation. An empty set imposes no global vocabulary.
     std::shared_ptr<const std::set<std::string>> tool_keys;
+    std::shared_ptr<const sparkcu::ToolKeySchema> key_schema;
 };
 
 struct GenerationRequest {

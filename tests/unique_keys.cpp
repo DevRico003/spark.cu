@@ -110,5 +110,33 @@ int main() {
     guard.restrict_names(nullptr);
     guard.reset();
     CHECK(guard.append(R"({"unknown":1})"));
+    sparkcu::ToolKeySchema schema(chonk::json::parse(R"({
+        "type":"object","additionalProperties":false,"properties":{
+          "items":{"type":"array","items":{"$ref":"#/$defs/Row"}},
+          "other":{"type":"object"}
+        },
+        "$defs":{"Row":{"type":"object","additionalProperties":false,"properties":{
+          "id":{},"ids":{},"label":{},"detail":{"type":"object",
+          "additionalProperties":false,"properties":{"label_quote":{}}}
+        }}}
+    })"));
+    guard.reset();
+    guard.restrict_schema(&schema);
+    CHECK(guard.append(R"({"items":[{"label":"x",")"));
+    CHECK(!guard.append("label_quot"));
+    CHECK(!guard.append(R"(detail":{"label_quote":1},"detail":)"));
+    CHECK(guard.append(R"(detail":{"label_quot)"));
+    CHECK(guard.forced_byte() == 'e');
+    CHECK(guard.append("e"));
+    CHECK(guard.forced_byte() == '"');
+    CHECK(guard.append("\""));
+    CHECK(guard.forced_byte() == ':');
+    CHECK(guard.append(R"(:"text"},"id)"));
+    CHECK(guard.forced_byte() == 0);
+    CHECK(guard.append(R"(":1,"id)"));
+    CHECK(guard.forced_byte() == 's');
+    CHECK(guard.append(R"(s":[]},{"id":1}],"other":{"arbitrary":1)"));
+    CHECK(!guard.append(R"(,"arbitrary":2)"));
+    CHECK(guard.append("}}"));
     std::puts("Unique key checks passed");
 }

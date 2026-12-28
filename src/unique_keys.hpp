@@ -1,5 +1,7 @@
 #pragma once
 
+#include "tool_key_schema.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +18,7 @@ namespace sparkcu {
 class UniqueKeys {
     struct Frame {
         bool object;
+        int node;
         std::unordered_set<std::string> keys;
     };
 
@@ -31,6 +34,11 @@ class UniqueKeys {
 
         bool in_object() const {
             return opened.empty() ? (depth && base[depth - 1].object) : opened.back().object;
+        }
+
+        const Frame* top() const {
+            if (!opened.empty()) return &opened.back();
+            return depth ? &base[depth - 1] : nullptr;
         }
 
         void pop() {
@@ -87,6 +95,7 @@ class UniqueKeys {
 
     // A token may split an escape or a surrogate pair in a member name.
     struct Cursor {
+        int next_member = -1;
         bool expect_key = false;
         bool can_close = false;
         bool need_colon = false;
@@ -137,7 +146,14 @@ class UniqueKeys {
             return true;
         }
 
-        bool scan(std::string_view bytes, Trial& trial, const std::set<std::string>* names) {
+        bool scan(std::string_view bytes, Trial& trial, const std::set<std::string>* fallback,
+                  const ToolKeySchema* schema) {
+            auto allowed = [&]() {
+                if (schema && trial.top()) {
+                    if (const auto* local = schema->names(trial.top()->node)) return local;
+                }
+                return fallback;
+            };
             for (char c : bytes) {
                 if (quoted) {
                     if (digits_left) {
@@ -150,7 +166,8 @@ class UniqueKeys {
                     } else if (c == '"') {
                         if (expect_key) {
                             flush_high();
-                            if (names && !names->count(key)) return false;
+                            if (const auto* names = allowed(); names && !names->count(key)) return false;
+                            if (schema) next_member = schema->member(trial.top()->node, key);
                             if (!trial.insert(std::move(key))) return false;
                             key.clear();
                             need_colon = true;
@@ -172,10 +189,19 @@ class UniqueKeys {
                 if (expect_key && c != '"' && !(can_close && c == '}')) return false;
                 switch (c) {
                     case '"': quoted = true; break;
-                    case '{': case '[':
+                    case '{': case '[': {
+                        int node = -1;
+                        if (schema) {
+                            const auto* parent = trial.top();
+                            if (!parent) node = schema->root();
+                            else if (parent->object) node = next_member;
+                            else node = schema->item(parent->node);
+                        }
+                        next_member = -1;
                         can_close = expect_key = c == '{';
-                        trial.opened.push_back({expect_key, {}});
+                        trial.opened.push_back({expect_key, node, {}});
                         break;
+                    }
                     case '}': case ']':
                         trial.pop();
                         expect_key = false;
@@ -183,15 +209,21 @@ class UniqueKeys {
                     case ',':
                         can_close = false;
                         expect_key = trial.in_object();
-                        if (expect_key && names && !trial.has_completion(*names, {})) return false;
+                        if (expect_key) {
+                            const auto* names = allowed();
+                            if (names && !trial.has_completion(*names, {})) return false;
+                        }
                         break;
                 }
             }
-            return !names || !quoted || !expect_key || trial.has_completion(*names, key);
+            if (!quoted || !expect_key) return true;
+            const auto* names = allowed();
+            return !names || trial.has_completion(*names, key);
         }
     };
 
     const std::set<std::string>* names_ = nullptr;
+    const ToolKeySchema* schema_ = nullptr;
     Cursor cursor_;
     std::vector<Frame> stack_;
 
@@ -199,15 +231,41 @@ public:
     // The caller owns the optional vocabulary. Open maps must leave this unset.
     void restrict_names(const std::set<std::string>* names) { names_ = names; }
 
+    void restrict_schema(const ToolKeySchema* schema) { schema_ = schema; }
+
+    // Only advance syntax or a nonempty prefix with a single possible next ASCII byte.
+    char forced_byte() const {
+        if (cursor_.need_colon) return ':';
+        if (!cursor_.expect_key || !cursor_.quoted || cursor_.escaped || cursor_.digits_left ||
+            cursor_.high || cursor_.key.empty() || stack_.empty()) return 0;
+        const auto& frame = stack_.back();
+        const auto* names = schema_ ? schema_->names(frame.node) : nullptr;
+        if (!names) names = names_;
+        if (!names) return 0;
+        const auto& prefix = cursor_.key;
+        char result = 0;
+        for (auto it = names->lower_bound(prefix); it != names->end(); ++it) {
+            if (it->compare(0, prefix.size(), prefix) != 0) break;
+            if (frame.keys.count(*it)) continue;
+            const bool end = it->size() == prefix.size();
+            const char c = end ? '"' : (*it)[prefix.size()];
+            if (!end && (c < 0x20 || static_cast<unsigned char>(c) >= 0x7f ||
+                         c == '"' || c == '\\')) return 0;
+            if (result && c != result) return 0;
+            result = c;
+        }
+        return result;
+    }
+
     bool allows(std::string_view bytes) const {
         Trial trial(stack_);
-        return Cursor(cursor_).scan(bytes, trial, names_);
+        return Cursor(cursor_).scan(bytes, trial, names_, schema_);
     }
 
     bool append(std::string_view bytes) {
         Trial trial(stack_);
         Cursor next = cursor_;
-        if (!next.scan(bytes, trial, names_)) return false;
+        if (!next.scan(bytes, trial, names_, schema_)) return false;
         cursor_ = std::move(next);
         trial.commit(stack_);
         return true;

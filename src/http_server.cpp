@@ -1,6 +1,7 @@
 #include "http_server.hpp"
 #include "cpu_affinity.hpp"
 #include "json_min.hpp"
+#include "tool_key_schema.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -34,8 +35,12 @@ int64_t now_steady_ms() {
 const char* parse_tool_keys(const json::Value& root, bool has_scheduler, GenerationRequest& req) {
     const auto* enabled = root.get("unique_tool_keys");
     const auto* vocabulary = root.get("tool_key_vocabulary");
+    const auto* schema = root.get("tool_key_schema");
     if (enabled && !enabled->is_bool()) return "unique_tool_keys must be a boolean";
+    if (schema && !schema->is_bool()) return "tool_key_schema must be a boolean";
+    const bool use_schema = schema && schema->b_val;
     if (!enabled || !enabled->b_val) {
+        if (use_schema) return "tool_key_schema requires unique_tool_keys=true";
         return vocabulary ? "tool_key_vocabulary requires unique_tool_keys=true" : nullptr;
     }
     if (!has_scheduler) return "unique_tool_keys requires the scheduler backend";
@@ -43,7 +48,9 @@ const char* parse_tool_keys(const json::Value& root, bool has_scheduler, Generat
         return "unique_tool_keys does not support continue_final_message";
     }
     if (req.format_opts.tools_json.empty()) return "unique_tool_keys requires enabled tools";
-    for (const auto& tool : root.at("tools").a_val) {
+    const auto& tools = root.at("tools").a_val;
+    if (use_schema && tools.size() != 1) return "tool_key_schema requires exactly one function tool";
+    for (const auto& tool : tools) {
         const auto* fn = tool.get("function");
         const auto* name = fn ? fn->get("name") : nullptr;
         if (!name || !name->is_string() || name->s_val.empty() ||
@@ -58,6 +65,13 @@ const char* parse_tool_keys(const json::Value& root, bool has_scheduler, Generat
             if (!key.is_string()) return "tool_key_vocabulary must contain only strings";
             keys->insert(key.s_val);
         }
+    }
+    if (use_schema) {
+        const auto* parameters = tools.front().at("function").get("parameters");
+        if (!parameters || !parameters->is_object()) {
+            return "tool_key_schema requires a function.parameters object";
+        }
+        req.sampling.key_schema = std::make_shared<sparkcu::ToolKeySchema>(*parameters);
     }
     req.sampling.tool_keys = std::move(keys);
     return nullptr;

@@ -173,8 +173,10 @@ static bool guard_tool_token(
         masked[j] = vals[j];
         if (best < 0 || vals[j] > vals[best]) best = j;
     }
-    if (best < 0) return false;
-    if (sp.temperature <= 0.0f) {
+    if (best < 0) {
+        chosen = filter.forced_token(tok);
+        if (chosen < 0) return false;
+    } else if (sp.temperature <= 0.0f) {
         chosen = ids[best];
     } else {
         std::vector<std::pair<int32_t, float>> probs;
@@ -1918,7 +1920,8 @@ public:
         for (const auto& sd : active_slots) {
             auto& ss = slots_[sd.slot_id];
             if (sd.sampling.tool_keys && !ss.key_filter) {
-                ss.key_filter = std::make_unique<sparkcu::ToolKeyFilter>(tok_.special(), sd.sampling.tool_keys);
+                ss.key_filter = std::make_unique<sparkcu::ToolKeyFilter>(
+                    tok_.special(), sd.sampling.tool_keys, sd.sampling.key_schema);
                 ss.key_filter->accept(tok_, sd.last_token);
             }
         }

@@ -1,5 +1,6 @@
 #include "../src/http_server.hpp"
 #include "../src/json_min.hpp"
+#include "../src/tool_key_schema.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -300,17 +301,27 @@ int main(int argc, char** argv) {
                 "\r\n\r\n" + body);
         };
         const std::string enabled = tools + R"("unique_tool_keys":true,)";
+        const std::string schema_tool =
+            R"("tools":[{"type":"function","function":{"name":"get_weather","parameters":)"
+            R"({"type":"object","properties":{"city":{"type":"string"}},"additionalProperties":false}}}],)";
+        const std::string schema_options = R"("unique_tool_keys":true,"tool_key_schema":true,)";
         CHECK(chat(port, enabled).find("400 Bad Request") != std::string::npos);
 
         struct TestScheduler final : IRequestScheduler {
             std::atomic<int> calls{0};
             std::atomic<bool> unique_only{false};
             std::atomic<bool> closed_keys{false};
+            std::atomic<bool> has_schema{false};
+            std::atomic<bool> city_only{false};
             uint64_t waiting_count() const override { return 0; }
             void submit_and_stream_request(const GenerationRequest& req, const TokenEmitFn&,
                                            GenerationStats& stats) override {
                 ++calls;
                 const auto& keys = req.sampling.tool_keys;
+                const auto& schema = req.sampling.key_schema;
+                has_schema = static_cast<bool>(schema);
+                const auto* names = schema ? schema->names(schema->root()) : nullptr;
+                city_only = names && *names == std::set<std::string>{"city"};
                 unique_only = keys && keys->empty();
                 closed_keys = keys && *keys == std::set<std::string>{"city", "unit", "🚀"};
                 stats.tool_key_resamples = 3;
@@ -327,6 +338,15 @@ int main(int argc, char** argv) {
                  tools + R"("unique_tool_keys":false,"tool_key_vocabulary":[],)",
                  enabled + R"("tool_key_vocabulary":"city",)",
                  enabled + R"("tool_key_vocabulary":["city",1],)",
+                 schema_tool + R"("tool_key_schema":true,)",
+                 schema_tool + R"("unique_tool_keys":false,"tool_key_schema":true,)",
+                 schema_tool + R"("unique_tool_keys":true,"tool_key_schema":"true",)",
+                 schema_tool + R"("tool_key_schema":null,)",
+                 tools + schema_options,
+                 schema_options + R"("tools":[{"function":{"name":"get_weather","parameters":[]}}],)",
+                 schema_options + R"("tools":[{"function":{"parameters":{}}}],)",
+                 schema_options + R"("tools":[{"function":{"name":"a","parameters":{}}},)"
+                                  R"({"function":{"name":"b","parameters":{}}}],)",
                  enabled + R"("tool_choice":"none",)",
                  enabled + R"("tool_choice":"missing",)",
                  enabled + R"("continue_final_message":true,)"}) {
@@ -338,6 +358,7 @@ int main(int argc, char** argv) {
         auto response = chat(target, enabled + R"("tool_choice":"get_weather",)");
         CHECK(json::parse(http_body(response)).at("usage").at("tool_key_resamples").as_int() == 3);
         CHECK(scheduler.unique_only);
+        CHECK(!scheduler.has_schema);
         auto stream = chat(target, enabled + R"("stream":true,"tool_key_vocabulary":["city","unit","\ud83d\ude80"],)");
         CHECK(scheduler.closed_keys);
         auto start = stream.find("data: {", stream.find("\"finish_reason\":\"stop\""));
@@ -349,9 +370,16 @@ int main(int argc, char** argv) {
         CHECK(chunk.at("choices").as_array().empty());
         CHECK(chat(target, enabled + R"("stream":true,"stream_options":{"include_usage":false},)")
               .find("tool_key_resamples") == std::string::npos);
-        CHECK(chat(target, tools + R"("unique_tool_keys":false,)").find("tool_key_resamples") == std::string::npos);
+        CHECK(chat(target, schema_tool + schema_options).find("200 OK") != std::string::npos);
+        CHECK(scheduler.city_only && scheduler.unique_only);
+        CHECK(chat(target, schema_tool + schema_options +
+                   R"("tool_key_vocabulary":["city","unit","\ud83d\ude80"],)").find("200 OK") != std::string::npos);
+        CHECK(scheduler.city_only && scheduler.closed_keys);
+        CHECK(chat(target, tools + R"("unique_tool_keys":false,"tool_key_schema":false,)")
+              .find("tool_key_resamples") == std::string::npos);
+        CHECK(!scheduler.has_schema);
         CHECK(!scheduler.unique_only && !scheduler.closed_keys);
-        CHECK(scheduler.calls == 4);
+        CHECK(scheduler.calls == 6);
         guarded.stop();
         std::printf("[PASS] Tool key validation and opt-in usage statistics\n");
     }

@@ -16,13 +16,17 @@ class ToolKeyFilter {
     chonk::MistralV15StreamParser parser_;
     chonk::StreamingUtf8Decoder utf8_;
     std::shared_ptr<const std::set<std::string>> names_;
+    std::shared_ptr<const ToolKeySchema> schema_;
     UniqueKeys keys_;
     int32_t tool_calls_, eos_;
 
 public:
     ToolKeyFilter(const chonk::SpecialTokenIds& ids,
-                  std::shared_ptr<const std::set<std::string>> names)
-        : parser_(ids), names_(std::move(names)), tool_calls_(ids.tool_calls), eos_(ids.eos) {
+                  std::shared_ptr<const std::set<std::string>> names,
+                  std::shared_ptr<const ToolKeySchema> schema = {})
+        : parser_(ids), names_(std::move(names)), schema_(std::move(schema)),
+          tool_calls_(ids.tool_calls), eos_(ids.eos) {
+        keys_.restrict_schema(schema_.get());
         if (names_ && !names_->empty()) keys_.restrict_names(names_.get());
     }
 
@@ -44,6 +48,15 @@ public:
         parser_ = std::move(parser);
         utf8_ = utf8;
         return true;
+    }
+
+    int32_t forced_token(const chonk::TekkenTokenizer& tok) const {
+        const char c = keys_.forced_byte();
+        if (!c) return -1;
+        const std::string_view byte(&c, 1);
+        const auto ids = tok.encode_single_thread(byte);
+        if (ids.size() != 1 || tok.is_special(ids[0]) || tok.token_bytes(ids[0]) != byte) return -1;
+        return ids[0];
     }
 
     bool accept(const chonk::TekkenTokenizer& tok, int32_t id) {

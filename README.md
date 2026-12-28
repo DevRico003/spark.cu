@@ -2,13 +2,14 @@
 
 ## Optional unique keys for function arguments
 
-This fork adds two request fields to the scheduled OpenAI
+This fork adds three request fields to the scheduled OpenAI
 `POST /v1/chat/completions` endpoint. The feature defaults to off.
 Add these fields to a request with enabled function tools.
 
 ```json
 {
   "unique_tool_keys": true,
+  "tool_key_schema": true,
   "tool_key_vocabulary": ["items", "name", "count"],
   "stream": true,
   "stream_options": {"include_usage": true}
@@ -23,18 +24,29 @@ Supply the union of **all** possible property names across the tools.
 Omit the vocabulary for open maps. With no vocabulary a duplicate
 becomes unambiguous only at its closing quote.
 
+Set `tool_key_schema` for one function with an object-valued
+`parameters` schema. The filter looks up the current object in this
+schema. It recognizes explicit closed objects, homogeneous arrays,
+direct local references into `$defs` and nullable `anyOf` pairs.
+An open or unsupported node uses the optional vocabulary or accepts
+arbitrary unique names. Omit the vocabulary if any path needs open keys.
+
 The scheduler checks the proposed tokens before emitting them. On a
 veto the sampler masks invalid continuations in the same 512 target
 candidates, then draws a replacement. Greedy mode takes the best allowed
 candidate. Later speculative tokens depend on the vetoed token and are
-discarded. If no candidate remains, only that request fails. Look for
+discarded. If the shortlist is exhausted, the filter can supply a
+required colon or the next ASCII byte shared by every matching name
+after a nonempty prefix. This includes the closing quote when the
+name has no other completion. It never supplies a value. If no legal
+continuation is available, only that request fails. Look for
 `usage.tool_key_resamples` in the response or final usage chunk.
 
 The filter supports native Mistral tool calls. It excludes continuation
 of partial assistant messages and the buffered legacy array format.
-It does not enforce a full JSON grammar or a per-object schema. Another
-name may be legal in a different object, and an open map permits novel
-names. Validate arguments and values in the client. A guarded request
+The filter does not enforce types, required properties, a full JSON
+grammar or the meaning of a field. An open map permits novel names.
+Validate arguments and values in the client. A guarded request
 uses the common batch path even when alone. This can affect speed and
 sampling, including greedy candidate selection for a mixed batch.
 Upstream benchmarks below describe the upstream version.
@@ -43,8 +55,9 @@ Build and run the checks with the model's tokenizer file.
 
 ```sh
 make spark-cu
-make build/unique_keys build/test_tool_key_filter build/test_http_server build/test_scheduler
+make build/unique_keys build/test_tool_key_schema build/test_tool_key_filter build/test_http_server build/test_scheduler
 ./build/unique_keys
+./build/test_tool_key_schema
 ./build/test_tool_key_filter
 ./build/test_http_server "$MODEL_DIR/tekken.json"
 ./build/test_scheduler "$MODEL_DIR/tekken.json"
@@ -52,7 +65,7 @@ make build/unique_keys build/test_tool_key_filter build/test_http_server build/t
 
 This branch also sizes the image position buffer to the configured
 sequence length. Image positions must fit in the current prefill.
-To disable filtering, omit both fields on subsequent requests.
+To disable filtering, omit all three fields on subsequent requests.
 
 ![spark.cu v10 — Bare-Metal CUDA 13 Inference Engine for NVIDIA DGX Spark](assets/benchmark_card.png)
 
