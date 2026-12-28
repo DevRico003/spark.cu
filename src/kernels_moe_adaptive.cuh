@@ -29,6 +29,16 @@
 
 namespace chonk::kernels {
 
+__device__ __forceinline__ float moe_ld_coh_f32(const float* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    float v;
+    asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(ptr));
+    return v;
+#else
+    return *ptr;
+#endif
+}
+
 // Shared device helper: exact NemoChonk score-space top-10 selection (256 threads/CTA, 1 CTA/token)
 // Matches `moe_router_topk10_score_space_kernel` bit-for-bit!
 __device__ __forceinline__ void moe_select_topk10_score_space_block(
@@ -44,7 +54,7 @@ __device__ __forceinline__ void moe_select_topk10_score_space_block(
 
     const int tid = threadIdx.x; // 256 threads
     for (int e = tid; e < num_experts; e += blockDim.x) {
-        float r = row[e];
+        float r = moe_ld_coh_f32(row + e);
         float s = 1.0f / (1.0f + expf(-r));
         float bias = (router_biases != nullptr) ? router_biases[e] : 0.0f;
         float key = s + bias;
@@ -816,7 +826,7 @@ __global__ void moe_route_entropy_k16_kernel(
     // Pass 1: Max logit across all E experts (in registers + warp/block reduce)
     float local_max = -3.402823466e+38f;
     for (int e = tid; e < E; e += blockDim.x) {
-        float r = row[e];
+        float r = moe_ld_coh_f32(row + e);
         if (r > local_max) local_max = r;
     }
 #pragma unroll
@@ -842,10 +852,10 @@ __global__ void moe_route_entropy_k16_kernel(
     float local_z = 0.0f;
     float local_s = 0.0f;
     for (int e = tid; e < E; e += blockDim.x) {
-        float u = row[e] - rmax;
+        float u = moe_ld_coh_f32(row + e) - rmax;
         float ev = expf(u);
         local_z += ev;
-        local_s += u * ev;
+        if (ev > 0.0f) local_s += u * ev;
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -867,11 +877,11 @@ __global__ void moe_route_entropy_k16_kernel(
         }
         if (lane == 0) {
             float H_norm = 0.0f;
-            if (E > 1 && vz > 0.0f) {
+            if (E > 1 && vz > 0.0f && isfinite(vz) && isfinite(vs)) {
                 float H_raw = logf(vz) - (vs / vz);
-                if (H_raw < 0.0f) H_raw = 0.0f;
+                if (!isfinite(H_raw) || H_raw < 0.0f) H_raw = 0.0f;
                 H_norm = H_raw / logf(static_cast<float>(E));
-                if (H_norm < 0.0f) H_norm = 0.0f;
+                if (!isfinite(H_norm) || H_norm < 0.0f) H_norm = 0.0f;
                 if (H_norm > 1.0f) H_norm = 1.0f;
             }
             s_H_norm = H_norm;

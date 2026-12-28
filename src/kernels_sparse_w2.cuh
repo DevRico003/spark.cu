@@ -1359,9 +1359,9 @@ __global__ void __launch_bounds__(192, 4) moe_w2_sparse_union_m2_4_kernel(
     const int warp_id = tid >> 5;  // 0..5
     const int lane    = tid & 31;
 
-    __shared__ uint8_t s_cnt_lpt[64];
-    __shared__ uint8_t s_u_order[64];
-    const bool use_lpt = (U <= 64);
+    __shared__ uint8_t s_cnt_lpt[128];
+    __shared__ uint8_t s_u_order[128];
+    const bool use_lpt = (U <= 128);
     if (use_lpt) {
         mxfp4_build_lpt_order_mask<MAX_M, 192>(d_unique_mask, U, s_cnt_lpt, s_u_order, tid);
     }

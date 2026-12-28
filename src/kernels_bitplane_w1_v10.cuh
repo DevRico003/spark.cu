@@ -1702,13 +1702,13 @@ __global__ void __launch_bounds__(128, 4) moe_w1_bitplane_v10_kernel(
     __shared__ uint4    sX[MAX_M][4][25];
     __shared__ float    sXAbsSum[MAX_M][24];
     __shared__ uint4    s_p01[TILE_R][12];      // 6 KiB (32), 12 KiB (64), or 24 KiB (128): Plane 0+1 for entire tile!
-    __shared__ uint8_t  s_u_order[160];         // LPT ordering up to U <= 160 (M <= 16, top_k = 10!)
+    __shared__ uint8_t  s_u_order[256];         // LPT ordering up to U <= 256 (M <= 16, k_stride <= 16!)
     __shared__ uint8_t  s_surv_loc[TILE_R];     // 32..128 B
     __shared__ uint32_t s_n_surv;
     __shared__ uint32_t s_nz_mask[MAX_M][TILE_KG]; // <= 128 B: 1-bit W1->W2 active mask
 
-    // LPT ordering up to U <= 160 (heavy multi-token experts dispatched first!)
-    const bool use_lpt = (U <= 160);
+    // LPT ordering up to U <= 256 (heavy multi-token experts dispatched first!)
+    const bool use_lpt = (U <= 256);
     if (use_lpt) {
         uint8_t* s_cnt_lpt = reinterpret_cast<uint8_t*>(&s_p01[0][0]);
         for (int u = tid; u < U; u += 128) {
