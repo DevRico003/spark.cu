@@ -163,7 +163,9 @@ __device__ __forceinline__ float block_sum_256(float v, float* s_warp, int warp,
         if (lane == 0) s_warp[0] = s;
     }
     __syncthreads();
-    return s_warp[0];
+    const float total = s_warp[0];
+    __syncthreads();
+    return total;
 }
 
 // Exact 512-element SMEM Bitonic Sort (descending by logit, ascending by vocab ID on tie)
@@ -2364,11 +2366,11 @@ __device__ __forceinline__ uint32_t dosa_compact_smem_topk(
                 run += v;
             }
         }
+        const uint32_t rem_u  = static_cast<uint32_t>(s_rem);
         __syncthreads();
 
         const uint32_t my_end = s_warp_sums[warp] + w_incl;
         const uint32_t my_beg = my_end - lsum;
-        const uint32_t rem_u  = static_cast<uint32_t>(s_rem);
         if (my_beg < rem_u && rem_u <= my_end) {
             uint32_t rem_cur = rem_u - my_beg;
             int chosen = b_hi;
@@ -2419,11 +2421,11 @@ __device__ __forceinline__ uint32_t dosa_compact_smem_topk(
                 run += v;
             }
         }
+        const uint32_t rem_u  = static_cast<uint32_t>(s_rem);
         __syncthreads();
 
         const uint32_t my_end = s_warp_sums[warp] + w_incl;
         const uint32_t my_beg = my_end - lsum;
-        const uint32_t rem_u  = static_cast<uint32_t>(s_rem);
         if (my_beg < rem_u && rem_u <= my_end) {
             uint32_t rem_cur = rem_u - my_beg;
             int chosen = b_lo;
@@ -2492,6 +2494,7 @@ __device__ __forceinline__ uint32_t dosa_compact_smem_topk(
     uint32_t idx_thresh = 0xFFFFFFFFu;
     if (n_gt + n_eq > static_cast<uint32_t>(topk)) {
         const int need_eq = topk - static_cast<int>(n_gt);
+        __syncthreads();
         if (tid == 0) {
             s_prefix = 0u;
             s_rem    = need_eq;
@@ -2894,8 +2897,10 @@ __global__ void __launch_bounds__(256, 1) dosa_exact_topk2048_v10_kernel(
                 s_prefix, s_rem, s_n_gt, s_n_eq);
             if (tid == 0) s_cand_cnt = topk;
             has_tau = true;
-            __syncthreads();
         }
+        // Barrier ensures all threads finish reading s_cand_cnt (or tid==0's reset)
+        // before the next page iteration's atomicAdd(&s_cand_cnt, 1).
+        __syncthreads();
     }
 
     // 4. Final exact compaction (if any new candidates arrived after last compaction) + ascending index sort!
@@ -3252,10 +3257,10 @@ __global__ void __launch_bounds__(256, 1) dosa_select_topk_from_cands_v10_kernel
                 run += v;
             }
         }
+        const uint32_t rem_u  = static_cast<uint32_t>(s_rem);
         __syncthreads();
         const uint32_t my_end = s_warp_sums[warp] + w_incl;
         const uint32_t my_beg = my_end - lsum;
-        const uint32_t rem_u  = static_cast<uint32_t>(s_rem);
         if (my_beg < rem_u && rem_u <= my_end) {
             uint32_t rem_cur = rem_u - my_beg;
             int chosen = b_hi;
@@ -3298,10 +3303,10 @@ __global__ void __launch_bounds__(256, 1) dosa_select_topk_from_cands_v10_kernel
                 run += v;
             }
         }
+        const uint32_t rem_u  = static_cast<uint32_t>(s_rem);
         __syncthreads();
         const uint32_t my_end = s_warp_sums[warp] + w_incl;
         const uint32_t my_beg = my_end - lsum;
-        const uint32_t rem_u  = static_cast<uint32_t>(s_rem);
         if (my_beg < rem_u && rem_u <= my_end) {
             uint32_t rem_cur = rem_u - my_beg;
             int chosen = b_lo;
@@ -3350,9 +3355,12 @@ __global__ void __launch_bounds__(256, 1) dosa_select_topk_from_cands_v10_kernel
     scan_hist_desc(0);
 
     const uint32_t tau_u32 = s_prefix;
+    const uint32_t n_gt    = s_n_gt;
+    const uint32_t n_eq    = s_n_eq;
     uint32_t idx_thresh = 0xFFFFFFFFu;
-    if (s_n_gt + s_n_eq > static_cast<uint32_t>(topk)) {
-        const int need_eq = topk - static_cast<int>(s_n_gt);
+    if (n_gt + n_eq > static_cast<uint32_t>(topk)) {
+        const int need_eq = topk - static_cast<int>(n_gt);
+        __syncthreads();
         if (tid == 0) { s_prefix = 0u; s_rem = need_eq; }
         for (int i = tid; i < 2048; i += 256) s_hist[i] = 0u;
         __syncthreads();
@@ -4449,10 +4457,10 @@ __global__ void __launch_bounds__(256, 1) dosa_select_topk_from_cands_dpos_v11_k
                 run += v;
             }
         }
+        const uint32_t rem_u  = static_cast<uint32_t>(s_rem);
         __syncthreads();
         const uint32_t my_end = s_warp_sums[warp] + w_incl;
         const uint32_t my_beg = my_end - lsum;
-        const uint32_t rem_u  = static_cast<uint32_t>(s_rem);
         if (my_beg < rem_u && rem_u <= my_end) {
             uint32_t rem_cur = rem_u - my_beg;
             int chosen = b_hi;
@@ -4495,10 +4503,10 @@ __global__ void __launch_bounds__(256, 1) dosa_select_topk_from_cands_dpos_v11_k
                 run += v;
             }
         }
+        const uint32_t rem_u  = static_cast<uint32_t>(s_rem);
         __syncthreads();
         const uint32_t my_end = s_warp_sums[warp] + w_incl;
         const uint32_t my_beg = my_end - lsum;
-        const uint32_t rem_u  = static_cast<uint32_t>(s_rem);
         if (my_beg < rem_u && rem_u <= my_end) {
             uint32_t rem_cur = rem_u - my_beg;
             int chosen = b_lo;
@@ -4550,6 +4558,7 @@ __global__ void __launch_bounds__(256, 1) dosa_select_topk_from_cands_dpos_v11_k
     uint32_t idx_thresh = 0xFFFFFFFFu;
     if (s_n_gt + s_n_eq > static_cast<uint32_t>(topk)) {
         const int need_eq = topk - static_cast<int>(s_n_gt);
+        __syncthreads();
         if (tid == 0) { s_prefix = 0u; s_rem = need_eq; }
         for (int i = tid; i < 2048; i += 256) s_hist[i] = 0u;
         __syncthreads();
@@ -5466,10 +5475,10 @@ __global__ void __launch_bounds__(256, 1) dosa_prefill_block_seed_tau_v10_kernel
                 run += v;
             }
         }
+        const uint32_t rem_u  = static_cast<uint32_t>(s_rem);
         __syncthreads();
         const uint32_t my_end = s_warp_sums[warp] + w_incl;
         const uint32_t my_beg = my_end - lsum;
-        const uint32_t rem_u  = static_cast<uint32_t>(s_rem);
         if (my_beg < rem_u && rem_u <= my_end) {
             uint32_t rem_cur = rem_u - my_beg;
             int chosen = b_hi;
@@ -5674,8 +5683,10 @@ __global__ void __launch_bounds__(256, 1) dosa_prefill_block_exact_topk2048_v10_
                 s_prefix, s_rem, s_n_gt, s_n_eq);
             if (tid == 0) s_cand_cnt = topk;
             has_tau = true;
-            __syncthreads();
         }
+        // Barrier ensures all threads finish reading s_cand_cnt (or tid==0's reset)
+        // before the next page iteration's atomicAdd(&s_cand_cnt, 1).
+        __syncthreads();
     }
 
     const int final_cnt = min(s_cand_cnt, 4096);

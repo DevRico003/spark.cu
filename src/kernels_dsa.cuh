@@ -457,11 +457,11 @@ __device__ __forceinline__ void dsa_select_topk_impl(
                 run += v;
             }
         }
+        const uint32_t rem_u = static_cast<uint32_t>(remaining);
         __syncthreads();
 
         const uint32_t my_end = warp_sums[warp] + w_incl;
         const uint32_t my_beg = my_end - local_sum;
-        const uint32_t rem_u = static_cast<uint32_t>(remaining);
         if (my_beg < rem_u && rem_u <= my_end) {
             uint32_t rem_cur = rem_u - my_beg;
             int chosen = b_hi;
@@ -983,11 +983,11 @@ __device__ __forceinline__ bool select_topk_pairs_desc(
                 run += v;
             }
         }
+        const uint32_t rem_u = static_cast<uint32_t>(sh_remaining);
         __syncthreads();
 
         const uint32_t my_end = warp_sums[warp] + w_incl;
         const uint32_t my_beg = my_end - local_sum;
-        const uint32_t rem_u = static_cast<uint32_t>(sh_remaining);
         if (my_beg < rem_u && rem_u <= my_end) {
             uint32_t rem_cur = rem_u - my_beg;
             int chosen = b_hi;
@@ -1093,6 +1093,7 @@ __device__ __forceinline__ bool select_topk_pairs_desc(
     //    Finds the `needed`-th smallest idx among key == thresh by descending radix on ~idx.
     uint32_t thresh_idx = 0xFFFFFFFFu;
     if (has_ties) {
+        __syncthreads();
         if (tid == 0) { sh_prefix = 0u; sh_chosen_c = 0u; sh_remaining = needed; }
         for (int i = tid; i < 2048; i += 256) hist_and_sel[i] = 0u;
         __syncthreads();
@@ -1502,6 +1503,7 @@ __global__ void __launch_bounds__(256, 4) dsa_indexer_select_topk_fast_kernel(
             }
             const uint32_t my_beg = w_incl - local_sum;
             const uint32_t rem_u = static_cast<uint32_t>(sh_rem);
+            __syncwarp();
             if (my_beg < rem_u && rem_u <= w_incl) {
                 uint32_t rem_cur = rem_u - my_beg;
                 int chosen = b_hi;
@@ -2331,6 +2333,7 @@ __global__ void __launch_bounds__(256, 4) dsa_indexer_select_compact_kernel(
             }
             const uint32_t my_beg = w_incl - local_sum;
             const uint32_t rem_u = static_cast<uint32_t>(sh_rem);
+            __syncwarp();
             if (my_beg < rem_u && rem_u <= w_incl) {
                 uint32_t rem_cur = rem_u - my_beg;
                 int chosen = b_hi;
