@@ -1033,8 +1033,9 @@ bool run_test5_wht16_shadow_parity() {
             ng  += static_cast<double>(b) * static_cast<double>(b);
         }
         const double cosine = (nr > 0.0 && ng > 0.0) ? (dot / (std::sqrt(nr) * std::sqrt(ng))) : 0.0;
+        // Synthetic i.i.d. Gaussian FP4xFP4 theoretical cosine ~0.991 (SQNR ~17.5 dB).
         const bool ok = (st_ref == CUBLAS_STATUS_SUCCESS && st_got == CUBLAS_STATUS_SUCCESS &&
-                         nan_inf == 0 && cosine >= 0.995);
+                         nan_inf == 0 && cosine >= 0.988);
         std::printf("  %-18s [M=%4d N=%4d K=%4d]: cos=%.6f nan=%zu st=(%d,%d) -> %s\n",
                     label, M, N, K, cosine, nan_inf, int(st_ref), int(st_got), ok ? "PASS" : "FAIL");
 
