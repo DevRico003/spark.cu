@@ -3791,8 +3791,10 @@ __global__ void __launch_bounds__(384, 3) wide_residual_write_and_read_rmsnorm_i
                 detail_misc_pdl::pdl_launch_dependents_if(pdl_mode);
             }
 
-            // Keep head rows [0..1535] (~9 MiB) L2-hot for the next GEMM starting at t=0!
-            const bool stream_y = (t >= 1536);
+            // Keep head rows L2-hot for the next GEMM starting at t=0:
+            //   WHT16-NVFP4 without BF16 Y_out is 1.5 KiB/row -> 8192 rows (~14 MiB < 24 MiB L2)!
+            //   Otherwise keep [0..1535] (~9 MiB) L2-hot.
+            const bool stream_y = (EMIT_WHT16_NV4 && Y_out == nullptr) ? (t >= 8192) : (t >= 1536);
             uint4* y_u4 = Y_out ? reinterpret_cast<uint4*>(Y_out + static_cast<size_t>(t) * static_cast<size_t>(D)) : nullptr;
             uint2* q_u2 = EMIT_MXFP8 ? reinterpret_cast<uint2*>(X_e4m3 + static_cast<size_t>(t) * static_cast<size_t>(D)) : nullptr;
             detail_wr_i8::emit_rmsnorm_chunk_i8<EMIT_MXFP8, EMIT_MXFP8, EMIT_WHT16_AMAX, EMIT_WHT16_NV4>(
@@ -3963,8 +3965,10 @@ __global__ void __launch_bounds__(384, 3) wide_residual_write_and_dual_read_rmsn
                 detail_misc_pdl::pdl_launch_dependents_if(pdl_mode);
             }
 
-            // Keep head rows [0..1023] (~12 MiB dual) L2-hot for the next MoE + Mixer starting at t=0!
-            const bool stream_y = (t >= 1024);
+            // Keep head rows L2-hot for the next MoE + Mixer starting at t=0:
+            //   Path B WHT16-NVFP4 without BF16 Y_out_b is 1.5 KiB/row -> 8192 rows (~14 MiB < 24 MiB L2)!
+            const bool stream_y_a = (t >= 1024);
+            const bool stream_y_b = (EMIT_WHT16_NV4_B && Y_out_b == nullptr) ? (t >= 8192) : (t >= 1536);
             const size_t row_off = static_cast<size_t>(t) * static_cast<size_t>(D);
 
             if (Y_out_a != nullptr || (EMIT_MXFP8_ANY && X_e4m3_a != nullptr) || do_amax_a) {
@@ -3973,8 +3977,8 @@ __global__ void __launch_bounds__(384, 3) wide_residual_write_and_dual_read_rmsn
                     if (X_e4m3_a != nullptr) {
                         uint2* qa_u2 = reinterpret_cast<uint2*>(X_e4m3_a + row_off);
                         // Path A feeds Shortcut MoE *after* DSA/GDP runs -> always stream (st.global.cs)
-                        // when Y_out_a == nullptr so Path B's L2-hot head rows [0..1023] stay pinned!
-                        const bool stream_a = (Y_out_a == nullptr) ? true : stream_y;
+                        // when Y_out_a == nullptr so Path B's L2-hot head rows stay pinned!
+                        const bool stream_a = (Y_out_a == nullptr) ? true : stream_y_a;
                         detail_wr_i8::emit_rmsnorm_chunk_i8<false, true, EMIT_WHT16_AMAX_ANY>(
                             mfa_bf16x2, sa, active, stream_a, tid, tid, t, D, T_stride,
                             nwa_u4, ya_u4, qa_u2, nullptr, X_sf_swiz_a, do_amax_a, cta_amax_a);
@@ -3982,12 +3986,12 @@ __global__ void __launch_bounds__(384, 3) wide_residual_write_and_dual_read_rmsn
                             X_e4m3_a, nullptr, X_sf_swiz_a, D, T, T_stride, t, tid, 384, true);
                     } else {
                         detail_wr_i8::emit_rmsnorm_chunk_i8<false, false, EMIT_WHT16_AMAX_ANY>(
-                            mfa_bf16x2, sa, active, stream_y, tid, tid, t, D, T_stride,
+                            mfa_bf16x2, sa, active, stream_y_a, tid, tid, t, D, T_stride,
                             nwa_u4, ya_u4, nullptr, nullptr, nullptr, do_amax_a, cta_amax_a);
                     }
                 } else {
                     detail_wr_i8::emit_rmsnorm_chunk_i8<false, false, EMIT_WHT16_AMAX_ANY>(
-                        mfa_bf16x2, sa, active, stream_y, tid, tid, t, D, T_stride,
+                        mfa_bf16x2, sa, active, stream_y_a, tid, tid, t, D, T_stride,
                         nwa_u4, ya_u4, nullptr, nullptr, nullptr, do_amax_a, cta_amax_a);
                 }
             }
@@ -3995,7 +3999,7 @@ __global__ void __launch_bounds__(384, 3) wide_residual_write_and_dual_read_rmsn
                 uint4* yb_u4 = Y_out_b ? reinterpret_cast<uint4*>(Y_out_b + row_off) : nullptr;
                 if constexpr (EMIT_WHT16_NV4_B) {
                     detail_wr_i8::emit_rmsnorm_chunk_i8<false, false, false, true>(
-                        mfb_bf16x2, sb, active, stream_y, tid, tid, t, D, T_stride,
+                        mfb_bf16x2, sb, active, stream_y_b, tid, tid, t, D, T_stride,
                         nwb_u4, yb_u4, nullptr, nullptr, nullptr, false, cta_amax_b,
                         X_nv4_e2m1_b, X_nv4_scales_b, nv4_scale_mult, nv4_enc_scale);
                     detail_wr_i8::zero_nvfp4_pad_rows(
@@ -4004,18 +4008,18 @@ __global__ void __launch_bounds__(384, 3) wide_residual_write_and_dual_read_rmsn
                     if (X_e4m3_b != nullptr) {
                         uint2* qb_u2 = reinterpret_cast<uint2*>(X_e4m3_b + row_off);
                         detail_wr_i8::emit_rmsnorm_chunk_i8<true, true, EMIT_WHT16_AMAX_ANY>(
-                            mfb_bf16x2, sb, active, stream_y, tid, tid, t, D, T_stride,
+                            mfb_bf16x2, sb, active, stream_y_b, tid, tid, t, D, T_stride,
                             nwb_u4, yb_u4, qb_u2, X_sf_T_b, X_sf_swiz_b, do_amax_b, cta_amax_b);
                         detail_wr_i8::zero_mxfp8_pad_rows<true, true>(
                             X_e4m3_b, X_sf_T_b, X_sf_swiz_b, D, T, T_stride, t, tid, 384, true);
                     } else {
                         detail_wr_i8::emit_rmsnorm_chunk_i8<false, false, EMIT_WHT16_AMAX_ANY>(
-                            mfb_bf16x2, sb, active, stream_y, tid, tid, t, D, T_stride,
+                            mfb_bf16x2, sb, active, stream_y_b, tid, tid, t, D, T_stride,
                             nwb_u4, yb_u4, nullptr, nullptr, nullptr, do_amax_b, cta_amax_b);
                     }
                 } else {
                     detail_wr_i8::emit_rmsnorm_chunk_i8<false, false, EMIT_WHT16_AMAX_ANY>(
-                        mfb_bf16x2, sb, active, stream_y, tid, tid, t, D, T_stride,
+                        mfb_bf16x2, sb, active, stream_y_b, tid, tid, t, D, T_stride,
                         nwb_u4, yb_u4, nullptr, nullptr, nullptr, do_amax_b, cta_amax_b);
                 }
             }

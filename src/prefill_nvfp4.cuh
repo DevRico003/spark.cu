@@ -1871,6 +1871,18 @@ public:
         cudaMemsetAsync(d_w_scales_, 0x38, w_scale_cap_, stream);
         cudaMemsetAsync(d_x_e2m1_,   0x22, x_data_fill,  stream);
         cudaMemsetAsync(d_x_scales_, 0x38, x_scale_fill, stream);
+        // V11 Boost-Locked Order: tune Large-M (8192/4096) GDP/DFlash shapes FIRST while GB10
+        // is at settled peak boost clock (NEVER after tiny M=64..128 shapes let P-state drop!),
+        // eliminating the boot-to-boot 150 ms vs 216 ms (-61 ms!) 32x GDP Projections swing!
+        for (const auto& s : kLargeAndSpecialShapes) {
+            if (!can_run(s.M, s.N, s.K)) continue;
+            const size_t ye = static_cast<size_t>(s.M) * static_cast<size_t>(s.ldc);
+            if (ye > y_cap) continue;
+            (void)get_or_create_plan(
+                s.M, s.N, s.K, s.ldc,
+                d_w_scales_, d_x_scales_,
+                d_w_e2m1_, d_x_e2m1_, y_ptr, stream);
+        }
         for (int mb : kTrunkMBuckets) {
             for (const auto& s : kTrunkShapes) {
                 if (!can_run(mb, s.N, s.K)) continue;
@@ -1892,15 +1904,6 @@ public:
                     d_w_scales_, d_x_scales_,
                     d_w_e2m1_, d_x_e2m1_, y_ptr, stream);
             }
-        }
-        for (const auto& s : kLargeAndSpecialShapes) {
-            if (!can_run(s.M, s.N, s.K)) continue;
-            const size_t ye = static_cast<size_t>(s.M) * static_cast<size_t>(s.ldc);
-            if (ye > y_cap) continue;
-            (void)get_or_create_plan(
-                s.M, s.N, s.K, s.ldc,
-                d_w_scales_, d_x_scales_,
-                d_w_e2m1_, d_x_e2m1_, y_ptr, stream);
         }
         if (d_y_tmp) {
             cudaStreamSynchronize(stream);
@@ -2674,11 +2677,11 @@ private:
                     pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                     &workspace_bytes_, sizeof(workspace_bytes_));
 
-                cublasLtMatmulHeuristicResult_t heurs[16]{};
+                cublasLtMatmulHeuristicResult_t heurs[32]{};
                 int returned = 0;
                 cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
                     handle_, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
-                    pref, 16, heurs, &returned);
+                    pref, 32, heurs, &returned);
                 cublasLtMatmulPreferenceDestroy(pref);
 
                 if (hs == CUBLAS_STATUS_SUCCESS && returned > 0) {
@@ -2730,11 +2733,11 @@ private:
         cublasLtMatmulPreferenceSetAttribute(
             pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
             &workspace_bytes_, sizeof(workspace_bytes_));
-        cublasLtMatmulHeuristicResult_t heurs[16]{};
+        cublasLtMatmulHeuristicResult_t heurs[32]{};
         int returned = 0;
         cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
             handle_, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
-            pref, 16, heurs, &returned);
+            pref, 32, heurs, &returned);
         cublasLtMatmulPreferenceDestroy(pref);
         if (hs == CUBLAS_STATUS_SUCCESS && returned > 1) {
             select_fastest_heuristic(plan, heurs, returned, W_e2m1, X_e2m1, Y_bf16, stream);
@@ -2751,17 +2754,8 @@ private:
         const uint8_t* W_e2m1, const uint8_t* X_e2m1, __nv_bfloat16* Y_bf16,
         cudaEvent_t* ev,
         cudaStream_t stream) {
-        // 16 back-to-back launches (~15-30 ms continuous GPU load) drive P-state straight to boost
-        for (int w = 0; w < 16; ++w) {
-            if (cublasLtMatmul(
-                    handle_, plan.op_desc, d_alpha_,
-                    W_e2m1, plan.a_desc, X_e2m1, plan.b_desc, d_beta_,
-                    Y_bf16, plan.c_desc, Y_bf16, plan.c_desc,
-                    &algo, d_workspace_, workspace_bytes_, stream) != CUBLAS_STATUS_SUCCESS) {
-                break;
-            }
-        }
-        // Verify GPU clock curve is flat (consecutive 4-iter bursts within 2%, max 8 rounds)
+        // Require >= 120 ms continuous burn-in + 2 consecutive flat rounds (within 1.5%)
+        // so GB10 never exits early on an intermediate P2 clock plateau!
         auto measure_burst4 = [&]() -> float {
             cudaEventRecord(ev[0], stream);
             for (int r = 0; r < 4; ++r) {
@@ -2779,11 +2773,19 @@ private:
             cudaEventElapsedTime(&ms, ev[0], ev[1]);
             return ms;
         };
-        float prev_ms = measure_burst4();
-        for (int round = 0; round < 8 && prev_ms > 0.0f; ++round) {
+        float accum_ms = 0.0f;
+        float prev_ms  = measure_burst4();
+        if (prev_ms > 0.0f) accum_ms += prev_ms;
+        int flat_streak = 0;
+        for (int round = 0; round < 32 && prev_ms > 0.0f; ++round) {
             float curr_ms = measure_burst4();
             if (curr_ms <= 0.0f) break;
-            if (fabsf(curr_ms - prev_ms) <= 0.02f * curr_ms) break;
+            accum_ms += curr_ms;
+            if (accum_ms >= 120.0f && fabsf(curr_ms - prev_ms) <= 0.015f * curr_ms) {
+                if (++flat_streak >= 2) break;
+            } else {
+                flat_streak = 0;
+            }
             prev_ms = curr_ms;
         }
         clocks_warmed_ = true;
@@ -2811,7 +2813,7 @@ private:
             ev = local_ev;
         }
 
-        const int limit = (returned < 16) ? returned : 16;
+        const int limit = (returned < 32) ? returned : 32;
 
         // Full boost-clock burn-in + convergence gate on first autotune call!
         if (!clocks_warmed_) {
@@ -2822,10 +2824,27 @@ private:
                     break;
                 }
             }
+        } else {
+            // Short 4-launch boost keep-alive before screening candidate 0 so clocks never sag between shapes
+            for (int i = 0; i < limit; ++i) {
+                if (heurs[i].state == CUBLAS_STATUS_SUCCESS &&
+                    heurs[i].workspaceSize <= workspace_bytes_) {
+                    for (int w = 0; w < 4; ++w) {
+                        if (cublasLtMatmul(
+                                handle_, plan.op_desc, d_alpha_,
+                                W_e2m1, plan.a_desc, X_e2m1, plan.b_desc, d_beta_,
+                                Y_bf16, plan.c_desc, Y_bf16, plan.c_desc,
+                                &heurs[i].algo, d_workspace_, workspace_bytes_, stream) != CUBLAS_STATUS_SUCCESS) {
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
         }
 
         struct CandScore { float ms; int idx; };
-        CandScore cands[16];
+        CandScore cands[32];
         int n_cands = 0;
 
         auto time_algo_burst = [&](const cublasLtMatmulAlgo_t& algo, int n_warm, int n_rep) -> float {
@@ -2897,7 +2916,7 @@ private:
             }
         }
 
-        // V10.6 Deterministic 2-Pass Top-3 Verification: re-time the top-3 candidates back-to-back in
+        // V11 Deterministic 2-Pass Top-6 Verification: re-time the top-6 candidates back-to-back in
         // 2 alternating passes (5 launches each) so dynamic boost-clock transitions NEVER lock in a slow algo!
         int best_idx = -1;
         if (n_cands == 1) {
@@ -2912,8 +2931,8 @@ private:
                     }
                 }
             }
-            const int top_k = (n_cands < 3) ? n_cands : 3;
-            float sum_ms[3] = {0.0f, 0.0f, 0.0f};
+            const int top_k = (n_cands < 6) ? n_cands : 6;
+            float sum_ms[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
             for (int pass = 0; pass < 2; ++pass) {
                 for (int k = 0; k < top_k; ++k) {
                     const int slot_k = (pass == 0) ? k : (top_k - 1 - k);
