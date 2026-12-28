@@ -1904,6 +1904,11 @@ public:
         const int B = static_cast<int>(active_slots.size());
         std::vector<chonk::BatchStepOutput> results(static_cast<size_t>(B));
         if (B <= 0) return results;
+        for (int b = 0; b < B; ++b) {
+            if (active_slots[b].force_close_think) {
+                slots_[active_slots[b].slot_id].think_ended = true;
+            }
+        }
 
         constexpr int kMaxB = chonk::NemoChonkEngine::kMaxBatchSlots;
         constexpr int kMaxMtpB = chonk::NemoChonkEngine::kMaxMtpBatchSlots;

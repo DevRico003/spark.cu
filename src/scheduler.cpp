@@ -229,9 +229,12 @@ bool ContinuousBatchScheduler::compute_prompt_logprobs(const std::vector<int32_t
 }
 
 void ContinuousBatchScheduler::snapshot_tokens(TokenCounters& out) const {
+    // Load completion tokens before locking prefill metrics so a scrape never observes
+    // decode tokens from a request whose prefill counters have not yet been published.
+    const uint64_t comp = total_completion_tokens_.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> lk(prefill_metrics_mutex_);
     out = prefill_metrics_;
-    out.total_completion_tokens = total_completion_tokens_.load(std::memory_order_relaxed);
+    out.total_completion_tokens = comp;
 }
 
 SchedulerStats ContinuousBatchScheduler::stats() const {

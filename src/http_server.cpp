@@ -738,7 +738,10 @@ double TokenCounters::record_prefill(int32_t prompt, int32_t cached, double ms) 
 void HttpServer::record_metrics(const GenerationStats& st) {
     std::lock_guard<std::mutex> lk(metrics_mutex_);
     total_requests_ += 1;
-    last_prefill_tok_s_ = completed_tokens_.record_prefill(st.prompt_tokens, st.cached_prefix_tokens, st.prefill_ms);
+    const double pf_tok_s = completed_tokens_.record_prefill(st.prompt_tokens, st.cached_prefix_tokens, st.prefill_ms);
+    if (st.prompt_tokens > 0 && st.prefill_ms > 0.0 && std::isfinite(st.prefill_ms)) {
+        last_prefill_tok_s_ = pf_tok_s;
+    }
     completed_tokens_.total_completion_tokens += static_cast<uint64_t>(std::max(0, st.completion_tokens));
     total_mtp_proposed_ += static_cast<uint64_t>(std::max(0, st.mtp_proposed));
     total_mtp_accepted_ += static_cast<uint64_t>(std::max(0, st.mtp_accepted));
@@ -958,9 +961,15 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
         << "# TYPE spark_cu_prompt_tokens_total counter\n"
         << "spark_cu_prompt_tokens_total " << m.total_prompt_tokens << "\n"
         << "vllm:prompt_tokens_total " << m.total_prompt_tokens << "\n"
+        << "# HELP vllm:prompt_tokens_cached_total Total prompt tokens served from prefix cache\n"
+        << "# TYPE vllm:prompt_tokens_cached_total counter\n"
         << "vllm:prompt_tokens_cached_total " << m.total_cached_prefix_tokens << "\n"
+        << "# HELP vllm:request_prefill_time_seconds Cumulative timed prefill duration in seconds\n"
+        << "# TYPE vllm:request_prefill_time_seconds summary\n"
         << "vllm:request_prefill_time_seconds_count " << m.timed_prefills << "\n"
         << "vllm:request_prefill_time_seconds_sum " << m.total_prefill_ms / 1000.0 << "\n"
+        << "# HELP vllm:request_prefill_kv_computed_tokens_sum Total uncached prompt tokens computed during timed prefills\n"
+        << "# TYPE vllm:request_prefill_kv_computed_tokens_sum counter\n"
         << "vllm:request_prefill_kv_computed_tokens_sum " << m.computed_prefill_tokens << "\n"
         << "# HELP spark_cu_completion_tokens_total Total completion tokens generated\n"
         << "# TYPE spark_cu_completion_tokens_total counter\n"
