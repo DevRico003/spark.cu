@@ -778,27 +778,62 @@ CHDF_HDR_SIZE = struct.calcsize(CHDF_HDR_FMT)
 
 
 class Chdf5TapDataset:
-    """Zero-RAM-bloat streaming memmap reader for `spark-cu --dump-dflash2-5tap` (`CHDF0005`) files."""
+    """Zero-RAM-bloat multi-shard streaming memmap reader for `spark-cu --dump-dflash2-5tap` (`CHDF0005`)."""
 
-    def __init__(self, path: str | Path, block_size: int = 16, ctx_len: int = 256, seed: int = 42) -> None:
-        self.path = Path(path)
-        with open(self.path, "rb") as fp:
-            hdr = fp.read(CHDF_HDR_SIZE)
-        magic, n_seqs, seq_len, hidden_dim, n_taps, _topk, vocab_size, _dtype, _res = struct.unpack(CHDF_HDR_FMT, hdr)
-        if magic != CHDF_MAGIC:
-            raise ValueError(f"Expected CHDF0005 magic in {self.path}, got {magic!r}")
-        self.n_seqs = int(n_seqs)
-        self.seq_len = int(seq_len)
-        self.hidden_dim = int(hidden_dim)
-        self.n_taps = int(n_taps)
-        self.vocab_size = int(vocab_size)
+    def __init__(
+        self,
+        paths: str | Path | Sequence[str | Path],
+        block_size: int = 16,
+        ctx_len: int = 160,
+        assistant_only: bool = True,
+        einst_token_id: int = 4,
+        seed: int = 42,
+    ) -> None:
+        if isinstance(paths, (str, Path)):
+            path_list = [Path(s.strip()) for s in str(paths).split(",") if s.strip()]
+        else:
+            path_list = [Path(p) for p in paths]
+        if not path_list:
+            raise ValueError("Chdf5TapDataset requires at least one .bin path")
+        self.paths = path_list
         self.block_size = int(block_size)
+        self.assistant_only = bool(assistant_only)
+        self.einst_token_id = int(einst_token_id)
+        self._shards: List[Tuple[int, np.memmap, int, int, int]] = []
+        self.n_seqs = 0
+        self.seq_len = 0
+        self.hidden_dim = 0
+        self.n_taps = 0
+        self.vocab_size = 0
+        for p in path_list:
+            with open(p, "rb") as fp:
+                hdr = fp.read(CHDF_HDR_SIZE)
+            magic, n_seqs, seq_len, hidden_dim, n_taps, _topk, vocab_size, _dtype, _res = struct.unpack(CHDF_HDR_FMT, hdr)
+            if magic != CHDF_MAGIC:
+                raise ValueError(f"Expected CHDF0005 magic in {p}, got {magic!r}")
+            rec_tok_bytes = int(seq_len) * 4
+            rec_tap_elems = int(seq_len) * int(n_taps) * int(hidden_dim)
+            rec_stride = rec_tok_bytes + rec_tap_elems * 2
+            mm = np.memmap(p, dtype=np.uint8, mode="r", offset=CHDF_HDR_SIZE)
+            self._shards.append((int(n_seqs), mm, int(seq_len), rec_tok_bytes, rec_stride))
+            self.n_seqs += int(n_seqs)
+            self.seq_len = int(seq_len)
+            self.hidden_dim = int(hidden_dim)
+            self.n_taps = int(n_taps)
+            self.vocab_size = int(vocab_size)
         self.ctx_len = int(min(ctx_len, max(16, self.seq_len - self.block_size - 1)))
-        self.rec_tok_bytes = self.seq_len * 4
-        self.rec_tap_elems = self.seq_len * self.n_taps * self.hidden_dim
-        self.rec_stride = self.rec_tok_bytes + self.rec_tap_elems * 2
-        self._mm = np.memmap(self.path, dtype=np.uint8, mode="r", offset=CHDF_HDR_SIZE)
         self.rng = np.random.default_rng(seed)
+
+    def _get_seq(self, g_idx: int) -> Tuple[np.ndarray, np.ndarray, int]:
+        rem = g_idx
+        for n_s, mm, sl, rtb, rs in self._shards:
+            if rem < n_s:
+                base = rem * rs
+                toks = np.frombuffer(mm[base : base + rtb], dtype="<i4")
+                taps_u16 = np.frombuffer(mm[base + rtb : base + rs], dtype="<u2").reshape(sl, self.n_taps * self.hidden_dim)
+                return toks, taps_u16, sl
+            rem -= n_s
+        raise IndexError(g_idx)
 
     def sample_batch(self, batch_size: int, device: torch.device, dtype: torch.dtype = torch.bfloat16) -> Dict[str, torch.Tensor]:
         B = int(batch_size)
@@ -809,14 +844,17 @@ class Chdf5TapDataset:
         tgt_out = torch.empty((B, K), dtype=torch.int64)
         for b in range(B):
             s = int(self.rng.integers(0, self.n_seqs))
-            base = s * self.rec_stride
-            toks = np.frombuffer(self._mm[base : base + self.rec_tok_bytes], dtype="<i4")
-            taps_u16 = np.frombuffer(
-                self._mm[base + self.rec_tok_bytes : base + self.rec_stride], dtype="<u2"
-            ).reshape(self.seq_len, self.n_taps * self.hidden_dim)
-            # Pick random anchor position >= L and <= seq_len - 1 - K
-            hi = max(L + 1, self.seq_len - K)
-            anc_pos = int(self.rng.integers(L, hi))
+            toks, taps_u16, sl = self._get_seq(s)
+            lo = L
+            hi = max(L + 1, sl - K)
+            if self.assistant_only:
+                # Sample strictly inside assistant completion after last [/INST] (token 4 in Tekken v15)
+                hits = np.flatnonzero(toks == self.einst_token_id)
+                if len(hits) > 0:
+                    a_start = int(hits[-1]) + 1
+                    if a_start < hi:
+                        lo = max(L, a_start)
+            anc_pos = int(self.rng.integers(lo, max(lo + 1, hi)))
             ctx_slice = taps_u16[anc_pos - L : anc_pos].copy()
             taps_bf16 = torch.from_numpy(ctx_slice).view(torch.bfloat16)
             taps_out[b] = taps_bf16.to(dtype)
@@ -827,6 +865,60 @@ class Chdf5TapDataset:
             "anchor_ids": anc_out.to(device, non_blocking=True),
             "target_ids": tgt_out.to(device, non_blocking=True),
         }
+
+
+def compute_selector_bilinear_loss(
+    model: DFlash2DraftModel,
+    logits: torch.Tensor,      # [B, K, V]
+    h_draft: torch.Tensor,     # [B, K, D]
+    anchor_ids: torch.Tensor,  # [B]
+    target_ids: torch.Tensor,  # [B, K]
+    decay_gamma: float = 0.85,
+    early_positions: int = 4,
+    early_boost: float = 1.75,
+    top_k: int = 32,
+) -> Tuple[torch.Tensor, float]:
+    """Exact differentiable replica of `dflash_candidate_selector_kernel` bilinear pair scoring over Top-32."""
+    bsz, k_pos, v_sz = logits.shape
+    kk = min(int(top_k), v_sz)
+    with torch.no_grad():
+        top_u, top_ids = torch.topk(logits.float(), kk, dim=-1)  # [B, K, kk]
+        # Guarantee ground-truth target_ids is in the candidate set (replace last slot if missing)
+        in_top = (top_ids == target_ids.unsqueeze(-1)).any(dim=-1)  # [B, K]
+        top_ids = top_ids.clone()
+        top_ids[..., -1] = torch.where(in_top, top_ids[..., -1], target_ids)
+        tgt_idx = (top_ids == target_ids.unsqueeze(-1)).to(torch.int64).argmax(dim=-1)  # [B, K]
+    # Re-gather differentiable unary logits for top_ids
+    u_sel = torch.gather(logits.float(), -1, top_ids)  # [B, K, kk]
+    h_sel = model.selector_hidden_proj(h_draft.to(model.selector_hidden_proj.weight.dtype)).float()  # [B, K, R]
+    pred_toks = torch.cat([anchor_ids.unsqueeze(1), target_ids[:, :-1]], dim=1).clamp(0, v_sz - 1)  # [B, K]
+    pred_vec = model.selector_pred_cb[pred_toks].float()  # [B, K, R]
+    ph = (pred_vec * h_sel).unsqueeze(2)                  # [B, K, 1, R]
+    succ_vec = model.selector_succ_cb[top_ids.clamp(0, v_sz - 1)].float()  # [B, K, kk, R]
+    pair_score = (ph * succ_vec).sum(dim=-1)              # [B, K, kk]
+    scores = u_sel + pair_score                           # [B, K, kk]
+
+    ce = F.cross_entropy(scores.reshape(-1, kk), tgt_idx.reshape(-1), reduction="none").view(bsz, k_pos)
+    pos_w = compute_streak_position_weights(k_pos, decay_gamma, early_positions, early_boost).to(scores.device)
+    loss = (ce * pos_w.unsqueeze(0)).mean()
+
+    with torch.no_grad():
+        # True sequential greedy selector streak (exact runtime inference simulation!)
+        curr_pred = anchor_ids.clamp(0, v_sz - 1)
+        streak = torch.zeros((bsz,), dtype=torch.float32, device=scores.device)
+        alive = torch.ones((bsz,), dtype=torch.bool, device=scores.device)
+        for p in range(k_pos):
+            pv = model.selector_pred_cb[curr_pred].float() * h_sel[:, p, :]          # [B, R]
+            sv = model.selector_succ_cb[top_ids[:, p, :].clamp(0, v_sz - 1)].float() # [B, kk, R]
+            sc = u_sel[:, p, :] + (pv.unsqueeze(1) * sv).sum(dim=-1)                 # [B, kk]
+            pick_k = sc.argmax(dim=-1)                                                # [B]
+            pick_id = torch.gather(top_ids[:, p, :], -1, pick_k.unsqueeze(-1)).squeeze(-1)
+            match = (pick_id == target_ids[:, p]) & alive
+            streak = streak + match.float()
+            alive = match
+            curr_pred = pick_id.clamp(0, v_sz - 1)
+        e_sel = float(streak.mean().item())
+    return loss, e_sel
 
 
 def load_base_embed_and_lm_head(base_model_dir: str | Path, model: DFlash2DraftModel, device: torch.device) -> None:
@@ -894,6 +986,62 @@ def _get_batch(batches: Any, step: int, batch_size: int, device: torch.device, d
     return batches[step % len(batches)]
 
 
+def evaluate_val_batches(
+    model: DFlash2DraftModel,
+    val_batches: Sequence[Dict[str, torch.Tensor]],
+    decay_gamma: float = 0.85,
+    early_positions: int = 4,
+    early_boost: float = 1.75,
+) -> Dict[str, float]:
+    was_train = model.training
+    model.eval()
+    device = next(model.parameters()).device
+    use_bf16 = device.type == "cuda"
+    tot_loss = 0.0
+    tot_sel_loss = 0.0
+    tot_e_raw = 0.0
+    tot_e_sel = 0.0
+    n = max(1, len(val_batches))
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+        for b in val_batches:
+            logits, h_draft = model(b["ctx_taps"], b["anchor_ids"], block_size=b["target_ids"].shape[1] + 1)
+            l_u, m = compute_streak_weighted_ce(
+                logits.float(), b["target_ids"], decay_gamma=decay_gamma, early_positions=early_positions, early_boost=early_boost
+            )
+            l_s, e_s = compute_selector_bilinear_loss(
+                model, logits, h_draft, b["anchor_ids"], b["target_ids"],
+                decay_gamma=decay_gamma, early_positions=early_positions, early_boost=early_boost,
+            )
+            tot_loss += float(l_u.item())
+            tot_sel_loss += float(l_s.item())
+            tot_e_raw += float(m["e_streak"])
+            tot_e_sel += float(e_s)
+    if was_train:
+        model.train()
+    return {
+        "val_loss": tot_loss / n,
+        "val_sel_loss": tot_sel_loss / n,
+        "val_e_raw": tot_e_raw / n,
+        "val_e_sel": tot_e_sel / n,
+    }
+
+
+def _build_dflash2_param_groups(model: DFlash2DraftModel, lr: float, weight_decay: float, cb_lr_scale: float = 0.25):
+    cb_ids = {id(model.selector_pred_cb), id(model.selector_succ_cb)}
+    main_p, cb_p = [], []
+    for p in model.parameters():
+        if not p.requires_grad:
+            continue
+        if id(p) in cb_ids:
+            cb_p.append(p)
+        else:
+            main_p.append(p)
+    groups = [{"params": main_p, "lr": lr, "weight_decay": weight_decay, "lr_scale": 1.0}]
+    if cb_p:
+        groups.append({"params": cb_p, "lr": lr * cb_lr_scale, "weight_decay": 0.0, "lr_scale": cb_lr_scale})
+    return groups
+
+
 def train_stock_v2(
     model: DFlash2DraftModel,
     batches: Any,
@@ -906,10 +1054,13 @@ def train_stock_v2(
     batch_size: int = 4,
     grad_accum: int = 1,
     log_every: int = 25,
+    selector_weight: float = 0.35,
+    val_batches: Optional[Sequence[Dict[str, torch.Tensor]]] = None,
+    eval_every: int = 500,
+    out_dir: Optional[str | Path] = None,
 ) -> List[Dict[str, float]]:
-    """Train DFlash2-v2 (`all_sliding=True`, WHT16-NVFP4 QAT on `fc`, streak-weighted CE)."""
+    """Train DFlash2-v2 (`all_sliding=True`, optional WHT16-NVFP4 QAT, joint selector bilinear + streak-weighted CE)."""
     model.cfg.set_all_sliding(True)
-    model.qat_fc = True
     for p in model.parameters():
         p.requires_grad_(True)
     model.embed_tokens.weight.requires_grad_(False)
@@ -919,40 +1070,64 @@ def train_stock_v2(
     use_bf16 = device.type == "cuda"
     in_dtype = torch.bfloat16 if use_bf16 else torch.float32
     opt = torch.optim.AdamW(
-        [p for p in model.parameters() if p.requires_grad],
-        lr=lr,
+        _build_dflash2_param_groups(model, lr=lr, weight_decay=weight_decay, cb_lr_scale=0.25),
         betas=(0.9, 0.95),
-        weight_decay=weight_decay,
     )
     model.train()
     history: List[Dict[str, float]] = []
-    warmup = max(1, steps // 10)
+    warmup = max(1, steps // 15)
     t0 = time.time()
+    best_e_sel = -1.0
+    if val_batches:
+        v0 = evaluate_val_batches(model, val_batches, decay_gamma, early_positions, early_boost)
+        best_e_sel = v0["val_e_sel"]
+        print(f"  [stock-v2 VAL step    0] val_loss={v0['val_loss']:.4f} | sel_loss={v0['val_sel_loss']:.4f} | E[L]_raw={v0['val_e_raw']:.3f} | E[L]_sel={v0['val_e_sel']:.3f}", flush=True)
     for step in range(steps):
         mult = cosine_lr_multiplier(step, steps, warmup_steps=warmup)
         for pg in opt.param_groups:
-            pg["lr"] = lr * mult
+            pg["lr"] = lr * mult * pg.get("lr_scale", 1.0)
 
         opt.zero_grad(set_to_none=True)
         loss_acc = 0.0
+        esel_acc = 0.0
         metrics: Dict[str, float] = {}
         for g in range(max(1, grad_accum)):
             batch = _get_batch(batches, step * max(1, grad_accum) + g, batch_size, device, in_dtype)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                logits, _ = model(batch["ctx_taps"], batch["anchor_ids"], block_size=batch["target_ids"].shape[1] + 1)
-                loss, m = compute_streak_weighted_ce(
+                logits, h_draft = model(batch["ctx_taps"], batch["anchor_ids"], block_size=batch["target_ids"].shape[1] + 1)
+                loss_u, m = compute_streak_weighted_ce(
                     logits.float(), batch["target_ids"], decay_gamma=decay_gamma, early_positions=early_positions, early_boost=early_boost
                 )
+                if selector_weight > 0.0:
+                    loss_s, e_s = compute_selector_bilinear_loss(
+                        model, logits, h_draft, batch["anchor_ids"], batch["target_ids"],
+                        decay_gamma=decay_gamma, early_positions=early_positions, early_boost=early_boost,
+                    )
+                    loss = loss_u + float(selector_weight) * loss_s
+                else:
+                    loss = loss_u
+                    e_s = float(m["e_streak"])
             (loss / float(max(1, grad_accum))).backward()
             loss_acc += float(loss.item()) / float(max(1, grad_accum))
+            esel_acc += float(e_s) / float(max(1, grad_accum))
             metrics = m
         torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
         opt.step()
         metrics["loss"] = loss_acc
+        metrics["e_sel"] = esel_acc
         metrics["lr"] = float(lr * mult)
         history.append(metrics)
         if log_every > 0 and (step == 0 or (step + 1) % log_every == 0 or step + 1 == steps):
-            print(f"  [stock-v2] step {step+1:4d}/{steps} | loss={loss_acc:.4f} | E[L]={metrics['e_streak']:.2f} | lr={lr*mult:.2e} | {time.time()-t0:.1f}s", flush=True)
+            print(f"  [stock-v2] step {step+1:4d}/{steps} | loss={loss_acc:.4f} | E[L]_raw={metrics['e_streak']:.2f} | E[L]_sel={esel_acc:.2f} | lr={lr*mult:.2e} | {time.time()-t0:.1f}s", flush=True)
+        if val_batches and eval_every > 0 and ((step + 1) % eval_every == 0 or step + 1 == steps):
+            vm = evaluate_val_batches(model, val_batches, decay_gamma, early_positions, early_boost)
+            tag = ""
+            if vm["val_e_sel"] > best_e_sel:
+                best_e_sel = vm["val_e_sel"]
+                tag = " *BEST*"
+                if out_dir is not None:
+                    model.save_pretrained(out_dir, extra_meta={"mode": "stock-v2", "best_step": str(step + 1), "val_e_sel": f"{best_e_sel:.4f}"})
+            print(f"  [stock-v2 VAL step {step+1:4d}] val_loss={vm['val_loss']:.4f} | sel_loss={vm['val_sel_loss']:.4f} | E[L]_raw={vm['val_e_raw']:.3f} | E[L]_sel={vm['val_e_sel']:.3f}{tag}", flush=True)
     return history
 
 
@@ -1217,11 +1392,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--mode", choices=["stock-v2", "blackfrost-adapter"], default="stock-v2")
     ap.add_argument("--init-dir", type=str, default="", help="Warm-start DFlash2 directory (e.g. tlwu/NemoChonk-Nano-95B-A7B-DFlash2)")
     ap.add_argument("--base-model-dir", type=str, default="", help="Target base model directory to load frozen embed_tokens & lm_head")
-    ap.add_argument("--data-path", type=str, default="", help="On-policy trace dump (CHDF0005 .bin, .pt cache, or .jsonl)")
+    ap.add_argument("--data-path", type=str, default="", help="On-policy trace dump (CHDF0005 .bin or comma-separated shards, .pt, or .jsonl)")
+    ap.add_argument("--val-path", type=str, default="", help="Optional held-out CHDF0005 .bin validation file for periodic E[L]_sel eval & best-checkpoint saving")
+    ap.add_argument("--eval-every", type=int, default=500, help="Evaluate on --val-path every N steps")
     ap.add_argument("--out-dir", type=str, default="", help="Output directory for spark.cu --dflash compatible checkpoint")
     ap.add_argument("--batch-size", type=int, default=4, help="Micro-batch size for CHDF0005 streaming")
     ap.add_argument("--grad-accum", type=int, default=4, help="Gradient accumulation steps")
-    ap.add_argument("--ctx-len", type=int, default=256, help="Context tap window length sampled per CHDF0005 block")
+    ap.add_argument("--ctx-len", type=int, default=160, help="Context tap window length sampled per CHDF0005 block")
+    ap.add_argument("--assistant-only", action="store_true", default=True, help="Sample CHDF0005 anchor strictly inside assistant completions (after [/INST])")
+    ap.add_argument("--no-assistant-only", dest="assistant_only", action="store_false")
+    ap.add_argument("--selector-weight", type=float, default=0.35, help="Weight of joint CandidateSelector bilinear pair-scoring CE loss")
     ap.add_argument("--all-sliding", action="store_true", default=True, help="Force all_sliding=true (1M context safe)")
     ap.add_argument("--no-all-sliding", dest="all_sliding", action="store_false")
     ap.add_argument("--qat-fc", action="store_true", default=True, help="Enable WHT16-NVFP4 fake-quant QAT on fc")
@@ -1273,20 +1453,32 @@ def main() -> int:
     if args.base_model_dir:
         load_base_embed_and_lm_head(args.base_model_dir, model, device=device)
 
-    dp = Path(args.data_path)
-    if dp.suffix == ".bin":
-        batches: Any = Chdf5TapDataset(dp, block_size=cfg.block_size, ctx_len=args.ctx_len)
-        n_batches_desc = f"CHDF0005(n_seqs={batches.n_seqs}, seq_len={batches.seq_len}, ctx={batches.ctx_len})"
+    if args.data_path.endswith(".bin") or "," in args.data_path:
+        batches: Any = Chdf5TapDataset(
+            args.data_path, block_size=cfg.block_size, ctx_len=args.ctx_len, assistant_only=args.assistant_only
+        )
+        n_batches_desc = f"CHDF0005(n_seqs={batches.n_seqs}, seq_len={batches.seq_len}, ctx={batches.ctx_len}, asst_only={args.assistant_only})"
     else:
+        dp = Path(args.data_path)
         batches = load_dflash2_trace_batches(dp, device=device)
         if not batches:
             print(f"Error: No valid trace batches loaded from {args.data_path}", file=sys.stderr)
             return 2
         n_batches_desc = str(len(batches))
 
+    val_batches_list: Optional[List[Dict[str, torch.Tensor]]] = None
+    if args.val_path:
+        vds = Chdf5TapDataset(
+            args.val_path, block_size=cfg.block_size, ctx_len=args.ctx_len,
+            assistant_only=args.assistant_only, seed=999,
+        )
+        v_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+        val_batches_list = [vds.sample_batch(8, device=device, dtype=v_dtype) for _ in range(32)]
+
     print(
         f"[train_dflash2_v11] mode={args.mode} | layers={cfg.num_hidden_layers} | "
-        f"all_sliding={cfg.all_sliding} | qat_fc={args.qat_fc} | data={n_batches_desc} | device={device}"
+        f"all_sliding={cfg.all_sliding} | qat_fc={args.qat_fc} | qat_all={args.qat_all_layers} | "
+        f"sel_w={args.selector_weight} | data={n_batches_desc} | device={device}"
     )
 
     if args.mode == "stock-v2":
@@ -1294,11 +1486,16 @@ def main() -> int:
             model, batches, steps=args.steps, lr=args.lr, weight_decay=args.weight_decay,
             decay_gamma=args.streak_gamma, early_positions=args.early_positions, early_boost=args.early_boost,
             batch_size=args.batch_size, grad_accum=args.grad_accum,
+            selector_weight=args.selector_weight, val_batches=val_batches_list,
+            eval_every=args.eval_every, out_dir=args.out_dir if val_batches_list else None,
         )
         print(
             f"  [stock-v2] Done {len(hist)} steps in {time.time() - t0:.1f}s | "
-            f"loss {hist[0]['loss']:.4f} -> {hist[-1]['loss']:.4f} | E[L]={hist[-1]['e_streak']:.2f}"
+            f"loss {hist[0]['loss']:.4f} -> {hist[-1]['loss']:.4f} | E[L]_raw={hist[-1]['e_streak']:.2f} | E[L]_sel={hist[-1]['e_sel']:.2f}"
         )
+        if val_batches_list:
+            print(f"[train_dflash2_v11] Best validation checkpoint saved to {args.out_dir}!")
+            return 0
     else:
         h1, h2 = train_blackfrost_adapter(
             model, batches,
