@@ -3,6 +3,7 @@
 #include "config.hpp"
 #include "draft_context.hpp"
 #include "safetensors.hpp"
+#include "scratch_policy.hpp"
 #include "vmm_slab.hpp"
 
 #include <cuda_runtime.h>
@@ -1525,6 +1526,8 @@ public:
     const float* d_logits() const { return d_logits_; }
     cudaStream_t stream() const { return stream_; }
     int current_seq_len() const { return seq_len_; }
+    uint64_t graph_destroy_count() const { return scratch_ctrl_.graph_destroy_count; }
+    uint64_t prefill_realloc_count() const { return scratch_ctrl_.prefill_realloc_count; }
 
 private:
     NemoChonkConfig cfg_;
@@ -1750,8 +1753,27 @@ private:
     int max_batch_tokens_ = 64;
     int hidden_cap_tokens_ = 0;
     int last_prefill_hidden_rows_ = 0;
+    struct HiddenPool {
+        __nv_bfloat16* final_hidden = nullptr;
+        __nv_bfloat16* mtp_h_out = nullptr;
+        __nv_bfloat16* eagle3_taps = nullptr;
+    };
+    DualScratchController scratch_ctrl_;
+    std::vector<void*> decode_scratch_ptrs_;
+    std::vector<void*> prefill_scratch_ptrs_;
+    HiddenPool decode_hidden_;
+    HiddenPool prefill_hidden_;
+    bool scratch_teardown_ = false;
+    void ensure_fixed_scratch();
     void ensure_scratch(int T);
-    void ensure_hidden_capacity(int total_T);
+    void ensure_hidden_capacity_impl(int total_T, bool mtp_only_write);
+    void ensure_hidden_capacity(int total_T) { ensure_hidden_capacity_impl(total_T, false); }
+    void ensure_mtp_hidden_capacity(int T) { ensure_hidden_capacity_impl(T, true); }
+    void bind_scratch_pool(const std::vector<void*>& pool);
+    void free_scratch_pool(std::vector<void*>& pool);
+    const __nv_bfloat16* resolve_taps_for_hidden(const void* h_ptr) const;
+    template <typename Visitor>
+    void for_each_growable_scratch(Visitor&& visit);
     void ensure_prefill_w_buf();
     void ensure_gdp_chunk_ws(int T);
     void free_gdp_chunk_ws();

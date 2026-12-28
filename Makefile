@@ -40,7 +40,8 @@ CORE_HDRS   := $(SRC_DIR)/json_min.hpp $(SRC_DIR)/config.hpp $(SRC_DIR)/safetens
                $(SRC_DIR)/think_guard.hpp $(SRC_DIR)/scheduler.hpp $(SRC_DIR)/vision.hpp \
                $(SRC_DIR)/prefix_plan.hpp $(SRC_DIR)/kv_budget.hpp $(SRC_DIR)/draft_context.hpp \
                $(SRC_DIR)/image_decode.hpp $(SRC_DIR)/suffix_automaton.hpp \
-               $(SRC_DIR)/vmm_slab.hpp $(SRC_DIR)/kv_disk_store.hpp $(SRC_DIR)/cpu_affinity.hpp
+               $(SRC_DIR)/vmm_slab.hpp $(SRC_DIR)/kv_disk_store.hpp $(SRC_DIR)/cpu_affinity.hpp \
+               $(SRC_DIR)/scratch_policy.hpp
 KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DIR)/kernels_fp8.cuh \
                $(SRC_DIR)/kernels_gdp.cuh $(SRC_DIR)/kernels_dsa.cuh $(SRC_DIR)/kernels_misc.cuh \
                $(SRC_DIR)/kernels_sm121_prefill.cuh $(SRC_DIR)/prefill_fp8.cuh $(SRC_DIR)/prefill_nvfp4.cuh \
@@ -57,12 +58,12 @@ KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DI
                $(SRC_DIR)/v11_fitq_eora_format.hpp $(SRC_DIR)/kernels_fitq_eora_v11.cuh
 
 .PHONY: all host cuda bench engine spark-cu test_host test_loader test_tekken test_http_server \
-        test_spec_tree test_suffix_automaton test_sparse_w2 test_nvfp4_wht16 test_gdp_v8 test_prefill_v8 \
-        test_topk_equiv test_v107_wr_race test_affq4_lm_head test_v11_prefill_wave2c test_v11_tree_dflash_dosa test_v11_entropy_k16 test_draft_context test_batched_suffix test_mtp_adaptive bench_indexer clean
+        test_spec_tree test_suffix_automaton test_scratch_policy test_sparse_w2 test_nvfp4_wht16 test_gdp_v8 test_prefill_v8 \
+        test_topk_equiv test_v107_wr_race test_affq4_lm_head test_v11_prefill_wave2c test_v11_tree_dflash_dosa test_v11_entropy_k16 test_draft_context test_batched_suffix test_mtp_adaptive bench_indexer test_gemv_bf16_m32 clean
 
 all: engine
 
-host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_suffix_automaton
+host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_suffix_automaton $(BUILD_DIR)/test_scratch_policy
 
 cuda: bench engine
 
@@ -93,6 +94,8 @@ test_batched_suffix: $(BUILD_DIR)/test_batched_suffix
 	./$(BUILD_DIR)/test_batched_suffix
 test_mtp_adaptive: $(BUILD_DIR)/test_mtp_adaptive
 	./$(BUILD_DIR)/test_mtp_adaptive
+test_gemv_bf16_m32: $(BUILD_DIR)/test_gemv_bf16_m32
+test_scratch_policy: $(BUILD_DIR)/test_scratch_policy
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -124,13 +127,17 @@ $(BUILD_DIR)/test_batched_suffix: $(TEST_DIR)/test_batched_suffix.cpp $(SRC_DIR)
 $(BUILD_DIR)/test_mtp_adaptive: $(TEST_DIR)/test_mtp_adaptive.cpp $(SRC_DIR)/mtp_adaptive.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_mtp_adaptive.cpp $(LDFLAGS) -o $@
 
-test_host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_draft_context $(BUILD_DIR)/test_batched_suffix $(BUILD_DIR)/test_mtp_adaptive
+$(BUILD_DIR)/test_scratch_policy: $(TEST_DIR)/test_scratch_policy.cpp $(SRC_DIR)/scratch_policy.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_scratch_policy.cpp $(LDFLAGS) -o $@
+
+test_host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_draft_context $(BUILD_DIR)/test_batched_suffix $(BUILD_DIR)/test_mtp_adaptive $(BUILD_DIR)/test_scratch_policy
 	./$(BUILD_DIR)/test_loader
 	./$(BUILD_DIR)/test_tekken
 	./$(BUILD_DIR)/test_http_server
 	./$(BUILD_DIR)/test_draft_context
 	./$(BUILD_DIR)/test_batched_suffix
 	./$(BUILD_DIR)/test_mtp_adaptive
+	./$(BUILD_DIR)/test_scratch_policy
 
 $(BUILD_DIR)/bench_mxfp4_fp8: $(TEST_DIR)/bench_mxfp4_fp8.cu $(KERNEL_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@
@@ -187,6 +194,9 @@ $(BUILD_DIR)/test_v11_tree_dflash_dosa: $(TEST_DIR)/test_v11_tree_dflash_dosa.cu
 	$(NVCC) $(NVCCFLAGS) $< -o $@
 
 $(BUILD_DIR)/test_v11_entropy_k16: $(TEST_DIR)/test_v11_entropy_k16.cu $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $< -o $@
+
+$(BUILD_DIR)/test_gemv_bf16_m32: $(TEST_DIR)/test_gemv_bf16_m32.cu $(KERNEL_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@
 
 clean:
