@@ -1329,6 +1329,14 @@ static inline bool v11_dflash_fused_nv4_enabled() {
     return en;
 }
 
+static inline bool v11_dflash_graph_ingest_enabled() {
+    static const bool en = []() {
+        const char* e = std::getenv("SPARK_V11_DFLASH_GRAPH_INGEST");
+        return !(e && std::atoi(e) == 0);
+    }();
+    return en;
+}
+
 // V11 Wave 1C (12K+ Prefill Core) A/B env-var toggles (silicon-verified GB10 defaults):
 static inline int v11_pf_fused_gdp_bd() {
     static const int mode = []() {
@@ -1530,6 +1538,8 @@ void NemoChonkEngine::destroy_graphs() {
         destroy_exec(g_dflash_draft_[m]);
         g_dflash_draft_key_[m] = -1;
         if (m <= 16) {
+            destroy_exec(g_dflash_ingest_[m]);
+            g_dflash_ingest_key_[m] = -1;
             for (int ts = 0; ts <= 16; ++ts) {
                 destroy_exec(g_dflash_fused_[m][ts]);
                 g_dflash_fused_key_[m][ts] = -1;
@@ -15807,6 +15817,11 @@ void NemoChonkEngine::load_dflash2(const std::string& dir) {
         const char* e = std::getenv("SPARK_V11_DFLASH_FAST");
         return (e != nullptr) && (std::atoi(e) != 0);
     }();
+    const bool v11_df_fc_nv4 = [&]() {
+        const char* e = std::getenv("SPARK_V11_DFLASH_FC_NV4");
+        if (e != nullptr) return std::atoi(e) != 0;
+        return v11_df_fast;
+    }();
     const bool v11_df_fp8_kv = []() {
         const char* e = std::getenv("SPARK_V11_DFLASH_FP8_KV");
         return (e != nullptr) && (std::atoi(e) != 0);
@@ -15815,8 +15830,8 @@ void NemoChonkEngine::load_dflash2(const std::string& dir) {
     dflash_fp8_kv_ = v11_df_fp8_kv && (dflash_w_.head_dim == 128);
 
     const WeightDType qdt = opts_.quant_dflash;
-    // Wave 1A Zero-Trunk-KL Diet: quantize fc [3072, 15360] from BF16 (94.4 MB) -> WHT16-NVFP4 (26.5 MB)!
-    const WeightDType fc_dt = (dflash_fast_enabled_ && qdt != WeightDType::BF16)
+    // Toggleable fc [3072, 15360] BF16 (94.4 MB) -> WHT16-NVFP4 (26.5 MB) via SPARK_V11_DFLASH_FC_NV4=1 (or SPARK_V11_DFLASH_FAST=1)
+    const WeightDType fc_dt = (v11_df_fc_nv4 && qdt != WeightDType::BF16)
                                   ? WeightDType::WHT16_NVFP4
                                   : WeightDType::BF16;
     dflash_w_.fc = load_linear(dst, "fc.weight", fc_dt);
@@ -15911,9 +15926,10 @@ void NemoChonkEngine::load_dflash2(const std::string& dir) {
 
     if (opts_.verbose) {
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        std::printf("  [DFlash2] Loaded %dL block-diffusion drafter from %s in %.2f s | block=%d quant=%d fc=%d fp8_kv=%d fast=%d q=%d kv=%d inter=%d k=%d causal=%d win=%d all_sl=%d tap_ckpt=%d max_ctx=%d\n",
+        std::printf("  [DFlash2] Loaded %dL block-diffusion drafter from %s in %.2f s | block=%d quant=%d fc=%d fc_nv4=%d graph_ingest=%d fp8_kv=%d fast=%d q=%d kv=%d inter=%d k=%d causal=%d win=%d all_sl=%d tap_ckpt=%d max_ctx=%d\n",
                     dflash_w_.num_layers, dir.c_str(), dt, dflash_block_size(), static_cast<int>(qdt),
-                    static_cast<int>(fc_dt), int(dflash_fp8_kv_), int(dflash_fast_enabled_),
+                    static_cast<int>(fc_dt), int(v11_df_fc_nv4), int(v11_dflash_graph_ingest_enabled()),
+                    int(dflash_fp8_kv_), int(dflash_fast_enabled_),
                     dflash_w_.n_q_heads, dflash_w_.n_kv_heads, dflash_w_.inter_dim, dflash_w_.conv_kernel,
                     int(dflash_w_.is_causal), df_window, int(dflash_w_.all_sliding), int(dflash_w_.tap_by_ckpt_idx), dflash_max_ctx_);
     }
@@ -16000,6 +16016,32 @@ void NemoChonkEngine::dflash_ingest_taps_on_stream(const __nv_bfloat16* d_taps, 
     }
 }
 
+void NemoChonkEngine::dflash_ingest_last_taps_graphed(int n_tokens, int pos_start) {
+    if (!dflash_w_.loaded || n_tokens <= 0) return;
+    if (pos_start < 0 || pos_start + n_tokens > dflash_max_ctx_) return;
+    if (!opts_.enable_cuda_graph || !v11_dflash_graph_ingest_enabled() || n_tokens > 16) {
+        dflash_ingest_taps_on_stream(d_dflash_taps_, n_tokens, pos_start, nullptr);
+        return;
+    }
+    ensure_scratch(n_tokens);
+    CHONK_CUDA_CHECK(cudaMemcpyAsync(d_dflash_pos_, &pos_start, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    const int key = 1 | (dflash_fp8_kv_ ? 2 : 0) | (dflash_w_.fc.is_wht16() ? 4 : 0) | (dflash_fast_enabled_ ? 8 : 0);
+    auto& g_ref = g_dflash_ingest_[n_tokens];
+    auto& k_ref = g_dflash_ingest_key_[n_tokens];
+    if (g_ref == nullptr || k_ref != key) {
+        if (g_ref) { cudaGraphExecDestroy(g_ref); g_ref = nullptr; }
+        CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        cudaGraph_t graph = nullptr;
+        CHONK_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+        dflash_ingest_taps_on_stream(d_dflash_taps_, n_tokens, 0, d_dflash_pos_);
+        CHONK_CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
+        CHONK_CUDA_CHECK(cudaGraphInstantiate(&g_ref, graph, nullptr, nullptr, 0));
+        cudaGraphDestroy(graph);
+        k_ref = key;
+    }
+    CHONK_CUDA_CHECK(cudaGraphLaunch(g_ref, stream_));
+}
+
 void NemoChonkEngine::dflash_ingest_from_last_taps(int slot, int n_tokens, int pos_start) {
     if (!dflash_w_.loaded || slot < 0 || slot >= 4 || n_tokens <= 0) return;
     if (dflash_cache_slot_ != slot || dflash_cache_ctx_len_ != pos_start) return;
@@ -16007,7 +16049,7 @@ void NemoChonkEngine::dflash_ingest_from_last_taps(int slot, int n_tokens, int p
         dflash_cache_slot_ = -1;
         return;
     }
-    dflash_ingest_taps_on_stream(d_dflash_taps_, n_tokens, pos_start, nullptr);
+    dflash_ingest_last_taps_graphed(n_tokens, pos_start);
     dflash_cache_ctx_len_ = pos_start + n_tokens;
 }
 
@@ -16276,9 +16318,9 @@ void NemoChonkEngine::step_dflash_fused_c1(
     ensure_hidden_capacity(B);
     ensure_scratch(std::max(B, T_sync));
 
-    // 1. Async Tap Ingest from previous round's accepted tokens (zero host sync, eliminates T_sync graph explosion!)
+    // 1. Async Graphed Tap Ingest from previous round's accepted tokens (zero host sync, device pos!)
     if (T_sync > 0) {
-        dflash_ingest_taps_on_stream(d_dflash_taps_, T_sync, ingest_pos, nullptr);
+        dflash_ingest_last_taps_graphed(T_sync, ingest_pos);
     }
 
     CHONK_CUDA_CHECK(cudaMemcpyAsync(d_dflash_anchor_tok_, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
@@ -16546,9 +16588,9 @@ void NemoChonkEngine::step_dflash_tree_fused_c1(
     ensure_hidden_capacity(std::max(B, run_eagle ? eagle_n_sync : 1));
     ensure_scratch(std::max({B, T_sync, run_eagle ? eagle_n_sync : 1}));
 
-    // 1. Async Tap Ingest from previous round's accepted tokens (zero host sync!)
+    // 1. Async Graphed Tap Ingest from previous round's accepted tokens (zero host sync!)
     if (T_sync > 0) {
-        dflash_ingest_taps_on_stream(d_dflash_taps_, T_sync, ingest_pos, nullptr);
+        dflash_ingest_last_taps_graphed(T_sync, ingest_pos);
     }
 
     // 1b. Optional Parallel EAGLE-3 d0 Alt-Arm (runs async on stream_ right before captured graph!)
@@ -21698,10 +21740,45 @@ void NemoChonkEngine::prewarm_batch_graphs(int max_b) {
         }
         reset_slot(0, false);
     }
+    // V11 Surgeon L: Pre-warm DFlash2 fused C1 graphs g_dflash_fused_[B][0] for B in {8, 12, 16}
+    // (+ graphed tap ingest g_dflash_ingest_[1..df_max_b]) on slot 0 -> ZERO cold captures during serving!
+    int warmed_df = 0;
+    int warmed_df_ingest = 0;
+    if (dflash_w_.loaded && dflash_max_ctx_ >= 16) {
+        const int df_max_b = dflash_block_size();
+        ensure_slot_pages(0, 0, 32);
+        ensure_scratch(16);
+        ensure_hidden_capacity(16);
+        CHONK_CUDA_CHECK(cudaMemsetAsync(
+            d_dflash_taps_, 0,
+            static_cast<size_t>(16) * 5 * dflash_w_.dim * sizeof(__nv_bfloat16), stream_));
+        if (v11_dflash_graph_ingest_enabled()) {
+            for (int ts = 1; ts <= df_max_b; ++ts) {
+                dflash_ingest_last_taps_graphed(ts, 0);
+                ++warmed_df_ingest;
+            }
+        } else {
+            dflash_ingest_taps_on_stream(d_dflash_taps_, 1, 0, nullptr);
+        }
+        int32_t df_dv[16] = {}, df_dt[16] = {};
+        DFlashConfOut df_conf{};
+        const int df_buckets[] = {8, 12, 16};
+        for (int df_B : df_buckets) {
+            if (df_B > df_max_b || 1 + df_B > opts_.max_seq_len) continue;
+            dflash_cache_slot_ = 0;
+            dflash_cache_ctx_len_ = 1;
+            step_dflash_fused_c1(0, 1, 1, 0, df_B, 0.0f, 0ULL, true,
+                                 df_dv, df_dt, nullptr, nullptr, nullptr, nullptr, &df_conf);
+            ++warmed_df;
+        }
+        reset_slot(0, false);
+        dflash_cache_slot_ = -1;
+        dflash_cache_ctx_len_ = 0;
+    }
     CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::printf("[Wave5E/7B] Pre-warmed CUDA Graphs: %d M=1 + %d MTP batch + %d C1 buckets (max_b=%d) in %.0f ms\n",
-                warmed_m1, warmed_mtp, warmed_c1, max_b, ms);
+    std::printf("[Wave5E/7B/V11] Pre-warmed CUDA Graphs: %d M=1 + %d MTP batch + %d C1 MTP + %d DFlash2 (%d ingest) buckets (max_b=%d) in %.0f ms\n",
+                warmed_m1, warmed_mtp, warmed_c1, warmed_df, warmed_df_ingest, max_b, ms);
 }
 
 void NemoChonkEngine::step_mtp_dyn_morph_c1(

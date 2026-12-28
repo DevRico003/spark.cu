@@ -71,4 +71,192 @@ inline int choose_batched_mtp_k(const float* slot_emas, const bool* slot_valid, 
     return std::max(1, std::min(k, raise_cap));
 }
 
+// ============================================================================
+// V11 Unified Renewal-Reward Dual-Drafter (EAGLE-3 DynMorph <-> DFlash2) &
+// Zero-Cold-Capture Adaptive Block Size B in {8, 12, 16} Router (0.0000 KL!)
+// ============================================================================
+struct DualDrafterState {
+    bool  prefer_dflash = false;
+    int   dflash_cur_block = 8;
+    float dflash_ema_acc = 4.0f;
+    float eagle_ema_acc = 2.5f;
+    int   dflash_cooldown = 0;
+    int   dflash_low_streak = 0;
+    int   dflash_marginal_streak = 0;
+    int   dflash_rounds_in_burst = 0;
+    int   dflash_total_rounds = 0;
+
+    void reset(bool start_dflash = false, int df_B_cfg = 16) {
+        prefer_dflash = start_dflash;
+        dflash_cur_block = std::min(8, std::max(2, df_B_cfg));
+        dflash_ema_acc = 4.0f;
+        eagle_ema_acc = 2.5f;
+        dflash_cooldown = 0;
+        dflash_low_streak = 0;
+        dflash_marginal_streak = 0;
+        dflash_rounds_in_burst = 0;
+        dflash_total_rounds = 0;
+    }
+};
+
+// Quantize DFlash2 verify block size to prewarmed buckets {8, 12, 16} (never clamping to
+// arbitrary max_rem like 7, 9, 11, 13, 15 which would trigger cold CUDA graph captures;
+// caller's n_emit = std::min(n_acc + 1, max_rem) truncates and rolls back GDP cleanly).
+// Only clamps to kv_avail + 1 at the absolute end of max_seq_len.
+// Returns 0 when max_rem < 2 or kv_avail < 1 or df_B_cfg < 2 (fall back to M=1).
+inline int quantize_dflash_block(int target_B, int df_B_cfg, int max_rem, int kv_avail,
+                                 bool fixed_block = false) {
+    if (max_rem < 2 || kv_avail < 1 || df_B_cfg < 2) return 0;
+    int b = df_B_cfg;
+    if (!fixed_block && df_B_cfg >= 8) {
+        if (target_B >= 16 && df_B_cfg >= 16) {
+            b = 16;
+        } else if (target_B >= 12 && df_B_cfg >= 12) {
+            b = 12;
+        } else {
+            b = 8;
+        }
+        // Step down only to smaller prewarmed buckets when max_rem fits cleanly inside them.
+        if (max_rem <= 8) {
+            b = 8;
+        } else if (max_rem <= 12 && b > 12) {
+            b = 12;
+        }
+    }
+    b = std::min({b, df_B_cfg, kv_avail + 1});
+    return (b >= 2) ? b : 0;
+}
+
+// Uncensored confidence-gated EMA + adaptive B in {8, 12, 16} bucket update.
+// Returns fwd_e used for blending and demotion checks.
+inline float dflash_update_adaptive_block(
+    int n_acc, int df_B, int df_B_cfg,
+    float e_acc, float tail_surv, float e_acc_proj15,
+    float& dflash_ema_acc, int& dflash_cur_block) {
+    const float fwd_e = (e_acc_proj15 > 0.0f) ? e_acc_proj15 : e_acc;
+    float obs_eff = static_cast<float>(n_acc);
+    if (n_acc >= df_B - 1 && fwd_e > obs_eff) {
+        obs_eff = std::min(fwd_e, static_cast<float>(df_B_cfg - 1));
+    }
+    dflash_ema_acc = 0.60f * dflash_ema_acc + 0.40f * obs_eff;
+    const float blend_e = (fwd_e > 0.0f)
+                              ? (0.55f * dflash_ema_acc + 0.45f * fwd_e)
+                              : dflash_ema_acc;
+    if (df_B_cfg >= 16 && (n_acc >= 10 || (n_acc >= 7 && tail_surv >= 0.30f) || blend_e >= 6.8f)) {
+        dflash_cur_block = 16;
+    } else if (df_B_cfg >= 12 && (n_acc >= 7 || (n_acc >= 5 && tail_surv >= 0.25f) || blend_e >= 5.0f)) {
+        dflash_cur_block = 12;
+    } else {
+        dflash_cur_block = std::min(8, df_B_cfg);
+    }
+    return fwd_e;
+}
+
+// Update dual-drafter state after a DFlash2 verify round.
+// Returns true iff DFlash2 should demote cleanly to EAGLE-3 DynMorph.
+inline bool dual_drafter_on_dflash_round(
+    DualDrafterState& st,
+    int n_acc, int df_B, int df_B_cfg,
+    float e_acc, float tail_surv, float e_acc_proj15,
+    bool fixed_block, bool hybrid_dflash) {
+    float fwd_e = (e_acc_proj15 > 0.0f) ? e_acc_proj15 : e_acc;
+    if (!fixed_block) {
+        fwd_e = dflash_update_adaptive_block(
+            n_acc, df_B, df_B_cfg, e_acc, tail_surv, e_acc_proj15,
+            st.dflash_ema_acc, st.dflash_cur_block);
+    } else {
+        float obs_eff = static_cast<float>(n_acc);
+        if (n_acc >= df_B - 1 && fwd_e > obs_eff) {
+            obs_eff = std::min(fwd_e, static_cast<float>(df_B_cfg - 1));
+        }
+        st.dflash_ema_acc = 0.60f * st.dflash_ema_acc + 0.40f * obs_eff;
+    }
+
+    if (!hybrid_dflash) return false;
+
+    ++st.dflash_rounds_in_burst;
+    ++st.dflash_total_rounds;
+
+    if (n_acc <= 2) {
+        ++st.dflash_low_streak;
+    } else {
+        st.dflash_low_streak = 0;
+    }
+    if (n_acc <= 3 && st.dflash_ema_acc < 2.7f && fwd_e < 2.8f) {
+        ++st.dflash_marginal_streak;
+    } else {
+        st.dflash_marginal_streak = 0;
+    }
+
+    bool demote = false;
+    if (st.dflash_rounds_in_burst == 1 && n_acc <= 1 && fwd_e < 2.2f) {
+        demote = true;
+        st.dflash_cooldown = 5;
+    } else if (st.dflash_low_streak >= 2 && st.dflash_ema_acc < 3.0f) {
+        demote = true;
+        st.dflash_cooldown = 4;
+    } else if (st.dflash_marginal_streak >= 3) {
+        demote = true;
+        st.dflash_cooldown = 4;
+    }
+
+    if (demote) {
+        st.prefer_dflash = false;
+        st.eagle_ema_acc = 2.0f;
+        st.dflash_low_streak = 0;
+        st.dflash_marginal_streak = 0;
+        st.dflash_rounds_in_burst = 0;
+    }
+    return demote;
+}
+
+// Update dual-drafter state after an EAGLE-3 DynMorph verify round.
+// Never auto-promotes when cooldown expires; only breaks cooldown early on n_acc >= 5.
+// Returns true iff EAGLE-3 should promote cleanly to DFlash2.
+inline bool dual_drafter_on_eagle_round(DualDrafterState& st, int n_acc, int df_B_cfg) {
+    st.eagle_ema_acc = 0.65f * st.eagle_ema_acc + 0.35f * static_cast<float>(n_acc);
+    bool can_promote = false;
+    if (st.dflash_cooldown > 0) {
+        --st.dflash_cooldown;
+        if (n_acc >= 5) {
+            st.dflash_cooldown = 0;
+            can_promote = true;
+        }
+    } else {
+        can_promote = true;
+    }
+    if (can_promote) {
+        if (n_acc >= 6) {
+            st.prefer_dflash = true;
+            st.dflash_cur_block = df_B_cfg;
+            st.dflash_ema_acc = 6.5f;
+            st.dflash_low_streak = 0;
+            st.dflash_marginal_streak = 0;
+            st.dflash_rounds_in_burst = 0;
+            return true;
+        }
+        if (n_acc >= 4 || (n_acc >= 3 && st.eagle_ema_acc >= 2.75f)) {
+            st.prefer_dflash = true;
+            st.dflash_cur_block = std::min(8, df_B_cfg);
+            st.dflash_ema_acc = std::max(4.0f, static_cast<float>(n_acc) + 0.5f);
+            st.dflash_low_streak = 0;
+            st.dflash_marginal_streak = 0;
+            st.dflash_rounds_in_burst = 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Dynamic SAM preemption thresholds when DFlash2 is the active drafter:
+//   B in {12, 16} -> 10/10; B == 8 -> 8/8 (overridable via env > 0).
+inline void dflash_sam_thresholds(int dflash_cur_block, bool v11_router,
+                                  int env_match_override, int env_draft_override,
+                                  int& out_min_match, int& out_min_draft) {
+    const int def_match = v11_router ? ((dflash_cur_block >= 12) ? 10 : 8) : 16;
+    const int def_draft = v11_router ? ((dflash_cur_block >= 12) ? 10 : 8) : 16;
+    out_min_match = (env_match_override > 0) ? env_match_override : def_match;
+    out_min_draft = (env_draft_override > 0) ? env_draft_override : def_draft;
+}
+
 }  // namespace chonk

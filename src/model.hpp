@@ -2082,6 +2082,8 @@ private:
     void*    d_dflash_sample_params_ = nullptr;     // opaque DFlashSampleParamsGpu* [1] for CUDA-graphed T>0
     cudaGraphExec_t g_dflash_draft_[kMaxVerifySlots + 1] = {}; // [B=2..16] captured draft graph!
     int g_dflash_draft_key_[kMaxVerifySlots + 1] = {};
+    cudaGraphExec_t g_dflash_ingest_[17] = {};       // [T_sync=1..16] captured DFlash2 tap ingest graph (device pos!)
+    int g_dflash_ingest_key_[17] = {};
     cudaGraphExec_t g_dflash_fused_[17][17] = {};   // [B=2..16][T_sync=0..16] 1-graph fused [Ingest+Draft+Verify]!
     int g_dflash_fused_key_[17][17] = {};
     // V11 Tree-DFlash2 device metadata & captured 1-graph [Draft -> BuildTree16 -> TrunkTree16Verify]
@@ -2283,6 +2285,7 @@ private:
     void load_dflash2(const std::string& dir);
     void free_dflash2();
     void dflash_ingest_taps_on_stream(const __nv_bfloat16* d_taps, int n_tokens, int pos_start, const int32_t* d_pos_ptr = nullptr);
+    void dflash_ingest_last_taps_graphed(int n_tokens, int pos_start);
 
     void run_linear_on_stream(const LinearWeight& lw, const __nv_bfloat16* X, __nv_bfloat16* Y, int M,
                               bool apply_act, bool reuse_x, cudaStream_t s, __half* fp8_x_h, float* int4_gsum,

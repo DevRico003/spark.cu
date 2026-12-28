@@ -625,7 +625,7 @@ static void run_generation_core(
             if (!keep_going) break;
         }
     } else if (use_dflash) {
-        // Native CUDA 13 DFlash 2 Parallel Block-Diffusion Speculative Decode (Wave 1A Confidence-Gated B* in {5,8,12,16}, 100% Lossless!)
+        // Native CUDA 13 DFlash 2 Parallel Block-Diffusion Speculative Decode (V11 Adaptive B in {8,12,16}, 100% Lossless!)
         const int df_B_cfg = eng.dflash_block_size();
         static const bool df_fixed_block = []() {
             const char* e = std::getenv("SPARK_DFLASH_FIXED_BLOCK");
@@ -633,17 +633,19 @@ static void run_generation_core(
         }();
         static const bool v11_df_router = []() {
             const char* e = std::getenv("SPARK_V11_DFLASH_ROUTER");
-            return (e != nullptr) && (std::atoi(e) != 0);
+            return !(e && std::atoi(e) == 0);
         }();
-        int df_cur_block = (!df_fixed_block && df_B_cfg >= 12) ? 8 : df_B_cfg;
-        float df_ema_acc = 3.5f;
+        int df_cur_block = (!df_fixed_block && df_B_cfg >= 8) ? std::min(8, df_B_cfg) : df_B_cfg;
+        float df_ema_acc = 4.0f;
         int32_t df_cand_ids[kMaxV * 32];
         float   df_cand_probs[kMaxV * 32];
         int df_pending_ingest = 0;
         while (stats.completion_tokens < sp.max_tokens) {
             const int max_rem = std::max(1, sp.max_tokens - stats.completion_tokens);
             const int kv_avail = eng.options().max_seq_len - kv_pos - 1;
-            const int B = std::min({df_cur_block, df_B_cfg, max_rem, kv_avail + 1});
+            const int B = (v11_df_router || df_fixed_block)
+                ? chonk::quantize_dflash_block(df_cur_block, df_B_cfg, max_rem, kv_avail, df_fixed_block)
+                : std::min({df_cur_block, df_B_cfg, max_rem, kv_avail + 1});
             if (B < 2 || !eng.dflash_slot_ready(0, kv_pos - df_pending_ingest)) {
                 if (df_pending_ingest > 0) {
                     eng.dflash_ingest_from_last_taps(0, df_pending_ingest, kv_pos - df_pending_ingest);
@@ -702,17 +704,10 @@ static void run_generation_core(
             stats.mtp_accepted += n_acc;
             if (!df_fixed_block) {
                 if (v11_df_router && df_B_cfg >= 8) {
-                    const float fwd_e = (df_conf.e_acc_proj15 > 0.0f) ? df_conf.e_acc_proj15 : df_conf.e_acc;
-                    float obs_eff = static_cast<float>(n_acc);
-                    if (n_acc >= B - 1 && fwd_e > obs_eff) {
-                        obs_eff = std::min(fwd_e, static_cast<float>(df_B_cfg - 1));
-                    }
-                    df_ema_acc = 0.60f * df_ema_acc + 0.40f * obs_eff;
-                    const float blend_e = (fwd_e > 0.0f) ? (0.55f * df_ema_acc + 0.45f * fwd_e) : df_ema_acc;
-                    if (df_B_cfg >= 14 && (blend_e >= 7.2f || (n_acc >= 10 && fwd_e >= 7.5f))) df_cur_block = df_B_cfg;
-                    else if (df_B_cfg >= 12 && (blend_e >= 4.6f || (n_acc >= 6 && fwd_e >= 5.0f))) df_cur_block = 12;
-                    else if (blend_e >= 2.2f || n_acc >= 3 || fwd_e >= 2.8f) df_cur_block = 8;
-                    else df_cur_block = 5;
+                    chonk::dflash_update_adaptive_block(
+                        n_acc, B, df_B_cfg,
+                        df_conf.e_acc, df_conf.tail_surv, df_conf.e_acc_proj15,
+                        df_ema_acc, df_cur_block);
                 } else if (df_B_cfg >= 12) {
                     df_ema_acc = 0.65f * df_ema_acc + 0.35f * static_cast<float>(n_acc);
                     if (B == 5) {
@@ -1913,15 +1908,23 @@ public:
             const int slot_k_cap = std::max(0, eng_.gdp_rollback_capacity(sd.slot_id) - 1);
             const int sam_hard_cap = is_greedy ? (kMaxV - 1) : 16; // K<=31 greedy, K<=16 lossless T>0 SAM!
             const int max_k = std::min({sam_hard_cap, slot_k_cap, max_rem - 1, kv_avail});
-            // V10.6 / Wave 1A: When DFlash2 (S=5/8/12/16) or EAGLE-3 4-Way DynMorph is active, only let SAM preempt on
-            // genuine verbatim matches that beat the active drafter.
+            // V11 Surgeon L: Dynamic DFlash2 SAM preemption (B>=12 -> 10/10, B==8 -> 8/8) + zero-overhead tap staging!
             static const bool v11_df_router = []() {
                 const char* e = std::getenv("SPARK_V11_DFLASH_ROUTER");
-                return (e != nullptr) && (std::atoi(e) != 0);
+                return !(e && std::atoi(e) == 0);
+            }();
+            static const bool df_hybrid_env = []() {
+                const char* e = std::getenv("SPARK_HYBRID_DFLASH");
+                return !(e && std::atoi(e) == 0);
             }();
             const bool dflash_active = eng_.dflash_loaded() &&
                                        eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps);
-            const bool df_pref = dflash_active && ss.prefer_dflash;
+            const bool hybrid_dflash_sam = (df_hybrid_env && ss.use_mtp && eng_.options().load_mtp &&
+                                            mtp_depth_ >= 3 && eng_.options().v10_dyn_morph &&
+                                            sd.sampling.temperature <= 0.0f &&
+                                            eng_.options().spec_tree_nodes == 0 && !eng_.options().mtp_while &&
+                                            eng_.options().max_mtp_depth < 2);
+            const bool df_pref = dflash_active && (!hybrid_dflash_sam || ss.prefer_dflash);
             const bool eagle_active = (ss.use_mtp && eng_.options().load_mtp && mtp_depth_ >= 3);
             static const int sam_eagle_min_match = []() {
                 const char* e = std::getenv("SPARK_SAM_MIN_MATCH");
@@ -1931,40 +1934,36 @@ public:
                 const char* e = std::getenv("SPARK_SAM_MIN_DRAFT");
                 return e ? std::max(2, std::atoi(e)) : 8;
             }();
-            const int df_sam_min_match = v11_df_router ? 10 : 16;
-            const int df_sam_min_draft = v11_df_router ? 12 : 16;
+            static const int env_df_sam_min_match = []() {
+                const char* e = std::getenv("SPARK_DFLASH_SAM_MIN_MATCH");
+                return e ? std::max(2, std::atoi(e)) : 0;
+            }();
+            static const int env_df_sam_min_draft = []() {
+                const char* e = std::getenv("SPARK_DFLASH_SAM_MIN_DRAFT");
+                return e ? std::max(2, std::atoi(e)) : 0;
+            }();
+            int df_sam_min_match = 8;
+            int df_sam_min_draft = 8;
+            chonk::dflash_sam_thresholds(ss.dflash_cur_block, v11_df_router,
+                                         env_df_sam_min_match, env_df_sam_min_draft,
+                                         df_sam_min_match, df_sam_min_draft);
             const int min_match = df_pref ? df_sam_min_match : (is_greedy ? (eagle_active ? sam_eagle_min_match : 4) : 12);
             const int min_draft_len = df_pref ? df_sam_min_draft : (eagle_active ? sam_eagle_min_draft : 3);
             if (sd.slot_id < kMaxMtpB && !sd.force_close_think && sd.think_end_logit_bias <= 0.0f && max_k >= min_draft_len && ss.sam.slot_sam().size() >= 6) {
                 const chonk::SamDraft sdraft = ss.sam.propose(max_k, min_match);
                 if (sdraft.match_len >= min_match && sdraft.len >= min_draft_len) {
-                    if (v11_df_router) {
-                        // Wave 1A Zero-Overhead Tap Staging (0.004 ms D2D copy vs 0.52 ms sync ingest!)
-                        if (ss.dflash_pending_ingest > 0 &&
-                            eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps)) {
-                            if (ss.dflash_staged_taps + ss.dflash_pending_ingest >= 512) {
-                                eng_.dflash_flush_staged_taps(
-                                    sd.slot_id, ss.dflash_staged_taps,
-                                    sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps);
-                                ss.dflash_staged_taps = 0;
-                            }
-                            eng_.dflash_stage_last_taps(sd.slot_id, ss.dflash_pending_ingest, ss.dflash_staged_taps);
-                            ss.dflash_staged_taps += ss.dflash_pending_ingest;
-                            ss.dflash_pending_ingest = 0;
-                        }
-                    } else {
-                        if (ss.dflash_staged_taps > 0 &&
-                            eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps)) {
+                    // Always Zero-Overhead Tap Staging (0.004 ms D2D copy vs +0.52 ms sync ingest!)
+                    if (ss.dflash_pending_ingest > 0 &&
+                        eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps)) {
+                        if (ss.dflash_staged_taps + ss.dflash_pending_ingest >= 512) {
                             eng_.dflash_flush_staged_taps(
-                                sd.slot_id, ss.dflash_staged_taps, sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps);
+                                sd.slot_id, ss.dflash_staged_taps,
+                                sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps);
                             ss.dflash_staged_taps = 0;
                         }
-                        if (ss.dflash_pending_ingest > 0 &&
-                            eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_pending_ingest)) {
-                            eng_.dflash_ingest_from_last_taps(
-                                sd.slot_id, ss.dflash_pending_ingest, sd.kv_pos - ss.dflash_pending_ingest);
-                            ss.dflash_pending_ingest = 0;
-                        }
+                        eng_.dflash_stage_last_taps(sd.slot_id, ss.dflash_pending_ingest, ss.dflash_staged_taps);
+                        ss.dflash_staged_taps += ss.dflash_pending_ingest;
+                        ss.dflash_pending_ingest = 0;
                     }
                     const int K = std::min(sdraft.len, max_k);
                     int32_t verify_toks[kMaxV] = {};
@@ -2025,20 +2024,15 @@ public:
                         if (emitted[j] == eos_id) { n_emit = j + 1; break; }
                     }
                     eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, K + 1);
-                    if (v11_df_router) {
-                        if (eng_.dflash_loaded() && eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_staged_taps)) {
-                            eng_.dflash_stage_last_taps(sd.slot_id, n_emit, ss.dflash_staged_taps);
-                            ss.dflash_staged_taps += n_emit;
-                            ss.dflash_pending_ingest = 0;
-                            if (ss.dflash_staged_taps >= 512) {
-                                eng_.dflash_flush_staged_taps(
-                                    sd.slot_id, ss.dflash_staged_taps, sd.kv_pos + n_emit - ss.dflash_staged_taps);
-                                ss.dflash_staged_taps = 0;
-                            }
-                        }
-                    } else if (eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos)) {
-                        eng_.dflash_ingest_from_last_taps(sd.slot_id, n_emit, sd.kv_pos);
+                    if (eng_.dflash_loaded() && eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_staged_taps)) {
+                        eng_.dflash_stage_last_taps(sd.slot_id, n_emit, ss.dflash_staged_taps);
+                        ss.dflash_staged_taps += n_emit;
                         ss.dflash_pending_ingest = 0;
+                        if (ss.dflash_staged_taps >= 512) {
+                            eng_.dflash_flush_staged_taps(
+                                sd.slot_id, ss.dflash_staged_taps, sd.kv_pos + n_emit - ss.dflash_staged_taps);
+                            ss.dflash_staged_taps = 0;
+                        }
                     }
                     if (eng_.peagle3_loaded() && sd.slot_id < 4 && ss.peagle3_ctx_len > 0) {
                         eng_.peagle3_sync_slot(sd.slot_id, n_emit, ss.peagle3_ctx_len,
@@ -2190,7 +2184,7 @@ public:
             }();
             static const bool v11_df_router = []() {
                 const char* e = std::getenv("SPARK_V11_DFLASH_ROUTER");
-                return (e != nullptr) && (std::atoi(e) != 0);
+                return !(e && std::atoi(e) == 0);
             }();
             static const bool df_hybrid_env = []() {
                 const char* e = std::getenv("SPARK_HYBRID_DFLASH");
@@ -2223,7 +2217,9 @@ public:
                                         eng_.options().spec_tree_nodes == 0 && !eng_.options().mtp_while &&
                                         eng_.options().max_mtp_depth < 2);
             const int df_target_B = (!df_fixed_block && df_B_cfg >= (v11_df_router ? 8 : 12)) ? ss.dflash_cur_block : df_B_cfg;
-            const int df_B = std::min({df_target_B, df_B_cfg, max_rem, kv_avail + 1});
+            const int df_B = (v11_df_router || df_fixed_block)
+                ? chonk::quantize_dflash_block(df_target_B, df_B_cfg, max_rem, kv_avail, df_fixed_block)
+                : std::min({df_target_B, df_B_cfg, max_rem, kv_avail + 1});
             if ((!hybrid_dflash || ss.prefer_dflash) && !sd.force_close_think && sd.think_end_logit_bias <= 0.0f &&
                 df_B >= 2 && eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps)) {
                 if (ss.dflash_staged_taps > 0) {
@@ -2402,20 +2398,53 @@ public:
                     eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, df_B);
                 }
                 ss.dflash_pending_ingest = n_emit;
-                const float fwd_e = (df_conf.e_acc_proj15 > 0.0f) ? df_conf.e_acc_proj15 : df_conf.e_acc;
-                if (!df_fixed_block) {
-                    if (v11_df_router && df_B_cfg >= 8) {
-                        float obs_eff = static_cast<float>(n_acc);
-                        if (n_acc >= df_B - 1 && fwd_e > obs_eff) {
-                            obs_eff = std::min(fwd_e, static_cast<float>(df_B_cfg - 1));
+                if (v11_df_router) {
+                    if (hybrid_dflash) {
+                        // Keep EAGLE-3 verify hidden/taps & sync_toks warm for instant demotion or B>=2 transition!
+                        ss.n_sync = n_emit;
+                        for (int j = 0; j < n_emit; ++j) ss.sync_toks[j] = emitted[j];
+                    }
+                    chonk::DualDrafterState dst{};
+                    dst.prefer_dflash          = ss.prefer_dflash;
+                    dst.dflash_cur_block       = ss.dflash_cur_block;
+                    dst.dflash_ema_acc         = ss.dflash_ema_acc;
+                    dst.eagle_ema_acc          = ss.eagle_ema_acc;
+                    dst.dflash_cooldown        = ss.dflash_cooldown;
+                    dst.dflash_low_streak      = ss.dflash_low_streak;
+                    dst.dflash_marginal_streak = ss.dflash_marginal_streak;
+                    dst.dflash_rounds_in_burst = ss.dflash_rounds_in_burst;
+                    dst.dflash_total_rounds    = ss.dflash_total_rounds;
+                    const bool demote_df = chonk::dual_drafter_on_dflash_round(
+                        dst, n_acc, df_B, df_B_cfg,
+                        df_conf.e_acc, df_conf.tail_surv, df_conf.e_acc_proj15,
+                        df_fixed_block, hybrid_dflash);
+                    ss.prefer_dflash          = dst.prefer_dflash;
+                    ss.dflash_cur_block       = dst.dflash_cur_block;
+                    ss.dflash_ema_acc         = dst.dflash_ema_acc;
+                    ss.eagle_ema_acc          = dst.eagle_ema_acc;
+                    ss.dflash_cooldown        = dst.dflash_cooldown;
+                    ss.dflash_low_streak      = dst.dflash_low_streak;
+                    ss.dflash_marginal_streak = dst.dflash_marginal_streak;
+                    ss.dflash_rounds_in_burst = dst.dflash_rounds_in_burst;
+                    ss.dflash_total_rounds    = dst.dflash_total_rounds;
+                    if (demote_df) {
+                        // Always zero-overhead tap staging (0.004 ms) & NEVER reset ss.mtp_pos (100% NoPE KV preserved!)
+                        eng_.dflash_stage_last_taps(sd.slot_id, n_emit, ss.dflash_staged_taps);
+                        ss.dflash_staged_taps += n_emit;
+                        ss.dflash_pending_ingest = 0;
+                        ss.eagle_high_streak = 0;
+                        ss.dflash_probe_rounds = 0;
+                        ss.dflash_probe_acc = 0;
+                    } else if (!hybrid_dflash) {
+                        if (used_eagle_alt_now) {
+                            ss.n_sync = n_emit;
+                            for (int j = 0; j < n_emit; ++j) ss.sync_toks[j] = emitted[j];
+                        } else {
+                            ss.use_mtp = false;
                         }
-                        ss.dflash_ema_acc = 0.60f * ss.dflash_ema_acc + 0.40f * obs_eff;
-                        const float blend_e = (fwd_e > 0.0f) ? (0.55f * ss.dflash_ema_acc + 0.45f * fwd_e) : ss.dflash_ema_acc;
-                        if (df_B_cfg >= 14 && (blend_e >= 7.2f || (n_acc >= 10 && fwd_e >= 7.5f))) ss.dflash_cur_block = df_B_cfg;
-                        else if (df_B_cfg >= 12 && (blend_e >= 4.6f || (n_acc >= 6 && fwd_e >= 5.0f))) ss.dflash_cur_block = 12;
-                        else if (blend_e >= 2.2f || n_acc >= 3 || fwd_e >= 2.8f) ss.dflash_cur_block = 8;
-                        else ss.dflash_cur_block = 5;
-                    } else if (df_B_cfg >= 12) {
+                    }
+                } else {
+                    if (!df_fixed_block && df_B_cfg >= 12) {
                         ss.dflash_ema_acc = 0.65f * ss.dflash_ema_acc + 0.35f * static_cast<float>(n_acc);
                         if (df_B == 5) {
                             if (n_acc >= 3 || ss.dflash_ema_acc >= 2.5f) ss.dflash_cur_block = 8;
@@ -2426,41 +2455,16 @@ public:
                             if (n_acc <= 4 && ss.dflash_ema_acc < 4.0f) ss.dflash_cur_block = 8;
                         }
                     }
-                }
-                if (hybrid_dflash) {
-                    // Keep EAGLE-3 verify hidden/taps & sync_toks warm for instant demotion or B>=2 transition!
-                    ss.n_sync = n_emit;
-                    for (int j = 0; j < n_emit; ++j) ss.sync_toks[j] = emitted[j];
-                    ++ss.dflash_rounds_in_burst;
-                    ++ss.dflash_total_rounds;
-                    bool demote_df = false;
-                    if (v11_df_router) {
-                        if (ss.dflash_total_rounds <= 2) {
-                            // Wave 1A: Never hair-trigger demote on [THINK] opening 1-2 rounds;
-                            // adaptive B* steps df_B to 5/8 and recovers cleanly!
-                            if (ss.dflash_probe_rounds > 0) --ss.dflash_probe_rounds;
-                            ss.dflash_low_streak = 0;
-                        } else if (ss.dflash_probe_rounds > 0) {
-                            --ss.dflash_probe_rounds;
-                            ss.dflash_probe_acc += n_acc;
-                            if ((ss.dflash_rounds_in_burst == 1 && n_acc <= 1 && fwd_e < 2.2f) ||
-                                (ss.dflash_probe_rounds == 0 && ss.dflash_probe_acc <= 4 && fwd_e < 2.6f)) {
-                                demote_df = true;
-                                ss.dflash_cooldown = 6;
-                            }
-                        } else if (n_acc <= 2 || (n_acc <= 3 && ss.dflash_ema_acc < 2.8f && fwd_e < 2.8f)) {
-                            if (++ss.dflash_low_streak >= 3 && ss.dflash_ema_acc < 3.0f && fwd_e < 3.2f) {
-                                demote_df = true;
-                                ss.dflash_cooldown = 6;
-                            }
-                        } else {
-                            ss.dflash_low_streak = 0;
-                        }
-                    } else {
+                    if (hybrid_dflash) {
+                        // Keep EAGLE-3 verify hidden/taps & sync_toks warm for instant demotion or B>=2 transition!
+                        ss.n_sync = n_emit;
+                        for (int j = 0; j < n_emit; ++j) ss.sync_toks[j] = emitted[j];
+                        ++ss.dflash_rounds_in_burst;
+                        ++ss.dflash_total_rounds;
+                        bool demote_df = false;
                         if (ss.dflash_probe_rounds > 0) {
                             --ss.dflash_probe_rounds;
                             ss.dflash_probe_acc += n_acc;
-                            // Round 1 abort on clear low-acc prose (n_acc <= 1); Round 2 abort if 2-round sum <= 5!
                             if ((ss.dflash_rounds_in_burst == 1 && n_acc <= 1) ||
                                 (ss.dflash_probe_rounds == 0 && ss.dflash_probe_acc <= 5)) {
                                 demote_df = true;
@@ -2474,33 +2478,25 @@ public:
                         } else {
                             ss.dflash_low_streak = 0;
                         }
-                    }
-                    if (demote_df) {
-                        if (v11_df_router) {
+                        if (demote_df) {
                             eng_.dflash_stage_last_taps(sd.slot_id, n_emit, ss.dflash_staged_taps);
                             ss.dflash_staged_taps += n_emit;
                             ss.dflash_pending_ingest = 0;
-                            ss.eagle_ema_acc = 2.0f;
-                        } else {
-                            eng_.dflash_ingest_from_last_taps(sd.slot_id, n_emit, sd.kv_pos);
-                            ss.dflash_pending_ingest = 0;
+                            ss.prefer_dflash = false;
+                            // V11 Surgeon L: EAGLE-3 mtp_dsa_state_ is 100% NoPE -> NEVER reset ss.mtp_pos!
+                            ss.eagle_high_streak = 0;
+                            ss.dflash_low_streak = 0;
+                            ss.dflash_marginal_streak = 0;
+                            ss.dflash_probe_rounds = 0;
+                            ss.dflash_probe_acc = 0;
+                            ss.dflash_rounds_in_burst = 0;
                         }
-                        ss.prefer_dflash = false;
-                        // If only 1 DFlash2 round ran (or EAGLE-3 synced every round), EAGLE-3 MTP KV is STILL contiguous!
-                        if (!used_eagle_alt_now && ss.dflash_rounds_in_burst >= 2) ss.mtp_pos = 0;
-                        ss.eagle_high_streak = 0;
-                        ss.dflash_low_streak = 0;
-                        ss.dflash_probe_rounds = 0;
-                        ss.dflash_probe_acc = 0;
-                        ss.dflash_rounds_in_burst = 0;
+                    } else if (used_eagle_alt_now) {
+                        ss.n_sync = n_emit;
+                        for (int j = 0; j < n_emit; ++j) ss.sync_toks[j] = emitted[j];
+                    } else {
+                        ss.use_mtp = false;
                     }
-                } else if (used_eagle_alt_now) {
-                    // Keep sync_toks warm so EAGLE-3 d0 alt-arm remains aligned on the next Tree-DFlash2 round!
-                    ss.n_sync = n_emit;
-                    for (int j = 0; j < n_emit; ++j) ss.sync_toks[j] = emitted[j];
-                } else {
-                    // Mark MTP KV behind; Dynamic Tail MTP Re-Promotion seamlessly re-enables MTP if B grows later!
-                    ss.use_mtp = false;
                 }
                 for (int j = 0; j < n_emit; ++j) {
                     ss.processed_tokens.push_back(verify_toks[win_path[j]]);
@@ -2771,14 +2767,14 @@ public:
                 const int max_rem = effective_max_emit_tokens(sd);
                 if (ss.dflash_pending_ingest > 0 &&
                     eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps)) {
-                    if (ss.dflash_staged_taps > 0) {
+                    if (ss.dflash_staged_taps + ss.dflash_pending_ingest >= 512) {
                         eng_.dflash_flush_staged_taps(
                             sd.slot_id, ss.dflash_staged_taps,
                             sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps);
                         ss.dflash_staged_taps = 0;
                     }
-                    eng_.dflash_ingest_from_last_taps(
-                        sd.slot_id, ss.dflash_pending_ingest, sd.kv_pos - ss.dflash_pending_ingest);
+                    eng_.dflash_stage_last_taps(sd.slot_id, ss.dflash_pending_ingest, ss.dflash_staged_taps);
+                    ss.dflash_staged_taps += ss.dflash_pending_ingest;
                     ss.dflash_pending_ingest = 0;
                 }
                 int dyn_mode = 0;
@@ -2846,22 +2842,34 @@ public:
                     ss.dflash_pending_ingest = 0;
                     static const bool v11_df_router = []() {
                         const char* e = std::getenv("SPARK_V11_DFLASH_ROUTER");
-                        return (e != nullptr) && (std::atoi(e) != 0);
+                        return !(e && std::atoi(e) == 0);
                     }();
                     bool promote_df = false;
                     if (v11_df_router) {
-                        ss.eagle_ema_acc = 0.70f * ss.eagle_ema_acc + 0.30f * static_cast<float>(n_acc);
-                        if (ss.dflash_cooldown > 0) {
-                            --ss.dflash_cooldown;
-                            if (ss.dflash_cooldown == 0) {
-                                // Cooldown expired: probe DFlash2 cleanly at B=8
-                                promote_df = true;
-                            } else if (n_acc >= 5 && ss.eagle_ema_acc >= 2.8f) {
-                                ss.dflash_cooldown = 0;
-                                promote_df = true;
-                            }
-                        } else if (ss.eagle_ema_acc >= 2.8f || n_acc >= 4) {
-                            promote_df = true;
+                        chonk::DualDrafterState dst{};
+                        dst.prefer_dflash          = ss.prefer_dflash;
+                        dst.dflash_cur_block       = ss.dflash_cur_block;
+                        dst.dflash_ema_acc         = ss.dflash_ema_acc;
+                        dst.eagle_ema_acc          = ss.eagle_ema_acc;
+                        dst.dflash_cooldown        = ss.dflash_cooldown;
+                        dst.dflash_low_streak      = ss.dflash_low_streak;
+                        dst.dflash_marginal_streak = ss.dflash_marginal_streak;
+                        dst.dflash_rounds_in_burst = ss.dflash_rounds_in_burst;
+                        dst.dflash_total_rounds    = ss.dflash_total_rounds;
+                        promote_df = chonk::dual_drafter_on_eagle_round(dst, n_acc, eng_.dflash_block_size());
+                        ss.prefer_dflash          = dst.prefer_dflash;
+                        ss.dflash_cur_block       = dst.dflash_cur_block;
+                        ss.dflash_ema_acc         = dst.dflash_ema_acc;
+                        ss.eagle_ema_acc          = dst.eagle_ema_acc;
+                        ss.dflash_cooldown        = dst.dflash_cooldown;
+                        ss.dflash_low_streak      = dst.dflash_low_streak;
+                        ss.dflash_marginal_streak = dst.dflash_marginal_streak;
+                        ss.dflash_rounds_in_burst = dst.dflash_rounds_in_burst;
+                        ss.dflash_total_rounds    = dst.dflash_total_rounds;
+                        if (promote_df) {
+                            ss.eagle_high_streak = 0;
+                            ss.dflash_probe_rounds = 0;
+                            ss.dflash_probe_acc = 0;
                         }
                     } else {
                         if (ss.dflash_cooldown > 0) {
@@ -2873,25 +2881,21 @@ public:
                         } else {
                             ss.eagle_high_streak = 0;
                         }
+                        if (promote_df) {
+                            ss.prefer_dflash = true;
+                            ss.dflash_cur_block = eng_.dflash_block_size();
+                            ss.eagle_high_streak = 0;
+                            ss.dflash_low_streak = 0;
+                            ss.dflash_marginal_streak = 0;
+                            ss.dflash_probe_rounds = 2;
+                            ss.dflash_probe_acc = 0;
+                            ss.dflash_rounds_in_burst = 0;
+                        }
                     }
                     if (promote_df || ss.dflash_staged_taps >= 512) {
                         eng_.dflash_flush_staged_taps(
                             sd.slot_id, ss.dflash_staged_taps, sd.kv_pos + n_emit - ss.dflash_staged_taps);
                         ss.dflash_staged_taps = 0;
-                    }
-                    if (promote_df) {
-                        ss.prefer_dflash = true;
-                        if (v11_df_router) {
-                            ss.dflash_cur_block = std::min(8, eng_.dflash_block_size());
-                            ss.dflash_ema_acc = std::max(3.5f, ss.eagle_ema_acc + 1.0f);
-                        } else {
-                            ss.dflash_cur_block = eng_.dflash_block_size();
-                        }
-                        ss.eagle_high_streak = 0;
-                        ss.dflash_low_streak = 0;
-                        ss.dflash_probe_rounds = 2;
-                        ss.dflash_probe_acc = 0;
-                        ss.dflash_rounds_in_burst = 0;
                     }
                 }
                 ss.mtp_pos += ss.n_sync;
@@ -3644,12 +3648,13 @@ private:
         int dflash_pending_ingest = 0;
         int dflash_staged_taps = 0;
         int dflash_cur_block = 8;
-        float dflash_ema_acc = 4.5f;
-        float eagle_ema_acc = 2.0f;
-        bool prefer_dflash = true;
+        float dflash_ema_acc = 4.0f;
+        float eagle_ema_acc = 2.5f;
+        bool prefer_dflash = false;
         int eagle_high_streak = 0;
         int dflash_low_streak = 0;
-        int dflash_probe_rounds = 2;
+        int dflash_marginal_streak = 0;
+        int dflash_probe_rounds = 0;
         int dflash_probe_acc = 0;
         int dflash_rounds_in_burst = 0;
         int dflash_total_rounds = 0;
@@ -3674,21 +3679,25 @@ private:
             peagle3_ctx_len = 0;
             dflash_pending_ingest = 0;
             dflash_staged_taps = 0;
-            static const bool df_start_on = []() {
-                const char* e = std::getenv("SPARK_HYBRID_START_DFLASH");
-                return !(e && std::atoi(e) == 0);
-            }();
             static const bool v11_df_router = []() {
                 const char* e = std::getenv("SPARK_V11_DFLASH_ROUTER");
-                return (e != nullptr) && (std::atoi(e) != 0);
+                return !(e && std::atoi(e) == 0);
             }();
+            static const bool df_start_on = [](bool router_on) {
+                const char* e = std::getenv("SPARK_HYBRID_START_DFLASH");
+                if (router_on) {
+                    return (e != nullptr) && (std::atoi(e) != 0);
+                }
+                return !(e && std::atoi(e) == 0);
+            }(v11_df_router);
             dflash_cur_block = (df_start_on && !v11_df_router) ? 16 : 8;
-            dflash_ema_acc = df_start_on ? (v11_df_router ? 4.5f : 5.5f) : 3.5f;
-            eagle_ema_acc = 2.0f;
+            dflash_ema_acc = v11_df_router ? 4.0f : (df_start_on ? 5.5f : 3.5f);
+            eagle_ema_acc = v11_df_router ? 2.5f : 2.0f;
             prefer_dflash = df_start_on;
             eagle_high_streak = 0;
             dflash_low_streak = 0;
-            dflash_probe_rounds = df_start_on ? 2 : 0;
+            dflash_marginal_streak = 0;
+            dflash_probe_rounds = (!v11_df_router && df_start_on) ? 2 : 0;
             dflash_probe_acc = 0;
             dflash_rounds_in_burst = 0;
             dflash_total_rounds = 0;
