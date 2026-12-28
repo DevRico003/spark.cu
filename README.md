@@ -137,6 +137,29 @@ Full 262,144-vocab KL-divergence measured against unmodified **Native `BF16 Non-
 
 ---
 
+## SparkDash metrics
+
+With the continuous batching scheduler, `GET /metrics` exposes live token counters.
+`vllm:generation_tokens_total` advances as the scheduler emits tokens, including
+accepted speculative tokens. Divide its change by elapsed wall time for aggregate
+decode tokens per second. The native `spark_cu_decode_tokens_per_second` gauge
+still describes the last completed request.
+
+When a prefill finishes, `vllm:prompt_tokens_total` includes the entire prompt and
+`vllm:prompt_tokens_cached_total` counts its reused prefix. For prefill throughput,
+divide the change in `vllm:request_prefill_kv_computed_tokens_sum` by the change in
+`vllm:request_prefill_time_seconds_sum` when `vllm:request_prefill_time_seconds_count`
+advances. These sums exclude untimed prefills. The native prefill gauges also
+exclude cached tokens. Request usage in API responses is unchanged.
+
+Run the CPU regression test with the model's tokenizer. It scrapes the HTTP
+server between decode steps and checks the counters after the stream closes.
+
+```bash
+make test_scheduler
+./build/test_scheduler /path/to/tekken.json --metrics-only
+```
+
 ## Reproducing Benchmarks & Unit Tests
 
 ```bash

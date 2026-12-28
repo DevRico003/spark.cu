@@ -178,7 +178,7 @@ struct ScheduledRequest {
     TokenEmitFn on_token;
 };
 
-struct SchedulerStats {
+struct SchedulerStats : TokenCounters {
     uint64_t active_slots = 0;
     uint64_t waiting_requests = 0;
     uint64_t total_admitted = 0;
@@ -187,9 +187,6 @@ struct SchedulerStats {
     uint64_t total_failed = 0;
     uint64_t total_batch_steps = 0;
     uint64_t max_concurrent_batch_observed = 0;
-    uint64_t total_prompt_tokens = 0;
-    uint64_t total_cached_prefix_tokens = 0;
-    uint64_t total_completion_tokens = 0;
     uint64_t total_think_guard_closes = 0;
     uint64_t total_rep_guard_stops = 0;
     // V8 SRPT / chunked-prefill interleaving telemetry:
@@ -271,6 +268,7 @@ public:
     void submit_and_stream_request(const GenerationRequest& req,
                                    const TokenEmitFn& emit_token,
                                    GenerationStats& stats_out) override;
+    void snapshot_tokens(TokenCounters& out) const override;
     uint64_t waiting_count() const override {
         return waiting_count_.load(std::memory_order_relaxed);
     }
@@ -339,7 +337,9 @@ private:
     // Slot tracking (owned exclusively by scheduler_loop thread; dynamically sized to max_batch_)
     std::vector<bool> slot_in_use_;
 
-    // Telemetry counters (lock-free atomics for fast /metrics reads)
+    // Publish each prefill's tokens and timing together. Decode stays lock-free.
+    mutable std::mutex prefill_metrics_mutex_;
+    TokenCounters prefill_metrics_;
     std::atomic<uint64_t> active_slots_count_{0};
     std::atomic<uint64_t> prefilling_slots_count_{0};
     std::atomic<uint64_t> waiting_count_{0};
@@ -349,8 +349,6 @@ private:
     std::atomic<uint64_t> total_failed_{0};
     std::atomic<uint64_t> total_batch_steps_{0};
     std::atomic<uint64_t> max_concurrent_batch_{0};
-    std::atomic<uint64_t> total_prompt_tokens_{0};
-    std::atomic<uint64_t> total_cached_prefix_tokens_{0};
     std::atomic<uint64_t> total_completion_tokens_{0};
     std::atomic<uint64_t> total_think_guard_closes_{0};
     std::atomic<uint64_t> total_rep_guard_stops_{0};
