@@ -26,8 +26,10 @@
 #include <cuda_fp8.h>
 #include <cublasLt.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <unordered_map>
 
 namespace chonk {
@@ -993,6 +995,17 @@ inline void launch_rmsnorm_bf16_to_mxfp8_swiz(
 //                        CUBLAS_COMPUTE_32F, VEC32_UE8M0 block-32 scales,
 //                        CUBLASLT_POINTER_MODE_HOST alpha = 1.0f, beta = 0.0f)
 // ============================================================================
+// Opt-in MXFP8 prefill M-chunking (rows per GEMM chunk; 0 = disabled).
+static inline int mxfp8_chunk_m() {
+    static const int chunk = []() {
+        const char* e = std::getenv("SPARK_MX_CHUNK_M");
+        if (!e || e[0] == '\0') return 0;
+        const int v = std::atoi(e);
+        return (v > 0) ? v : 0;
+    }();
+    return chunk;
+}
+
 class CublasLtMxfp8Context {
 public:
     CublasLtMxfp8Context() = default;
@@ -1257,14 +1270,17 @@ public:
         }
         // Prewarm M=64 for ALL tiled-tail BF16-out shapes reachable at sub_M <= 64 (non-power-of-2 / chat-template prompts!):
         static constexpr struct { int N, K; } kTail64NK[] = {
-            {3072, 4096}, // Shared w2 / DSA wo 4K tile tail
-            {4096, 3072}, // Shared w1 tile_4k_reuse tail
-            { 768, 3072}, // MoE down_proj router tile tail
-            {3072,  768}, // MoE up_proj L2 tile tail
-            { 512, 3072}, // DSA idx_wq_b sparse tail
-            { 128, 3072}, // DSA idx_wk tail
-            {  16, 3072}, // DSA idx_w sparse tail
-            {3072, 1536}, // GDP wo tail
+            { 3072,  4096}, // Shared w2 / DSA wo 4K tile tail
+            { 4096,  3072}, // Shared w1 tile_4k_reuse tail
+            {  768,  3072}, // MoE down_proj router tile tail
+            { 3072,   768}, // MoE up_proj L2 tile tail
+            {  512,  3072}, // DSA idx_wq_b sparse tail
+            {  128,  3072}, // DSA idx_wk tail
+            {   16,  3072}, // DSA idx_w sparse tail
+            { 3072,  1536}, // GDP wo tail
+            { 4608,  3072}, // DSA fused QKV / wq_b tail
+            {12288,  3072}, // Dense w1 tail
+            { 3072, 12288}, // Dense w2 tail
         };
         if (64 <= eff_max_m) {
             for (const auto& nk : kTail64NK) {
@@ -1334,6 +1350,26 @@ public:
         const uint8_t* w_sf_preswiz = nullptr) {
 
         if (M <= 0 || !W_fp8 || (!W_sf_row && !w_sf_preswiz) || !Y_bf16) return CUBLAS_STATUS_INVALID_VALUE;
+        const int chunk_m = mxfp8_chunk_m();
+        if (!reuse_x && chunk_m > 0 && M > chunk_m) {
+            if (!X_bf16) return CUBLAS_STATUS_INVALID_VALUE;
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                if (!can_run(sub_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+            }
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                cublasStatus_t st = gemm_mxfp8_to_bf16(
+                    W_fp8, W_sf_row,
+                    X_bf16 + static_cast<size_t>(off) * K, d_x_e4m3_buf,
+                    Y_bf16 + static_cast<size_t>(off) * N,
+                    sub_M, sub_pad, N, K, stream, false, nullptr, w_sf_preswiz);
+                if (st != CUBLAS_STATUS_SUCCESS) return st;
+            }
+            return CUBLAS_STATUS_SUCCESS;
+        }
         const int eff_pad = (M_pad >= M) ? M_pad : ((M + 15) & ~15);
         if (!can_run(eff_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
 
@@ -1381,6 +1417,25 @@ public:
         const uint8_t* w_sf_preswiz = nullptr) {
 
         if (M <= 0 || !W_fp8 || (!W_sf_row && !w_sf_preswiz) || !X_bf16 || !Y_bf16) return CUBLAS_STATUS_INVALID_VALUE;
+        const int chunk_m = mxfp8_chunk_m();
+        if (chunk_m > 0 && M > chunk_m) {
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                if (!can_run(sub_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+            }
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                cublasStatus_t st = gemm_mxfp8_after_clamped_relu2_to_bf16(
+                    W_fp8, W_sf_row,
+                    X_bf16 + static_cast<size_t>(off) * K, d_x_e4m3_buf,
+                    Y_bf16 + static_cast<size_t>(off) * N,
+                    sub_M, sub_pad, N, K, clamp_scale, stream, w_sf_preswiz);
+                if (st != CUBLAS_STATUS_SUCCESS) return st;
+            }
+            return CUBLAS_STATUS_SUCCESS;
+        }
         const int eff_pad = (M_pad >= M) ? M_pad : ((M + 15) & ~15);
         if (!can_run(eff_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
         if (!ensure_x_sf_cap(eff_pad, K)) {
@@ -1422,6 +1477,25 @@ public:
         const uint8_t* w_sf_preswiz = nullptr) {
 
         if (M <= 0 || !W_fp8 || (!W_sf_row && !w_sf_preswiz) || !X_bf16 || !Y_bf16) return CUBLAS_STATUS_INVALID_VALUE;
+        const int chunk_m = mxfp8_chunk_m();
+        if (chunk_m > 0 && M > chunk_m) {
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                if (!can_run(sub_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+            }
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                cublasStatus_t st = gemm_mxfp8_after_layernorm_to_bf16(
+                    W_fp8, W_sf_row,
+                    X_bf16 + static_cast<size_t>(off) * K, ln_w, ln_b, eps,
+                    d_x_e4m3_buf, Y_bf16 + static_cast<size_t>(off) * N,
+                    sub_M, sub_pad, N, K, stream, w_sf_preswiz);
+                if (st != CUBLAS_STATUS_SUCCESS) return st;
+            }
+            return CUBLAS_STATUS_SUCCESS;
+        }
         const int eff_pad = (M_pad >= M) ? M_pad : ((M + 15) & ~15);
         if (!can_run(eff_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
         if (!ensure_x_sf_cap(eff_pad, K)) {
@@ -1505,6 +1579,25 @@ public:
         const uint8_t* w_sf_preswiz = nullptr) {
 
         if (M <= 0 || !W_fp8 || (!W_sf_row && !w_sf_preswiz) || !X_bf16 || !Y_bf16) return CUBLAS_STATUS_INVALID_VALUE;
+        const int chunk_m = mxfp8_chunk_m();
+        if (chunk_m > 0 && M > chunk_m) {
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                if (!can_run(sub_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+            }
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                cublasStatus_t st = gemm_mxfp8_after_rmsnorm_to_bf16(
+                    W_fp8, W_sf_row,
+                    X_bf16 + static_cast<size_t>(off) * K, norm_w, eps,
+                    d_x_e4m3_buf, Y_bf16 + static_cast<size_t>(off) * N,
+                    sub_M, sub_pad, N, K, stream, w_sf_preswiz);
+                if (st != CUBLAS_STATUS_SUCCESS) return st;
+            }
+            return CUBLAS_STATUS_SUCCESS;
+        }
         const int eff_pad = (M_pad >= M) ? M_pad : ((M + 15) & ~15);
         if (!can_run(eff_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
         if (!ensure_x_sf_cap(eff_pad, K)) {
@@ -1564,6 +1657,26 @@ public:
         const uint8_t* w_sf_preswiz = nullptr) {
 
         if (M <= 0 || !W_fp8 || (!W_sf_row && !w_sf_preswiz) || !Y_f32) return CUBLAS_STATUS_INVALID_VALUE;
+        const int chunk_m = mxfp8_chunk_m();
+        if (!reuse_x && chunk_m > 0 && M > chunk_m) {
+            if (!X_bf16) return CUBLAS_STATUS_INVALID_VALUE;
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                if (!can_run(sub_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+            }
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                cublasStatus_t st = gemm_mxfp8_to_f32(
+                    W_fp8, W_sf_row,
+                    X_bf16 + static_cast<size_t>(off) * K, d_x_e4m3_buf,
+                    Y_f32 + static_cast<size_t>(off) * N,
+                    sub_M, sub_pad, N, K, stream, false, nullptr, w_sf_preswiz);
+                if (st != CUBLAS_STATUS_SUCCESS) return st;
+            }
+            return CUBLAS_STATUS_SUCCESS;
+        }
         const int eff_pad = (M_pad >= M) ? M_pad : ((M + 15) & ~15);
         if (!can_run(eff_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
 
@@ -1757,20 +1870,32 @@ private:
     }
 
     bool try_adopt_bucket_algo(CachedPlan& plan, const ShapeKey& bkey) {
-        auto bit = algo_cache_.find(bkey);
-        if (bit == algo_cache_.end() || !bit->second.valid) return false;
-        cublasLtMatmulHeuristicResult_t chk{};
-        cublasStatus_t cs = cublasLtMatmulAlgoCheck(
-            handle_, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
-            &bit->second.algo, &chk);
-        if (cs == CUBLAS_STATUS_SUCCESS &&
-            chk.state == CUBLAS_STATUS_SUCCESS &&
-            chk.workspaceSize <= workspace_bytes_) {
-            plan.algo              = bit->second.algo;
-            plan.valid             = true;
-            plan.tuned             = true;
-            plan.from_bucket_cache = true;
-            return true;
+        const int try_ms[4] = {bkey.M, bkey.M / 2, 4096, 2048};
+        for (int i = 0; i < 4; ++i) {
+            const int cand_m = try_ms[i];
+            if (cand_m <= 0) continue;
+            bool dup = false;
+            for (int j = 0; j < i; ++j) {
+                if (try_ms[j] == cand_m) { dup = true; break; }
+            }
+            if (dup) continue;
+            ShapeKey ck = bkey;
+            ck.M = cand_m;
+            auto bit = algo_cache_.find(ck);
+            if (bit == algo_cache_.end() || !bit->second.valid) continue;
+            cublasLtMatmulHeuristicResult_t chk{};
+            cublasStatus_t cs = cublasLtMatmulAlgoCheck(
+                handle_, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
+                &bit->second.algo, &chk);
+            if (cs == CUBLAS_STATUS_SUCCESS &&
+                chk.state == CUBLAS_STATUS_SUCCESS &&
+                chk.workspaceSize <= workspace_bytes_) {
+                plan.algo              = bit->second.algo;
+                plan.valid             = true;
+                plan.tuned             = true;
+                plan.from_bucket_cache = true;
+                return true;
+            }
         }
         return false;
     }

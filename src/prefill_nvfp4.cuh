@@ -1795,14 +1795,14 @@ public:
             { 3072, 12288,  3072}, // 4x Dense w2
         };
         static constexpr int kTrunkMBuckets[] = {4096, 2048, 1024, 512, 256, 128, 64};
-        // Prefill-only (M > 64) trunk + MTP-3/EAGLE-3 NVFP4 shapes (skipping M=64)
+        // Prefill-only trunk + MTP-3/EAGLE-3 NVFP4 shapes (including M=64 tail bucket for non-power-of-2 prompts)
         static constexpr struct { int N, K, ldc; } kPrefillOnlyShapes[] = {
             {18560,  3072, 18560}, // 32x GDP fused wqkv_gate+w_bd (V11 single NVFP4 GEMM, T > 64)
             {   96,  3072,    96}, // 32x GDP w_decay_beta (V10.7 WHT16-NVFP4 reuse_x fallback, T > 64)
             { 3072,  6144,  3072}, // MTP-3 mtp_linear (WHT16_NVFP4, M > 64)
             { 3072,  9216,  3072}, // EAGLE-3 3-Tap fc_3tap (WHT16_NVFP4, M > 64)
         };
-        static constexpr int kPrefillOnlyMBuckets[] = {4096, 2048, 1024, 512, 256, 128};
+        static constexpr int kPrefillOnlyMBuckets[] = {4096, 2048, 1024, 512, 256, 128, 64};
         // Large-M (8192), contiguous/fused GDP, WHT16-shadow Shared/GDP, and DFlash2 shapes kept at their exact buckets
         static constexpr struct { int M, N, K, ldc; } kLargeAndSpecialShapes[] = {
             {4096,  9216,  3072,  9216}, // 32x GDP wqkv_gate (contiguous 2-split, ldc=9216)
@@ -2586,20 +2586,32 @@ private:
     }
 
     bool try_adopt_bucket_algo(CachedPlan& plan, const ShapeKey& bkey) {
-        auto bit = algo_cache_.find(bkey);
-        if (bit == algo_cache_.end() || !bit->second.valid) return false;
-        cublasLtMatmulHeuristicResult_t chk{};
-        cublasStatus_t cs = cublasLtMatmulAlgoCheck(
-            handle_, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
-            &bit->second.algo, &chk);
-        if (cs == CUBLAS_STATUS_SUCCESS &&
-            chk.state == CUBLAS_STATUS_SUCCESS &&
-            chk.workspaceSize <= workspace_bytes_) {
-            plan.algo              = bit->second.algo;
-            plan.valid             = true;
-            plan.tuned             = true;
-            plan.from_bucket_cache = true;
-            return true;
+        const int try_ms[4] = {bkey.M, bkey.M / 2, 4096, 2048};
+        for (int i = 0; i < 4; ++i) {
+            const int cand_m = try_ms[i];
+            if (cand_m <= 0) continue;
+            bool dup = false;
+            for (int j = 0; j < i; ++j) {
+                if (try_ms[j] == cand_m) { dup = true; break; }
+            }
+            if (dup) continue;
+            ShapeKey ck = bkey;
+            ck.M = cand_m;
+            auto bit = algo_cache_.find(ck);
+            if (bit == algo_cache_.end() || !bit->second.valid) continue;
+            cublasLtMatmulHeuristicResult_t chk{};
+            cublasStatus_t cs = cublasLtMatmulAlgoCheck(
+                handle_, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
+                &bit->second.algo, &chk);
+            if (cs == CUBLAS_STATUS_SUCCESS &&
+                chk.state == CUBLAS_STATUS_SUCCESS &&
+                chk.workspaceSize <= workspace_bytes_) {
+                plan.algo              = bit->second.algo;
+                plan.valid             = true;
+                plan.tuned             = true;
+                plan.from_bucket_cache = true;
+                return true;
+            }
         }
         return false;
     }

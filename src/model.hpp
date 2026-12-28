@@ -546,6 +546,7 @@ struct EngineOptions {
             o.cert_lm_head = true;
             o.v11_pf_wht16_shadows = false;
             o.dflash_block_size = 16;
+            o.relu2_tau = 0.0f;
         } else if (name == "v11-crown") {
             // V11-Crown Zero-Extra-File Frontier Champion:
             //   - Edge-protected adaptive routing (k_min=6, sched=6) + fast W2 3-tier shortlist LM head
@@ -555,6 +556,7 @@ struct EngineOptions {
             o.cert_lm_head = false;
             o.v11_pf_wht16_shadows = false;
             o.dflash_block_size = 16;
+            o.relu2_tau = 0.05f;
         } else if (name == "v11-turbo") {
             // V11-Turbo NonMoE Hessian-FITQ + Native MXFP4 MoE Champion (1.15 GiB patch, 12/12 Quality, 20/20 Fidelity):
             //   - Pair with --fitq-eora v11_fitq_nonmoe_hessian_patch.bin (only 1.15 GiB VRAM; MoE stays native MXFP4!)
@@ -563,6 +565,7 @@ struct EngineOptions {
             o.cert_lm_head = false;
             o.v11_pf_wht16_shadows = false;
             o.dflash_block_size = 16;
+            o.relu2_tau = 0.05f;
             o.fitq_nonmoe = true;
             o.fitq_w1 = false;
             o.fitq_w2 = false;
@@ -1206,7 +1209,8 @@ public:
         int32_t* out_df_cand_ids_opt = nullptr,
         float* out_df_cand_probs_opt = nullptr,
         int32_t* out_t_cand_ids_opt = nullptr,
-        float* out_t_cand_vals_opt = nullptr);
+        float* out_t_cand_vals_opt = nullptr,
+        DFlashConfOut* out_conf_opt = nullptr);
 
     // V3 C1 Zero-Sync 1-Graph Fused MTP-3/4/5/6 Speculative Round for any active slot (0..7)!
     //   - Reads verify hiddens from slot pool [slot, 0..T_sync-1], runs T_sync MTP sync + (K-1) chained drafts
@@ -1729,7 +1733,7 @@ private:
     int32_t* d_page_tables_ = nullptr;                     // [kMaxBatchSlots, max_pages_per_seq_] on GPU!
     __nv_bfloat16* d_slot_verify_hidden_ = nullptr;        // [kMaxBatchSlots, kMaxVerifySlots, 3072] per-slot verify hiddens
     void ensure_kv_pool_vmm_committed(int pid);
-    int32_t alloc_kv_page();
+    int32_t alloc_kv_page(bool commit_vmm = true);
     void retain_kv_page(int32_t pid);
     void release_kv_page(int32_t pid);
     void ensure_slot_pages(int slot, int write_start, int write_end);

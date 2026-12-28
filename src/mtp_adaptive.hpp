@@ -85,6 +85,10 @@ struct DualDrafterState {
     int   dflash_marginal_streak = 0;
     int   dflash_rounds_in_burst = 0;
     int   dflash_total_rounds = 0;
+    int   eagle_high_streak = 0;
+    int   dflash_probe_rounds = 0;
+    int   dflash_probe_acc = 0;
+    bool  dflash_json_burst = false;
 
     void reset(bool start_dflash = false, int df_B_cfg = 16) {
         prefer_dflash = start_dflash;
@@ -96,6 +100,10 @@ struct DualDrafterState {
         dflash_marginal_streak = 0;
         dflash_rounds_in_burst = 0;
         dflash_total_rounds = 0;
+        eagle_high_streak = 0;
+        dflash_probe_rounds = 0;
+        dflash_probe_acc = 0;
+        dflash_json_burst = false;
     }
 };
 
@@ -158,9 +166,43 @@ inline bool dual_drafter_on_dflash_round(
     DualDrafterState& st,
     int n_acc, int df_B, int df_B_cfg,
     float e_acc, float tail_surv, float e_acc_proj15,
-    bool fixed_block, bool hybrid_dflash) {
+    bool fixed_block, bool hybrid_dflash,
+    int probe_sum_limit = 2) {
     float fwd_e = (e_acc_proj15 > 0.0f) ? e_acc_proj15 : e_acc;
-    if (!fixed_block) {
+
+    // 3-round opening probe (PR #28 + v11 unified): keep B=df_B_cfg, update uncensored EMA,
+    // skip Round-1 abort and low/marginal streaks, demote only if 3-round sum <= probe_sum_limit.
+    if (hybrid_dflash && st.dflash_probe_rounds > 0) {
+        float obs_eff = static_cast<float>(n_acc);
+        if (n_acc >= df_B - 1 && fwd_e > obs_eff) {
+            obs_eff = std::min(fwd_e, static_cast<float>(df_B_cfg - 1));
+        }
+        st.dflash_ema_acc = 0.60f * st.dflash_ema_acc + 0.40f * obs_eff;
+        st.dflash_cur_block = df_B_cfg;
+        ++st.dflash_rounds_in_burst;
+        ++st.dflash_total_rounds;
+        --st.dflash_probe_rounds;
+        st.dflash_probe_acc += n_acc;
+        if (st.dflash_probe_rounds == 0 && st.dflash_probe_acc <= probe_sum_limit) {
+            st.dflash_cooldown = 10;
+            st.prefer_dflash = false;
+            st.dflash_json_burst = false;
+            st.eagle_ema_acc = 2.0f;
+            st.eagle_high_streak = 0;
+            st.dflash_low_streak = 0;
+            st.dflash_marginal_streak = 0;
+            st.dflash_rounds_in_burst = 0;
+            st.dflash_probe_rounds = 0;
+            st.dflash_probe_acc = 0;
+            return true;
+        }
+        return false;
+    }
+
+    // Steady-state post-probe: pin B=df_B_cfg during confirmed JSON bursts (avoids mid-JSON
+    // B=16->B=8/12 dips on short random value fields while preserving adaptive {8,12,16} on Code/Prose).
+    const bool lock_full_block = fixed_block || st.dflash_json_burst;
+    if (!lock_full_block) {
         fwd_e = dflash_update_adaptive_block(
             n_acc, df_B, df_B_cfg, e_acc, tail_surv, e_acc_proj15,
             st.dflash_ema_acc, st.dflash_cur_block);
@@ -170,6 +212,9 @@ inline bool dual_drafter_on_dflash_round(
             obs_eff = std::min(fwd_e, static_cast<float>(df_B_cfg - 1));
         }
         st.dflash_ema_acc = 0.60f * st.dflash_ema_acc + 0.40f * obs_eff;
+        if (st.dflash_json_burst) {
+            st.dflash_cur_block = df_B_cfg;
+        }
     }
 
     if (!hybrid_dflash) return false;
@@ -194,31 +239,81 @@ inline bool dual_drafter_on_dflash_round(
         st.dflash_cooldown = 5;
     } else if (st.dflash_low_streak >= 2 && st.dflash_ema_acc < 3.0f) {
         demote = true;
-        st.dflash_cooldown = 4;
+        st.dflash_cooldown = 8;
     } else if (st.dflash_marginal_streak >= 3) {
         demote = true;
-        st.dflash_cooldown = 4;
+        st.dflash_cooldown = 8;
     }
 
     if (demote) {
         st.prefer_dflash = false;
+        st.dflash_json_burst = false;
         st.eagle_ema_acc = 2.0f;
+        st.eagle_high_streak = 0;
         st.dflash_low_streak = 0;
         st.dflash_marginal_streak = 0;
         st.dflash_rounds_in_burst = 0;
+        st.dflash_probe_rounds = 0;
+        st.dflash_probe_acc = 0;
     }
     return demote;
 }
 
 // Update dual-drafter state after an EAGLE-3 DynMorph verify round.
-// Never auto-promotes when cooldown expires; only breaks cooldown early on n_acc >= 5.
 // promo_mode:
-//   0 (default): n_acc >= 4 || (n_acc >= 3 && eagle_ema >= 2.75f)
-//   1 (sat-gated): n_acc >= 5 || (n_acc >= 4 && eagle_ema >= 3.30f) -> preserves EAGLE-3 on coding/sql
-//   2 (burst-12): n_acc >= 5 -> B=12; n_acc >= 4 && eagle_ema >= 3.50f -> B=8
+//   0 (default, PR #28 + v11 unified):
+//     1) json_promote bypasses cooldown -> direct B=df_B_cfg, 3-round probe, dflash_json_burst=true
+//     2) cooldown > 0 -> decrement cooldown, reset eagle_high_streak
+//     3) n_acc >= promote_min_acc (8) for promote_streak (2) consecutive rounds -> direct B=df_B_cfg, 3-round probe
+//   1 (legacy v11 sat-gated): n_acc >= 5 || (n_acc >= 4 && eagle_ema >= 3.30f)
+//   2 (legacy v11 burst-12): n_acc >= 5 -> B=12; n_acc >= 4 && eagle_ema >= 3.50f -> B=8
+//   3 (legacy v11 eager): n_acc >= 4 || (n_acc >= 3 && eagle_ema >= 2.75f)
 // Returns true iff EAGLE-3 should promote cleanly to DFlash2.
-inline bool dual_drafter_on_eagle_round(DualDrafterState& st, int n_acc, int df_B_cfg, int promo_mode = 0) {
+inline bool dual_drafter_on_eagle_round(
+    DualDrafterState& st, int n_acc, int df_B_cfg, int promo_mode = 0,
+    bool json_promote = false, int promote_min_acc = 8, int promote_streak = 2) {
     st.eagle_ema_acc = 0.65f * st.eagle_ema_acc + 0.35f * static_cast<float>(n_acc);
+    if (promo_mode == 0) {
+        if (json_promote) {
+            st.prefer_dflash = true;
+            st.dflash_cur_block = df_B_cfg;
+            st.dflash_ema_acc = 6.5f;
+            st.dflash_probe_rounds = 3;
+            st.dflash_probe_acc = 0;
+            st.dflash_json_burst = true;
+            st.dflash_cooldown = 0;
+            st.eagle_high_streak = 0;
+            st.dflash_low_streak = 0;
+            st.dflash_marginal_streak = 0;
+            st.dflash_rounds_in_burst = 0;
+            return true;
+        }
+        if (st.dflash_cooldown > 0) {
+            --st.dflash_cooldown;
+            st.eagle_high_streak = 0;
+            return false;
+        }
+        if (n_acc >= promote_min_acc) {
+            if (++st.eagle_high_streak >= std::max(1, promote_streak)) {
+                st.prefer_dflash = true;
+                st.dflash_cur_block = df_B_cfg;
+                st.dflash_ema_acc = 6.5f;
+                st.dflash_probe_rounds = 3;
+                st.dflash_probe_acc = 0;
+                st.dflash_json_burst = false;
+                st.eagle_high_streak = 0;
+                st.dflash_low_streak = 0;
+                st.dflash_marginal_streak = 0;
+                st.dflash_rounds_in_burst = 0;
+                return true;
+            }
+            return false;
+        }
+        st.eagle_high_streak = 0;
+        return false;
+    }
+
+    // Legacy v11 eager rules (opt-in via SPARK_V11_EAGLE_PROMO_MODE=1|2|3 for A/B)
     bool can_promote = false;
     if (st.dflash_cooldown > 0) {
         --st.dflash_cooldown;
@@ -234,6 +329,10 @@ inline bool dual_drafter_on_eagle_round(DualDrafterState& st, int n_acc, int df_
             st.prefer_dflash = true;
             st.dflash_cur_block = df_B_cfg;
             st.dflash_ema_acc = 6.5f;
+            st.dflash_probe_rounds = 0;
+            st.dflash_probe_acc = 0;
+            st.dflash_json_burst = false;
+            st.eagle_high_streak = 0;
             st.dflash_low_streak = 0;
             st.dflash_marginal_streak = 0;
             st.dflash_rounds_in_burst = 0;
@@ -243,6 +342,10 @@ inline bool dual_drafter_on_eagle_round(DualDrafterState& st, int n_acc, int df_
             st.prefer_dflash = true;
             st.dflash_cur_block = std::min(12, df_B_cfg);
             st.dflash_ema_acc = 5.5f;
+            st.dflash_probe_rounds = 0;
+            st.dflash_probe_acc = 0;
+            st.dflash_json_burst = false;
+            st.eagle_high_streak = 0;
             st.dflash_low_streak = 0;
             st.dflash_marginal_streak = 0;
             st.dflash_rounds_in_burst = 0;
@@ -257,6 +360,10 @@ inline bool dual_drafter_on_eagle_round(DualDrafterState& st, int n_acc, int df_
             st.prefer_dflash = true;
             st.dflash_cur_block = std::min(8, df_B_cfg);
             st.dflash_ema_acc = std::max(4.0f, static_cast<float>(n_acc) + 0.5f);
+            st.dflash_probe_rounds = 0;
+            st.dflash_probe_acc = 0;
+            st.dflash_json_burst = false;
+            st.eagle_high_streak = 0;
             st.dflash_low_streak = 0;
             st.dflash_marginal_streak = 0;
             st.dflash_rounds_in_burst = 0;
@@ -267,14 +374,15 @@ inline bool dual_drafter_on_eagle_round(DualDrafterState& st, int n_acc, int df_
 }
 
 // Dynamic SAM preemption thresholds when DFlash2 is the active drafter:
-//   B in {12, 16} -> 10/10; B == 8 -> 8/8 (overridable via env > 0).
+//   B >= 16 -> 16/16; B >= 12 -> 12/12; B == 8 -> 8/8 (overridable via env > 0).
 inline void dflash_sam_thresholds(int dflash_cur_block, bool v11_router,
                                   int env_match_override, int env_draft_override,
                                   int& out_min_match, int& out_min_draft) {
-    const int def_match = v11_router ? ((dflash_cur_block >= 12) ? 10 : 8) : 16;
-    const int def_draft = v11_router ? ((dflash_cur_block >= 12) ? 10 : 8) : 16;
-    out_min_match = (env_match_override > 0) ? env_match_override : def_match;
-    out_min_draft = (env_draft_override > 0) ? env_draft_override : def_draft;
+    const int def_val = v11_router
+        ? ((dflash_cur_block >= 16) ? 16 : ((dflash_cur_block >= 12) ? 12 : 8))
+        : 16;
+    out_min_match = (env_match_override > 0) ? env_match_override : def_val;
+    out_min_draft = (env_draft_override > 0) ? env_draft_override : def_val;
 }
 
 }  // namespace chonk

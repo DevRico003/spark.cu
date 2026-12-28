@@ -6610,7 +6610,7 @@ struct GdpWyRingScratchV8 {
         if (attr_c2) {
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ_c2, k_gdp_wy_cluster2_v11, 512, CLUSTER2_SMEM_BYTES);
         }
-        if (std::getenv("SPARK_GDP_RING_DEBUG") != nullptr) {
+        if (const char* e = std::getenv("SPARK_GDP_RING_DEBUG"); e != nullptr && e[0] != '\0' && std::atoi(e) != 0) {
             std::fprintf(stderr,
                 "[gdp_wy_v8] num_sms=%d occ_r=%d occ_16w=%d occ_c2=%d smem_16w=%zu smem_c2=%zu ring_smem=%zu prep_smem=%zu rec_smem=%zu ring_bytes=%zu attr_ok=%d attr_16w=%d attr_c2=%d\n",
                 num_sms, occ_r, occ_16w, occ_c2, sizeof(FusedGdp16wSmemV107), CLUSTER2_SMEM_BYTES, RING_SMEM_BYTES, sizeof(PrepGdpSmemV8), sizeof(RecGdpSmemV8), RING_TOTAL_BYTES, ok ? 1 : 0, attr_16w ? 1 : 0, attr_c2 ? 1 : 0);
@@ -6948,8 +6948,10 @@ inline cudaError_t launch_gdp_prefill_96cta_wy(
     const size_t   sz_Z           = GdpWyRingScratchV8::align256(z_rows * H_HEADS * DV * sizeof(float));
     const size_t   sz_ssq         = GdpWyRingScratchV8::align256(z_rows * H_HEADS * 2u * sizeof(float));
     const size_t   slot_bytes     = RING_SLOT_BYTES;
-    const size_t   total_bytes    = use_ring ? RING_TOTAL_BYTES
-                                             : (RING_SZ_FLAGS + slot_bytes + sz_Z + 2u * sz_ssq);
+    const size_t   nonring_sz_Z   = GdpWyRingScratchV8::align256(static_cast<size_t>(sub_T_max) * H_HEADS * DV * sizeof(float));
+    const size_t   nonring_sz_ssq = GdpWyRingScratchV8::align256(static_cast<size_t>(sub_T_max) * H_HEADS * 2u * sizeof(float));
+    const size_t   nonring_bytes  = RING_SZ_FLAGS + slot_bytes + nonring_sz_Z + 2u * nonring_sz_ssq;
+    const size_t   total_bytes    = (RING_TOTAL_BYTES > nonring_bytes) ? RING_TOTAL_BYTES : nonring_bytes;
 
     if (!scratch.ensure_buf_locked(total_bytes, stream)) return cudaErrorMemoryAllocation;
 
@@ -7044,6 +7046,22 @@ inline cudaError_t launch_gdp_prefill_96cta_wy(
         use_ring ? d_flags : nullptr, RING_N_FLAGS, slots_base, n_lines,
         u_snap_tok, d_conv_q_snap, d_conv_k_snap, d_conv_v_snap,
         y_e4m3_out, y_sf_T_out, eff_y_sf_stride, y_sf_swiz, qkvz_hi);
+}
+
+inline void prewarm_gdp_prefill_wy_v8(cudaStream_t stream = nullptr) {
+    using namespace detail_v8;
+    using namespace detail_wy_v8;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return;
+    auto& scratch = get_wy_ring_scratch_v8();
+    std::lock_guard<std::mutex> lk(scratch.mu);
+    scratch.ensure_attrs_locked(dev);
+    const size_t sub_T_max      = static_cast<size_t>(RING_SLOTS) * CHUNK_T;
+    const size_t nonring_sz_Z   = GdpWyRingScratchV8::align256(sub_T_max * H_HEADS * DV * sizeof(float));
+    const size_t nonring_sz_ssq = GdpWyRingScratchV8::align256(sub_T_max * H_HEADS * 2u * sizeof(float));
+    const size_t nonring_bytes  = RING_SZ_FLAGS + RING_SLOT_BYTES + nonring_sz_Z + 2u * nonring_sz_ssq;
+    const size_t need_bytes     = (RING_TOTAL_BYTES > nonring_bytes) ? RING_TOTAL_BYTES : nonring_bytes;
+    scratch.ensure_buf_locked(need_bytes, stream);
 }
 
 // ============================================================================

@@ -95,7 +95,7 @@ int main() {
     }
 
     // =========================================================================
-    // V11 Surgeon L: Renewal-Reward Dual-Drafter Router & B in {8, 12, 16} Tests
+    // V11 + PR #28 Unified Dual-Drafter Router & B in {8, 12, 16} Tests
     // =========================================================================
 
     // 1. df_B quantization: strictly {8, 12, 16} (never arbitrary max_rem like 7, 9, 11, 13, 15!)
@@ -127,7 +127,7 @@ int main() {
         }
     }
 
-    // 2. Full lifecycle: Cold start -> Code B=8 -> Struct B=16 -> Prose demote -> Cooldown -> Re-promote
+    // 2. JSON-promote immediate B=16 + 3-round lenient probe (probe_sum_limit=2)
     {
         using chonk::DualDrafterState;
         using chonk::dual_drafter_on_dflash_round;
@@ -137,95 +137,133 @@ int main() {
         st.reset(/*start_dflash=*/false, /*df_B_cfg=*/16);
         assert(!st.prefer_dflash);
         assert(st.dflash_cur_block == 8);
-        assert(std::fabs(st.dflash_ema_acc - 4.0f) < 1e-6f);
-        assert(std::fabs(st.eagle_ema_acc - 2.5f) < 1e-6f);
+        assert(st.eagle_high_streak == 0);
+        assert(st.dflash_probe_rounds == 0);
+        assert(st.dflash_probe_acc == 0);
+        assert(!st.dflash_json_burst);
+
+        // Even during an active cooldown, json_promote bypasses cooldown -> immediate B=16 + 3-round probe!
+        st.dflash_cooldown = 7;
+        assert(dual_drafter_on_eagle_round(st, 1, 16, /*promo_mode=*/0, /*json_promote=*/true));
+        assert(st.prefer_dflash);
+        assert(st.dflash_cur_block == 16);
+        assert(std::fabs(st.dflash_ema_acc - 6.5f) < 1e-6f);
+        assert(st.dflash_probe_rounds == 3);
+        assert(st.dflash_probe_acc == 0);
+        assert(st.dflash_json_burst);
         assert(st.dflash_cooldown == 0);
-        assert(st.dflash_low_streak == 0);
 
-        // Cold start in EAGLE-3 on prose (n_acc=2) -> stays in EAGLE-3
-        assert(!dual_drafter_on_eagle_round(st, 2, 16));
+        // False-positive probe: [0, 1, 1] -> sum=2 <= 2. Must NOT abort on round 1 or step down B during probe!
+        assert(!dual_drafter_on_dflash_round(st, 0, 16, 16, 0.8f, 0.01f, 0.8f, false, true, 2));
+        assert(st.prefer_dflash && st.dflash_cur_block == 16 && st.dflash_probe_rounds == 2 && st.dflash_probe_acc == 0);
+        assert(st.dflash_low_streak == 0 && st.dflash_marginal_streak == 0);
+        assert(!dual_drafter_on_dflash_round(st, 1, 16, 16, 1.0f, 0.01f, 1.0f, false, true, 2));
+        assert(st.prefer_dflash && st.dflash_cur_block == 16 && st.dflash_probe_rounds == 1 && st.dflash_probe_acc == 1);
+        assert(st.dflash_low_streak == 0 && st.dflash_marginal_streak == 0);
+        // Round 3: sum = 2 <= 2 -> demote with cooldown=10 and full reset!
+        assert(dual_drafter_on_dflash_round(st, 1, 16, 16, 1.2f, 0.01f, 1.2f, false, true, 2));
         assert(!st.prefer_dflash);
+        assert(!st.dflash_json_burst);
+        assert(st.dflash_cooldown == 10);
+        assert(st.dflash_probe_rounds == 0 && st.dflash_probe_acc == 0);
+        assert(st.dflash_low_streak == 0 && st.dflash_marginal_streak == 0 && st.dflash_rounds_in_burst == 0);
 
-        // Enters Code (n_acc=4) -> promotes cleanly to DFlash2 B=8
-        assert(dual_drafter_on_eagle_round(st, 4, 16));
-        assert(st.prefer_dflash);
-        assert(st.dflash_cur_block == 8);
-        assert(std::fabs(st.dflash_ema_acc - 4.5f) < 1e-6f);
+        // Successful JSON probe: [0, 1, 11] -> sum=12 > 2 stays in DFlash2 B=16 with dflash_json_burst=true!
+        assert(dual_drafter_on_eagle_round(st, 2, 16, /*promo_mode=*/0, /*json_promote=*/true));
+        assert(st.prefer_dflash && st.dflash_cur_block == 16 && st.dflash_probe_rounds == 3 && st.dflash_json_burst);
+        assert(!dual_drafter_on_dflash_round(st, 0, 16, 16, 1.0f, 0.02f, 1.0f, false, true, 2));
+        assert(!dual_drafter_on_dflash_round(st, 1, 16, 16, 1.5f, 0.02f, 1.5f, false, true, 2));
+        assert(!dual_drafter_on_dflash_round(st, 11, 16, 16, 10.5f, 0.40f, 12.0f, false, true, 2));
+        assert(st.prefer_dflash && st.dflash_cur_block == 16 && st.dflash_probe_rounds == 0 && st.dflash_json_burst);
+        assert(st.dflash_probe_acc == 12 && st.dflash_rounds_in_burst == 3);
 
-        // Code steady state on B=8 (n_acc=4, fwd_e=4.2, tail_surv=0.10) -> stays at B=8
-        assert(!dual_drafter_on_dflash_round(st, 4, 8, 16, 4.2f, 0.10f, 4.2f, false, true));
-        assert(st.prefer_dflash);
-        assert(st.dflash_cur_block == 8);
-
-        // Transitions to Structured JSON (n_acc=7, tail_surv=0.42, proj15=11.0) -> jumps to B=16!
-        assert(!dual_drafter_on_dflash_round(st, 7, 8, 16, 6.8f, 0.42f, 11.0f, false, true));
-        assert(st.prefer_dflash);
-        assert(st.dflash_cur_block == 16);
-
-        // Steady Struct at B=16 (n_acc=12, tail_surv=0.45, proj15=12.5) -> stays B=16
-        assert(!dual_drafter_on_dflash_round(st, 12, 16, 16, 12.0f, 0.45f, 12.5f, false, true));
-        assert(st.prefer_dflash);
-        assert(st.dflash_cur_block == 16);
-
-        // Enters Prose (n_acc=2, fwd_e=1.8, tail_surv=0.02): first drops immediately to B=8,
-        // then demotes cleanly once ema < 3.0 with consecutive low rounds!
+        // Post-probe JSON burst: stays pinned at B=16 even on short value-field dips (n_acc=7, n_acc=4)
+        assert(!dual_drafter_on_dflash_round(st, 12, 16, 16, 12.0f, 0.45f, 12.5f, false, true, 2));
+        assert(st.prefer_dflash && st.dflash_cur_block == 16 && st.dflash_json_burst);
+        st.dflash_ema_acc = 6.0f;
+        assert(!dual_drafter_on_dflash_round(st, 7, 16, 16, 6.0f, 0.10f, 6.0f, false, true, 2));
+        assert(st.prefer_dflash && st.dflash_cur_block == 16 && st.dflash_json_burst);
+        st.dflash_ema_acc = 4.2f;
+        assert(!dual_drafter_on_dflash_round(st, 4, 16, 16, 4.0f, 0.05f, 4.0f, false, true, 2));
+        assert(st.prefer_dflash && st.dflash_cur_block == 16 && st.dflash_json_burst);
+        // Enter prose -> still demotes cleanly with cooldown=8 once ema < 3.0 & low_streak >= 2
         bool demoted = false;
         for (int r = 0; r < 6; ++r) {
-            const int cur_b = st.dflash_cur_block;
-            demoted = dual_drafter_on_dflash_round(st, 2, cur_b, 16, 1.8f, 0.02f, 1.8f, false, true);
-            if (r == 0) assert(st.dflash_cur_block == 8); // never stuck at B=16/12 on prose!
+            demoted = dual_drafter_on_dflash_round(st, 2, st.dflash_cur_block, 16, 1.8f, 0.02f, 1.8f, false, true, 2);
             if (demoted) break;
         }
         assert(demoted);
-        assert(!st.prefer_dflash);
-        assert(st.dflash_cooldown == 4);
+        assert(!st.prefer_dflash && !st.dflash_json_burst);
+        assert(st.dflash_cooldown == 8);
 
-        // Cooldown rounds on prose (n_acc=2): MUST NOT auto-promote when cooldown hits 0!
-        for (int r = 0; r < 6; ++r) {
-            assert(!dual_drafter_on_eagle_round(st, 2, 16));
-            assert(!st.prefer_dflash);
-        }
-        assert(st.dflash_cooldown == 0);
-
-        // Re-enters Code (n_acc=4) after cooldown -> cleanly re-promotes to B=8!
-        assert(dual_drafter_on_eagle_round(st, 4, 16));
-        assert(st.prefer_dflash);
-        assert(st.dflash_cur_block == 8);
+        // Non-JSON post-probe steady state: full adaptive {16, 12, 8} ladder!
+        st.reset(true, 16);
+        st.dflash_json_burst = false;
+        st.dflash_probe_rounds = 0;
+        st.dflash_ema_acc = 6.0f;
+        assert(!dual_drafter_on_dflash_round(st, 7, 16, 16, 6.0f, 0.10f, 6.0f, false, true, 2));
+        assert(st.prefer_dflash && st.dflash_cur_block == 12);
+        st.dflash_ema_acc = 4.2f;
+        assert(!dual_drafter_on_dflash_round(st, 4, 12, 16, 4.0f, 0.05f, 4.0f, false, true, 2));
+        assert(st.prefer_dflash && st.dflash_cur_block == 8);
+        assert(!dual_drafter_on_dflash_round(st, 7, 8, 16, 6.8f, 0.42f, 11.0f, false, true, 2));
+        assert(st.prefer_dflash && st.dflash_cur_block == 16);
     }
 
-    // 3. Round-1 fast abort (cooldown=5), early cooldown break on n_acc>=5, and direct B=16 jump on n_acc>=6
+    // 3. Default promo_mode=0: promote_min_acc=8 x 2 consecutive rounds & cooldown gating
     {
         using chonk::DualDrafterState;
         using chonk::dual_drafter_on_dflash_round;
         using chonk::dual_drafter_on_eagle_round;
 
         DualDrafterState st;
-        st.reset(true, 16);
-        // Round 1 of burst with n_acc=1, fwd_e=1.5 < 2.2 -> immediate abort, cooldown=5
-        assert(dual_drafter_on_dflash_round(st, 1, 8, 16, 1.5f, 0.01f, 1.5f, false, true));
-        assert(!st.prefer_dflash);
-        assert(st.dflash_cooldown == 5);
+        st.reset(false, 16);
 
-        // n_acc=4 during cooldown does NOT break cooldown early
-        assert(!dual_drafter_on_eagle_round(st, 4, 16));
-        assert(!st.prefer_dflash);
-        assert(st.dflash_cooldown == 4);
+        // n_acc < 8 never promotes in unified default mode (preserves EAGLE-3 on prose/coding/sql!)
+        for (int acc : {2, 4, 5, 6, 7, 7, 6}) {
+            assert(!dual_drafter_on_eagle_round(st, acc, 16));
+            assert(!st.prefer_dflash && st.eagle_high_streak == 0);
+        }
 
-        // n_acc=5 breaks cooldown early and promotes to B=8
-        assert(dual_drafter_on_eagle_round(st, 5, 16));
+        // Single n_acc=8 builds streak=1 without promoting; n_acc=7 resets streak to 0
+        assert(!dual_drafter_on_eagle_round(st, 8, 16));
+        assert(!st.prefer_dflash && st.eagle_high_streak == 1);
+        assert(!dual_drafter_on_eagle_round(st, 7, 16));
+        assert(!st.prefer_dflash && st.eagle_high_streak == 0);
+
+        // Two consecutive rounds with n_acc >= 8 -> promotes directly to B=16 + 3-round probe (json_burst=false)
+        assert(!dual_drafter_on_eagle_round(st, 8, 16));
+        assert(!st.prefer_dflash && st.eagle_high_streak == 1);
+        assert(dual_drafter_on_eagle_round(st, 9, 16));
         assert(st.prefer_dflash);
-        assert(st.dflash_cooldown == 0);
-        assert(st.dflash_cur_block == 8);
+        assert(st.dflash_cur_block == 16);
+        assert(std::fabs(st.dflash_ema_acc - 6.5f) < 1e-6f);
+        assert(st.dflash_probe_rounds == 3 && st.dflash_probe_acc == 0);
+        assert(!st.dflash_json_burst);
+        assert(st.eagle_high_streak == 0);
 
-        // Marginal 3-round demotion: interleaved [2, 3, 3] where low_streak resets on 3,
-        // but n_acc<=3 && ema<2.7 && fwd_e<2.8 holds for 3 consecutive rounds -> demotes (cooldown=4)!
+        // During cooldown, high n_acc=10 does NOT break cooldown (only json_promote bypasses cooldown!)
+        st.prefer_dflash = false;
+        st.dflash_cooldown = 3;
+        assert(!dual_drafter_on_eagle_round(st, 10, 16));
+        assert(!st.prefer_dflash && st.dflash_cooldown == 2 && st.eagle_high_streak == 0);
+        assert(!dual_drafter_on_eagle_round(st, 10, 16));
+        assert(!st.prefer_dflash && st.dflash_cooldown == 1 && st.eagle_high_streak == 0);
+        assert(!dual_drafter_on_eagle_round(st, 10, 16));
+        assert(!st.prefer_dflash && st.dflash_cooldown == 0 && st.eagle_high_streak == 0);
+        // After cooldown expires, two consecutive n_acc >= 8 promote cleanly again
+        assert(!dual_drafter_on_eagle_round(st, 8, 16));
+        assert(dual_drafter_on_eagle_round(st, 8, 16));
+        assert(st.prefer_dflash && st.dflash_cur_block == 16 && st.dflash_probe_rounds == 3);
+
+        // Marginal 3-round post-probe demotion: interleaved [2, 3, 3] -> demotes with cooldown=8!
         st.reset(true, 16);
         st.dflash_ema_acc = 2.2f;
         assert(!dual_drafter_on_dflash_round(st, 2, 8, 16, 2.5f, 0.05f, 2.5f, false, true)); // ema=2.12, marg=1, low=1
         assert(!dual_drafter_on_dflash_round(st, 3, 8, 16, 2.5f, 0.05f, 2.5f, false, true)); // ema=2.47, marg=2, low=0
         assert(dual_drafter_on_dflash_round(st, 3, 8, 16, 2.5f, 0.05f, 2.5f, false, true));  // ema=2.68, marg=3 -> demote!
         assert(!st.prefer_dflash);
-        assert(st.dflash_cooldown == 4);
+        assert(st.dflash_cooldown == 8);
 
         // Sustained n_acc=3 where ema rises >= 2.7 stays in DFlash2 B=8 (no premature demotion)
         st.reset(true, 16);
@@ -233,19 +271,21 @@ int main() {
         assert(!dual_drafter_on_dflash_round(st, 3, 8, 16, 2.5f, 0.05f, 2.5f, false, true)); // ema=2.70 -> marg=0
         assert(!dual_drafter_on_dflash_round(st, 3, 8, 16, 2.5f, 0.05f, 2.5f, false, true));
         assert(!dual_drafter_on_dflash_round(st, 3, 8, 16, 2.5f, 0.05f, 2.5f, false, true));
-        assert(st.prefer_dflash);
-        assert(st.dflash_cur_block == 8);
+        assert(st.prefer_dflash && st.dflash_cur_block == 8);
 
-        // Direct jump straight to B=16 on n_acc>=6 (also breaks cooldown early)
-        st.prefer_dflash = false;
-        st.dflash_cooldown = 4;
-        assert(dual_drafter_on_eagle_round(st, 6, 16));
-        assert(st.prefer_dflash);
-        assert(st.dflash_cur_block == 16);
-        assert(std::fabs(st.dflash_ema_acc - 6.5f) < 1e-6f);
+        // Explicit legacy v11 eager rules remain available via promo_mode=1|2|3 for A/B
+        st.reset(false, 16);
+        assert(dual_drafter_on_eagle_round(st, 4, 16, /*promo_mode=*/3));
+        assert(st.prefer_dflash && st.dflash_cur_block == 8 && st.dflash_probe_rounds == 0);
+        st.reset(false, 16);
+        assert(dual_drafter_on_eagle_round(st, 5, 16, /*promo_mode=*/2));
+        assert(st.prefer_dflash && st.dflash_cur_block == 12 && st.dflash_probe_rounds == 0);
+        st.reset(false, 16);
+        assert(dual_drafter_on_eagle_round(st, 5, 16, /*promo_mode=*/1));
+        assert(st.prefer_dflash && st.dflash_cur_block == 8 && st.dflash_probe_rounds == 0);
     }
 
-    // 4. n_acc == 4 NEVER stuck at B=16 (steps down cleanly to B=12 then B=8!)
+    // 4. Post-probe n_acc == 4 NEVER stuck at B=16 (steps down cleanly to B=12 then B=8!)
     {
         using chonk::DualDrafterState;
         using chonk::dual_drafter_on_dflash_round;
@@ -270,16 +310,16 @@ int main() {
         assert(st.dflash_cur_block == 8);
     }
 
-    // 5. Dynamic DFlash2 SAM thresholds: B=8 -> 8/8, B=12/16 -> 10/10, env overrides respected
+    // 5. Dynamic DFlash2 SAM thresholds: B=16 -> 16/16, B=12 -> 12/12, B=8 -> 8/8, env overrides respected
     {
         using chonk::dflash_sam_thresholds;
         int mm = 0, md = 0;
         dflash_sam_thresholds(8, true, 0, 0, mm, md);
         assert(mm == 8 && md == 8);
         dflash_sam_thresholds(12, true, 0, 0, mm, md);
-        assert(mm == 10 && md == 10);
+        assert(mm == 12 && md == 12);
         dflash_sam_thresholds(16, true, 0, 0, mm, md);
-        assert(mm == 10 && md == 10);
+        assert(mm == 16 && md == 16);
         // Env override takes precedence
         dflash_sam_thresholds(16, true, 6, 7, mm, md);
         assert(mm == 6 && md == 7);

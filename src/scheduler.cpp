@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <limits>
 #include <utility>
 
@@ -685,7 +686,11 @@ void ContinuousBatchScheduler::scheduler_loop() {
         }
     };
 
-    static const bool has_explicit_prefill_chunk = (std::getenv("SPARK_PREFILL_CHUNK") != nullptr);
+    static const bool has_explicit_prefill_chunk = []() {
+        const char* e = std::getenv("SPARK_PREFILL_CHUNK");
+        int v = (e && e[0] != '\0') ? std::atoi(e) : 0;
+        return (v >= 2048 && v <= 32768);
+    }();
     auto step_one_prefill_chunk = [&](PrefillingSlot& ps) -> int32_t {
         const int32_t rem = ps.prompt_tokens - ps.chunk_offset;
         // Interleave at fine `chunk_sz` (8192 tok ~0.75s) whenever decode streams are active;
