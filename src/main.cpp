@@ -4,6 +4,8 @@
 #include "tekken.hpp"
 #include "http_server.hpp"
 #include "scheduler.hpp"
+#include "tool_key_filter.hpp"
+#include <limits>
 #include "suffix_automaton.hpp"
 #include "batched_suffix.hpp"
 #include "mtp_adaptive.hpp"
@@ -152,6 +154,38 @@ static int32_t sample_from_probs(
         if (r <= acc) return kv.first;
     }
     return probs.back().first;
+}
+
+// Keep the normal draw when legal. Only a veto needs a scan of the target row.
+static bool guard_tool_token(
+    sparkcu::ToolKeyFilter& filter, const chonk::TekkenTokenizer& tok,
+    int32_t& chosen, const int32_t* ids, const float* vals, const chonk::SamplingParams& sp,
+    std::mt19937_64& rng, int32_t& resamples) {
+    if (filter.accept(tok, chosen)) return true;
+    float masked[512];
+    int best = -1;
+    for (int j = 0; j < 512; ++j) {
+        masked[j] = -std::numeric_limits<float>::infinity();
+        if (!std::isfinite(vals[j]) || ids[j] < 0 || ids[j] >= tok.vocab_size() ||
+            tok.is_special(ids[j]) || tok.token_bytes(ids[j], false).empty()) continue;
+        auto trial = filter;
+        if (!trial.accept(tok, ids[j])) continue;
+        masked[j] = vals[j];
+        if (best < 0 || vals[j] > vals[best]) best = j;
+    }
+    if (best < 0) return false;
+    if (sp.temperature <= 0.0f) {
+        chosen = ids[best];
+    } else {
+        std::vector<std::pair<int32_t, float>> probs;
+        build_top512_probs(ids, masked, sp, probs);
+        probs.erase(std::remove_if(probs.begin(), probs.end(),
+                    [](const auto& p) { return !(p.second > 0.0f); }), probs.end());
+        if (probs.empty()) return false;
+        chosen = sample_from_probs(probs, rng);
+    }
+    ++resamples;
+    return filter.accept(tok, chosen);
 }
 
 // Mathematically 100% Exact Lossless Leviathan Theorem 1 Speculative Rejection Sampling
@@ -1880,12 +1914,23 @@ public:
         constexpr int kMaxV = chonk::NemoChonkEngine::kMaxVerifySlots;
         const int32_t eos_id = tok_.special().eos;
 
+        // A prefill produces one token. It may already be the tool delimiter.
+        for (const auto& sd : active_slots) {
+            auto& ss = slots_[sd.slot_id];
+            if (sd.sampling.tool_keys && !ss.key_filter) {
+                ss.key_filter = std::make_unique<sparkcu::ToolKeyFilter>(tok_.special(), sd.sampling.tool_keys);
+                ss.key_filter->accept(tok_, sd.last_token);
+            }
+        }
+        // Single-slot shortcuts commit drafts before host-side filtering can veto a token.
+        const bool fast_solo = B == 1 && !active_slots[0].sampling.tool_keys;
+
         // ====================================================================
         // V9 C1 Fast Path 1: K=16/24/31 Hybrid Suffix Automaton (Per-Slot + Global Hot Pattern SAM!)
         //   - Removes V8 sa_cap <= 8 limit: supports K=31 big jumps on greedy & K<=16 lossless T>0 SAM!
         //   - Lazy MTP sync: defers MTP sync across consecutive SAM jumps (0 ms stall, 0.0000 KL)!
         // ====================================================================
-        if (B == 1 && eng_.options().enable_prompt_lookup) {
+        if (fast_solo && eng_.options().enable_prompt_lookup) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
             const int max_rem = effective_max_emit_tokens(sd);
@@ -2020,7 +2065,7 @@ public:
         // ====================================================================
         // V10 Pillar 1 Fast Path 1A-V10: 2L Pretrained-DFlash-MTP + 9.85 MiB L2 DSpark!
         // ====================================================================
-        if (B == 1 && eng_.dflash_v10_loaded()) {
+        if (fast_solo && eng_.dflash_v10_loaded()) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
             const int max_rem = effective_max_emit_tokens(sd);
@@ -2073,7 +2118,7 @@ public:
         // ====================================================================
         // V9 Wave A4 Fast Path 1A: 100% L2-Pinned P-EAGLE-3 / AR-EAGLE-3 Drafter!
         // ====================================================================
-        if (B == 1 && eng_.peagle3_loaded()) {
+        if (fast_solo && eng_.peagle3_loaded()) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
             const int max_rem = effective_max_emit_tokens(sd);
@@ -2127,7 +2172,7 @@ public:
         //   V10.6 Unified Dual-Drafter Router: starts greedy C=1 in EAGLE-3 DynMorph (faster on prose/code!)
         //   and seamlessly promotes to DFlash2 B=16 on structured/high-acceptance bursts (and demotes back)!
         // ====================================================================
-        if (B == 1 && eng_.dflash_loaded()) {
+        if (fast_solo && eng_.dflash_loaded()) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
             const int max_rem = effective_max_emit_tokens(sd);
@@ -2277,7 +2322,7 @@ public:
         //   Tree5:      0=root -> 1=a0(top1) -> 2=a1 -> 3=a2,        and 0 -> 4=b0(top2(d0) FREE!)
         //   Tree6 Deep: 0=root -> 1=a0(top1) -> 2=a1 -> 3=a2 -> 4=a3, and 0 -> 5=b0(top2(d0) FREE!)
         // ====================================================================
-        if (B == 1 && mtp_depth_ >= 3 && eng_.options().load_mtp && eng_.options().spec_tree_nodes >= 5) {
+        if (fast_solo && mtp_depth_ >= 3 && eng_.options().load_mtp && eng_.options().spec_tree_nodes >= 5) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
             const int tree_n = (eng_.options().spec_tree_nodes >= 6) ? 6 : 5;
@@ -2390,7 +2435,7 @@ public:
         // V10 Pillar 4 Fast Path 2A-Bushy: 1-Graph Exact T>0 Bushy Stochastic Tree-5 (Block+SpecTr-WOR!)
         //   Topology: 0 -> {1:a0, 2:b0, 3:c0}, 1:a0 -> 4:a1 (M=5, ONLY 1 extra MTP draft step, 0.0000 KL!)
         // ====================================================================
-        if (B == 1 && mtp_depth_ >= 3 && eng_.options().load_mtp && eng_.options().use_gpu_leviathan &&
+        if (fast_solo && mtp_depth_ >= 3 && eng_.options().load_mtp && eng_.options().use_gpu_leviathan &&
             eng_.options().bushy_tree5) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
@@ -2454,7 +2499,7 @@ public:
         // V9 Pillar 2D Fast Path 2A-Stoch: 1-Graph Lossless Stochastic Tree-5 (T > 0, ALL top_p/top_k!)
         //   Without-replacement b0 + in-graph launch_leviathan_tree_gpu (48 B D2H, 1 sync, 0.0000 KL!)
         // ====================================================================
-        if (B == 1 && mtp_depth_ >= 3 && eng_.options().load_mtp && eng_.options().use_gpu_leviathan &&
+        if (fast_solo && mtp_depth_ >= 3 && eng_.options().load_mtp && eng_.options().use_gpu_leviathan &&
             (eng_.options().spec_tree_nodes >= 5 || eng_.options().mtp_morph || default_stoch_tree5_)) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
@@ -2511,7 +2556,7 @@ public:
         // Wave 5E / V10.6 Fast Path 2A-DynMorph: Zero-Sync CUDA 13 4-Way Dynamic Morph!
         //   Auto-switches {Tree-5 (M=5), Chain-4 (M=5), Chain-6 (M=7), Chain-11 (M=12)} inside 1 CUDA Graph!
         // ====================================================================
-        if (B == 1 && mtp_depth_ >= 3 && eng_.options().load_mtp && eng_.options().v10_dyn_morph &&
+        if (fast_solo && mtp_depth_ >= 3 && eng_.options().load_mtp && eng_.options().v10_dyn_morph &&
             eng_.options().spec_tree_nodes == 0 && !eng_.options().mtp_while && eng_.options().max_mtp_depth < 2) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
@@ -2647,7 +2692,7 @@ public:
         // V9 Pillar 2A Fast Path 2A-Morph: 1-Graph CUDA 13 IF/ELSE Dynamic Chain-4 <-> Tree-5!
         //   ONE trunk copy, ZERO host sync: auto-switches Chain-4 (confident) <-> Tree-5 (uncertain)!
         // ====================================================================
-        if (B == 1 && mtp_depth_ >= 3 && eng_.options().load_mtp && eng_.options().mtp_morph &&
+        if (fast_solo && mtp_depth_ >= 3 && eng_.options().load_mtp && eng_.options().mtp_morph &&
             eng_.options().spec_tree_nodes == 0 && !eng_.options().mtp_while && eng_.options().max_mtp_depth < 2) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
@@ -2738,7 +2783,7 @@ public:
         // V3/V7/V9 C1 Fast Path 2: Cumulative-Product Dynamic MTP-1..6 (Live CUDA 13 WHILE or Host!)
         //   Active whenever user sets --mtp-while OR --max-mtp 2..8!
         // ====================================================================
-        if (B == 1 && mtp_depth_ >= 1 && eng_.options().load_mtp &&
+        if (fast_solo && mtp_depth_ >= 1 && eng_.options().load_mtp &&
             (eng_.options().mtp_while || eng_.options().max_mtp_depth >= 2)) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
@@ -2801,7 +2846,7 @@ public:
         // V3 C1 Fast Path 2B: Zero-Sync 1-Graph Fused MTP-3/4/5/6 (0.0000 KL!)
         //   Exact T_sync (no padding!), K-1 chained drafts + M=K+1 verify in ONE CUDA Graph!
         // ====================================================================
-        if (B == 1 && mtp_depth_ >= 3 && eng_.options().load_mtp) {
+        if (fast_solo && mtp_depth_ >= 3 && eng_.options().load_mtp) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
             const int eff_k = std::max(3, std::min(6, mtp_depth_));
@@ -2942,7 +2987,7 @@ public:
                 kv_pos[b] = sd.kv_pos;
                 bias_tok[b] = (sd.think_end_logit_bias > 0.0f) ? sd.think_end_token_id : -1;
                 bias_val[b] = sd.think_end_logit_bias;
-                if (sd.sampling.temperature > 0.0f) any_stoch = true;
+                if (sd.sampling.temperature > 0.0f || sd.sampling.tool_keys) any_stoch = true;
                 if (!slots_[sd.slot_id].allow_shortlist) all_shortlist = false;
             }
             if (B == 1 && eng_.dflash_loaded()) {
@@ -2969,6 +3014,12 @@ public:
                     std::vector<std::pair<int32_t, float>> probs;
                     build_top512_probs(cand_ids + b * 512, cand_vals + b * 512, sd.sampling, probs);
                     chosen = sample_from_probs(probs, ss.rng);
+                }
+                if (ss.key_filter && !guard_tool_token(*ss.key_filter, tok_, chosen,
+                        cand_ids + b * 512, cand_vals + b * 512, sd.sampling, ss.rng, bo.tool_key_resamples)) {
+                    bo.tool_key_failed = true;
+                    results[b] = bo;
+                    continue;
                 }
                 bo.token_id = chosen;
                 ss.processed_tokens.push_back(sd.last_token);
@@ -3108,7 +3159,7 @@ public:
                 bin[b].n_draft_override = chonk::fill_batched_suffix_override(
                     bin[b].draft_override, suffix_toks[b], suffix_len[b], k_draft);
             }
-            if (sd.sampling.temperature > 0.0f) {
+            if (sd.sampling.temperature > 0.0f || sd.sampling.tool_keys) {
                 bout[b].out_cand_ids = cand_ids[b];
                 bout[b].out_cand_vals = cand_vals[b];
             }
@@ -3174,6 +3225,23 @@ public:
                 if (emitted[i] == eos_id) { n_emit = i + 1; break; }
             }
 
+            chonk::BatchStepOutput bo;
+            bo.slot_id = sd.slot_id;
+            if (ss.key_filter) {
+                for (int i = 0; i < n_emit; ++i) {
+                    if (!guard_tool_token(*ss.key_filter, tok_, emitted[i], cand_ids[b] + i * 512,
+                            cand_vals[b] + i * 512, sd.sampling, ss.rng, bo.tool_key_resamples)) {
+                        bo.tool_key_failed = true;
+                    }
+                    if (bo.tool_key_failed || bo.tool_key_resamples) {
+                        // Later rows depend on the vetoed token. Keep only the verified input prefix.
+                        n_emit = i + 1;
+                        n_acc = i;
+                        break;
+                    }
+                }
+            }
+
             // Raw accepted/proposed is draft-quality signal: continuing rounds have
             // n_emit == n_acc + 1 (emitted and raw acceptance match); truncation only occurs on
             // terminal EOS/max_tokens rounds and force_close_think rounds are skipped above.
@@ -3183,6 +3251,10 @@ public:
             }
             cgb_acc[b]  = n_emit - 1;
             cgb_mver[b] = k_draft + 1;
+            if (bo.tool_key_failed) {
+                results[b] = bo;
+                continue;
+            }
             ss.mtp_pos += ss.n_sync;
             for (int i = 0; i < n_emit; ++i) {
                 ss.processed_tokens.push_back(bout[b].verify_toks[i]);
@@ -3193,8 +3265,6 @@ public:
             ss.n_sync = n_emit;
             ss.last_hidden_row = n_emit - 1;
 
-            chonk::BatchStepOutput bo;
-            bo.slot_id = sd.slot_id;
             bo.token_id = emitted[0];
             bo.mtp_proposed = k_draft;
             bo.mtp_accepted = std::min(n_acc, n_emit - 1);
@@ -3354,6 +3424,7 @@ private:
     std::map<chonk::ImageDigest, std::vector<int32_t>> image_layouts_;
 
     struct SlotRunState {
+        std::unique_ptr<sparkcu::ToolKeyFilter> key_filter;
         bool active = false;
         bool use_mtp = false;
         bool allow_shortlist = true;
@@ -3383,6 +3454,7 @@ private:
         std::mt19937_64 rng;
 
         void reset_fields() {
+            key_filter.reset();
             active = false;
             use_mtp = false;
             allow_shortlist = true;

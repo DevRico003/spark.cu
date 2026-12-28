@@ -1,5 +1,59 @@
 # spark.cu
 
+## Optional unique keys for function arguments
+
+This fork adds two request fields to the scheduled OpenAI
+`POST /v1/chat/completions` endpoint. The feature defaults to off.
+Add these fields to a request with enabled function tools.
+
+```json
+{
+  "unique_tool_keys": true,
+  "tool_key_vocabulary": ["items", "name", "count"],
+  "stream": true,
+  "stream_options": {"include_usage": true}
+}
+```
+
+The filter tracks decoded member names separately for each JSON object
+and each tool call. Names can recur in sibling objects. Text, reasoning
+and quoted values do not supply keys. A nonempty vocabulary lets the
+filter reject a prefix as soon as no unused name can complete it.
+Supply the union of **all** possible property names across the tools.
+Omit the vocabulary for open maps. With no vocabulary a duplicate
+becomes unambiguous only at its closing quote.
+
+The scheduler checks the proposed tokens before emitting them. On a
+veto the sampler masks invalid continuations in the same 512 target
+candidates, then draws a replacement. Greedy mode takes the best allowed
+candidate. Later speculative tokens depend on the vetoed token and are
+discarded. If no candidate remains, only that request fails. Look for
+`usage.tool_key_resamples` in the response or final usage chunk.
+
+The filter supports native Mistral tool calls. It excludes continuation
+of partial assistant messages and the buffered legacy array format.
+It does not enforce a full JSON grammar or a per-object schema. Another
+name may be legal in a different object, and an open map permits novel
+names. Validate arguments and values in the client. A guarded request
+uses the common batch path even when alone. This can affect speed and
+sampling, including greedy candidate selection for a mixed batch.
+Upstream benchmarks below describe the upstream version.
+
+Build and run the checks with the model's tokenizer file.
+
+```sh
+make spark-cu
+make build/unique_keys build/test_tool_key_filter build/test_http_server build/test_scheduler
+./build/unique_keys
+./build/test_tool_key_filter
+./build/test_http_server "$MODEL_DIR/tekken.json"
+./build/test_scheduler "$MODEL_DIR/tekken.json"
+```
+
+This branch also sizes the image position buffer to the configured
+sequence length. Image positions must fit in the current prefill.
+To disable filtering, omit both fields on subsequent requests.
+
 ![spark.cu v10 — Bare-Metal CUDA 13 Inference Engine for NVIDIA DGX Spark](assets/benchmark_card.png)
 
 **Standalone Bare-Metal C++17 / CUDA 13 LLM Inference Engine Engineered for NVIDIA DGX Spark (`GB10 sm_121a`)**

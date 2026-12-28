@@ -493,6 +493,63 @@ int main(int argc, char** argv) {
         std::printf("[PASS] Mid-stream client cancellation freed slot immediately; 3 peer streams finished 100%%\n");
     }
 
+    // A tool-key failure belongs to one slot, even in a shared decode step.
+    {
+        struct KeyBackend : MockBatchBackend {
+            using MockBatchBackend::MockBatchBackend;
+            std::vector<BatchStepOutput> step_batch(const std::vector<SlotDescriptor>& slots) override {
+                auto out = MockBatchBackend::step_batch(slots);
+                for (size_t i = 0; i < slots.size(); ++i) {
+                    if (!slots[i].sampling.tool_keys || out[i].token_id == 2) continue;
+                    if (slots[i].sampling.seed == 1) out[i].tool_key_failed = true;
+                    else out[i].tool_key_resamples = 1;
+                }
+                return out;
+            }
+        } backend(2, 0);
+        backend.set_plan_for_seed(1, {2000, 2001, 2});
+        backend.set_plan_for_seed(2, {3000, 3001, 3002, 2});
+        ContinuousBatchScheduler sched(backend, SchedulerConfig{});
+        sched.start();
+
+        ScheduledRequest first;
+        first.prompt_ids = {1, 3, 1000, 4};
+        first.sampling.max_tokens = 10;
+        first.sampling.seed = 1;
+        ScheduledRequest reuse = first;
+        first.sampling.tool_keys = std::make_shared<const std::set<std::string>>();
+        ScheduledRequest peer = first;
+        peer.sampling.seed = 2;
+        std::vector<int32_t> failed_tokens, peer_tokens;
+        std::shared_ptr<RequestHandle> sibling;
+        peer.on_token = [&](int32_t tok) {
+            peer_tokens.push_back(tok);
+            return true;
+        };
+        first.on_token = [&](int32_t tok) {
+            // Submit during prefill so both slots decode together without a timing assumption.
+            if (!sibling) sibling = sched.submit(std::move(peer));
+            failed_tokens.push_back(tok);
+            return true;
+        };
+
+        const auto failed = sched.submit(std::move(first))->wait();
+        CHECK(sibling);
+        const auto ok = sibling->wait();
+        const auto plain = sched.submit(std::move(reuse))->wait();
+        sched.stop();
+        CHECK(backend.peak_batch() == 2);
+        CHECK(failed.finish_reason == "error" && !failed.error.empty());
+        CHECK(failed_tokens == std::vector<int32_t>{2000});
+        CHECK(ok.finish_reason == "stop" && ok.error.empty());
+        CHECK(peer_tokens == std::vector<int32_t>({3000, 3001, 3002}));
+        CHECK(ok.tool_key_resamples == 2);
+        CHECK(plain.finish_reason == "stop" && plain.completion_tokens == 2);
+        CHECK(plain.tool_key_resamples == 0);
+        CHECK(backend.free_calls() == 3 && backend.active_in_backend() == 0);
+        std::puts("[PASS] Tool key failure leaves peer and reused slot intact");
+    }
+
     // 4. Think-Guard soft-landing bias + hard close + visible repetition stop inside scheduler
     {
         MockBatchBackend backend(4, 100);

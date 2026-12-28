@@ -31,6 +31,38 @@ int64_t now_steady_ms() {
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
+const char* parse_tool_keys(const json::Value& root, bool has_scheduler, GenerationRequest& req) {
+    const auto* enabled = root.get("unique_tool_keys");
+    const auto* vocabulary = root.get("tool_key_vocabulary");
+    if (enabled && !enabled->is_bool()) return "unique_tool_keys must be a boolean";
+    if (!enabled || !enabled->b_val) {
+        return vocabulary ? "tool_key_vocabulary requires unique_tool_keys=true" : nullptr;
+    }
+    if (!has_scheduler) return "unique_tool_keys requires the scheduler backend";
+    if (req.format_opts.continue_final_message) {
+        return "unique_tool_keys does not support continue_final_message";
+    }
+    if (req.format_opts.tools_json.empty()) return "unique_tool_keys requires enabled tools";
+    for (const auto& tool : root.at("tools").a_val) {
+        const auto* fn = tool.get("function");
+        const auto* name = fn ? fn->get("name") : nullptr;
+        if (!name || !name->is_string() || name->s_val.empty() ||
+            (tool.has("type") && tool.at("type").as_string_or("") != "function")) {
+            return "unique_tool_keys requires named function tools";
+        }
+    }
+    auto keys = std::make_shared<std::set<std::string>>();
+    if (vocabulary) {
+        if (!vocabulary->is_array()) return "tool_key_vocabulary must be an array of strings";
+        for (const auto& key : vocabulary->a_val) {
+            if (!key.is_string()) return "tool_key_vocabulary must contain only strings";
+            keys->insert(key.s_val);
+        }
+    }
+    req.sampling.tool_keys = std::move(keys);
+    return nullptr;
+}
+
 // OpenAI `tool_choice: "required"` / Anthropic `"any"` or a named function
 // cannot be expressed by the Mistral v15 chat template alone; steer the final
 // turn without altering the cached system/tools prefix.
@@ -1486,6 +1518,10 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
             return;
         }
     }
+    if (const char* error = parse_tool_keys(root, scheduler_ != nullptr, req)) {
+        send_json_error(fd, 400, "Bad Request", "invalid_request_error", error);
+        return;
+    }
     if (const auto* rf = root.get("response_format"); rf && rf->is_object()) {
         if (const auto* js = rf->get("json_schema"); js && js->is_object()) {
             if (const auto* sch = js->get("schema"); sch && sch->is_object()) {
@@ -1625,6 +1661,9 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         resp += std::to_string(stats.prompt_tokens);
         resp += ",\"completion_tokens\":" + std::to_string(stats.completion_tokens);
         resp += ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens);
+        if (req.sampling.tool_keys) {
+            resp += ",\"tool_key_resamples\":" + std::to_string(stats.tool_key_resamples);
+        }
         resp += ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(std::max(0, stats.cached_prefix_tokens)) + "}";
         resp += "}}";
         send_http_response(fd, 200, "OK", "application/json", resp);
@@ -1695,6 +1734,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
                 std::to_string(stats.prompt_tokens) +
                 ",\"completion_tokens\":" + std::to_string(stats.completion_tokens) +
                 ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
+                (req.sampling.tool_keys ? ",\"tool_key_resamples\":" + std::to_string(stats.tool_key_resamples) : "") +
                 ",\"prompt_tokens_details\":{\"cached_tokens\":" +
                 std::to_string(std::max(0, stats.cached_prefix_tokens)) + "}}}";
             client_ok = send_sse_data(fd, usage_chunk);

@@ -1,0 +1,105 @@
+#include "../src/tool_key_filter.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <set>
+#include <string>
+#include <string_view>
+#include <utility>
+
+#define CHECK(test) do { \
+    if (!(test)) { \
+        std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #test); \
+        std::exit(1); \
+    } \
+} while (false)
+
+using Names = std::set<std::string>;
+
+struct Stream {
+    chonk::SpecialTokenIds ids;
+    sparkcu::ToolKeyFilter filter;
+
+    explicit Stream(Names names = {})
+        : filter(ids, std::make_shared<const Names>(std::move(names))) {}
+
+    bool text(std::string_view bytes) { return filter.accept(1024, false, bytes); }
+    void control(int32_t id) { CHECK(filter.accept(id, true, {})); }
+
+    void begin() {
+        control(ids.tool_calls);
+        CHECK(text("lookup"));
+        control(ids.args);
+    }
+};
+
+static void tool_boundaries() {
+    Stream s;
+    CHECK(s.text(R"([TOOL_CALLS]lookup[ARGS]{"x":1,"x":2})"));
+    s.control(s.ids.think);
+    CHECK(s.text(R"({"x":1,"x":2})"));
+    s.control(s.ids.think_end);
+    s.begin();
+    CHECK(s.text(R"({"x":1,"x)"));
+    CHECK(!s.text(R"(":2})"));
+    CHECK(s.text(R"(2":[{"x":1},{"x":2}]})"));
+    s.begin();
+    CHECK(s.text(R"({"x":2,"note":"\"x\"")"));
+    CHECK(!s.text(R"(,"x":3})"));
+    CHECK(s.text("}"));
+    s.control(s.ids.eos);
+}
+
+static void closed_names() {
+    Stream s({"id", "ids", "label"});
+    s.begin();
+    CHECK(s.text(R"({"id":1,"id)"));
+    CHECK(!s.text(R"(":2})"));
+    CHECK(!s.text("ent"));
+    CHECK(s.text(R"(s":[1,2],")"));
+    CHECK(!s.text("i"));
+    CHECK(!s.text("unknown"));
+    CHECK(s.text(R"(label":"unknown"})"));
+    s.begin();
+    CHECK(!s.text(R"({"unknown":1})"));
+    CHECK(s.text(R"({"id":2})"));
+}
+
+static void utf8_rollback() {
+    Stream s({"ä", "å"});
+    s.begin();
+    CHECK(s.text(R"({"\u00e4":1,")"));
+    CHECK(s.text("\xC3"));
+    // Both alternatives need the same pending lead byte.
+    CHECK(!s.text("\xA4\":2}"));
+    CHECK(s.text("\xA5\":2}"));
+}
+
+static void implicit_args() {
+    Stream s;
+    s.control(s.ids.tool_calls);
+    CHECK(s.text(" "));
+    CHECK(!s.text(R"( [{"name":"lookup","arguments":{"k":1,"k":2}}])"));
+    CHECK(!s.text(R"(lookup{"k":1,"k":2})"));
+    CHECK(!s.text("["));
+    CHECK(s.text(R"(lookup{"k":1)"));
+    CHECK(!s.text(R"(,"k":2})"));
+    CHECK(s.text(R"(,"x":2})"));
+
+    s.control(s.ids.tool_calls);
+    CHECK(s.text("lookup"));
+    s.control(s.ids.call_id);
+    CHECK(s.text(R"(abcdef123{"x":0,)"));
+    CHECK(!s.text(R"("x":1})"));
+    CHECK(s.text(R"("k":1})"));
+}
+
+int main() {
+    tool_boundaries();
+    closed_names();
+    utf8_rollback();
+    implicit_args();
+    std::puts("Tool key filter checks passed");
+}

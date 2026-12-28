@@ -6,7 +6,9 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -29,6 +31,8 @@ struct SamplingParams {
     int32_t thinking_budget = -1;
     // Raw client reasoning effort ("minimal", "low", "medium", "high", "xhigh", "max", "none", "").
     std::string reasoning_effort;
+    // Null disables validation. An empty set allows any key once per object.
+    std::shared_ptr<const std::set<std::string>> tool_keys;
 };
 
 struct GenerationRequest {
@@ -58,6 +62,7 @@ struct GenerationStats {
     int32_t cached_prefix_tokens = 0;
     bool think_guard_closed      = false;
     bool rep_guard_stopped       = false;
+    int32_t tool_key_resamples = 0;
 };
 
 // Callback invoked by engine for each generated token ID.

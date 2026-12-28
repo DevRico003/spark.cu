@@ -153,6 +153,7 @@ int main(int argc, char** argv) {
         CHECK(c0.at("finish_reason").as_string() == "tool_calls");
         CHECK(j.at("usage").at("prompt_tokens").as_int() > 0);
         CHECK(j.at("usage").at("completion_tokens").as_int() > 0);
+        CHECK(!j.at("usage").has("tool_key_resamples"));
         std::printf("[PASS] POST /v1/chat/completions (non-streaming, reasoning + tool_calls + usage)\n");
     }
 
@@ -169,6 +170,7 @@ int main(int argc, char** argv) {
         CHECK(r.find("\"reasoning_content\"") != std::string::npos);
         CHECK(r.find("\"content\"") != std::string::npos);
         CHECK(r.find("\"usage\"") != std::string::npos);
+        CHECK(r.find("tool_key_resamples") == std::string::npos);
         CHECK(r.find("data: [DONE]\n\n") != std::string::npos);
         std::printf("[PASS] POST /v1/chat/completions (streaming SSE)\n");
     }
@@ -287,6 +289,71 @@ int main(int argc, char** argv) {
         CHECK(r_no.find("\"usage\"") == std::string::npos);
         CHECK(r_no.find("data: [DONE]\n\n") != std::string::npos);
         std::printf("[PASS] OpenClaw stream_options.include_usage (choices:[] usage chunk right before [DONE])\n");
+    }
+
+    {
+        const std::string tools = R"("tools":[{"type":"function","function":{"name":"get_weather"}}],)";
+        auto chat = [](int target, const std::string& options) {
+            std::string body = "{" + options + R"("messages":[{"role":"user","content":"Weather?"}]})";
+            return raw_http_call(target, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
+                "\r\n\r\n" + body);
+        };
+        const std::string enabled = tools + R"("unique_tool_keys":true,)";
+        CHECK(chat(port, enabled).find("400 Bad Request") != std::string::npos);
+
+        struct TestScheduler final : IRequestScheduler {
+            std::atomic<int> calls{0};
+            std::atomic<bool> unique_only{false};
+            std::atomic<bool> closed_keys{false};
+            uint64_t waiting_count() const override { return 0; }
+            void submit_and_stream_request(const GenerationRequest& req, const TokenEmitFn&,
+                                           GenerationStats& stats) override {
+                ++calls;
+                const auto& keys = req.sampling.tool_keys;
+                unique_only = keys && keys->empty();
+                closed_keys = keys && *keys == std::set<std::string>{"city", "unit", "🚀"};
+                stats.tool_key_resamples = 3;
+            }
+        } scheduler;
+        HttpServer guarded(cfg, tok, scheduler);
+        int target = guarded.start(&err);
+        CHECK(target > 0);
+        for (const auto& options : std::vector<std::string>{
+                 R"("unique_tool_keys":true,)",
+                 R"("unique_tool_keys":true,"tools":[{}],)",
+                 tools + R"("unique_tool_keys":"true",)",
+                 tools + R"("tool_key_vocabulary":["city"],)",
+                 tools + R"("unique_tool_keys":false,"tool_key_vocabulary":[],)",
+                 enabled + R"("tool_key_vocabulary":"city",)",
+                 enabled + R"("tool_key_vocabulary":["city",1],)",
+                 enabled + R"("tool_choice":"none",)",
+                 enabled + R"("tool_choice":"missing",)",
+                 enabled + R"("continue_final_message":true,)"}) {
+            auto r = chat(target, options);
+            CHECK(r.find("400 Bad Request") != std::string::npos);
+            CHECK(json::parse(http_body(r)).at("error").at("type").as_string() == "invalid_request_error");
+        }
+        CHECK(scheduler.calls == 0);
+        auto response = chat(target, enabled + R"("tool_choice":"get_weather",)");
+        CHECK(json::parse(http_body(response)).at("usage").at("tool_key_resamples").as_int() == 3);
+        CHECK(scheduler.unique_only);
+        auto stream = chat(target, enabled + R"("stream":true,"tool_key_vocabulary":["city","unit","\ud83d\ude80"],)");
+        CHECK(scheduler.closed_keys);
+        auto start = stream.find("data: {", stream.find("\"finish_reason\":\"stop\""));
+        CHECK(start != std::string::npos);
+        auto end = stream.find("\n\ndata: [DONE]", start);
+        CHECK(end != std::string::npos);
+        auto chunk = json::parse(stream.substr(start + 6, end - start - 6));
+        CHECK(chunk.at("usage").at("tool_key_resamples").as_int() == 3);
+        CHECK(chunk.at("choices").as_array().empty());
+        CHECK(chat(target, enabled + R"("stream":true,"stream_options":{"include_usage":false},)")
+              .find("tool_key_resamples") == std::string::npos);
+        CHECK(chat(target, tools + R"("unique_tool_keys":false,)").find("tool_key_resamples") == std::string::npos);
+        CHECK(!scheduler.unique_only && !scheduler.closed_keys);
+        CHECK(scheduler.calls == 4);
+        guarded.stop();
+        std::printf("[PASS] Tool key validation and opt-in usage statistics\n");
     }
 
     srv.stop();

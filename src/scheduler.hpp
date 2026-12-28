@@ -57,6 +57,8 @@ struct BatchStepOutput {
     int32_t mtp_accepted = 0;              // optional accepted draft count
     int32_t extra_tokens[31] = {};         // V9: up to K=31 Suffix Big-Jump extra tokens after token_id!
     int32_t num_extra_tokens = 0;
+    bool tool_key_failed = false;
+    int32_t tool_key_resamples = 0;
 };
 
 struct BatchPrefillItem {

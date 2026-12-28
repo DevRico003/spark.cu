@@ -208,23 +208,41 @@ private:
                     case 'r':  out.push_back('\r'); break;
                     case 't':  out.push_back('\t'); break;
                     case 'u': {
-                        if (pos_ + 4 > len_) throw std::runtime_error("json: short \\u escape");
-                        uint32_t cp = 0;
-                        for (int i = 0; i < 4; ++i) {
-                            char h = next();
-                            cp <<= 4;
-                            if (h >= '0' && h <= '9') cp |= static_cast<uint32_t>(h - '0');
-                            else if (h >= 'a' && h <= 'f') cp |= static_cast<uint32_t>(10 + h - 'a');
-                            else if (h >= 'A' && h <= 'F') cp |= static_cast<uint32_t>(10 + h - 'A');
-                            else throw std::runtime_error("json: invalid hex in \\u escape");
+                        auto read_unit = [&]() {
+                            if (pos_ + 4 > len_) throw std::runtime_error("json: short \\u escape");
+                            uint32_t cp = 0;
+                            for (int i = 0; i < 4; ++i) {
+                                char h = next();
+                                cp <<= 4;
+                                if (h >= '0' && h <= '9') cp |= static_cast<uint32_t>(h - '0');
+                                else if (h >= 'a' && h <= 'f') cp |= static_cast<uint32_t>(10 + h - 'a');
+                                else if (h >= 'A' && h <= 'F') cp |= static_cast<uint32_t>(10 + h - 'A');
+                                else throw std::runtime_error("json: invalid hex in \\u escape");
+                            }
+                            return cp;
+                        };
+                        uint32_t cp = read_unit();
+                        if (cp >= 0xd800 && cp <= 0xdbff && pos_ + 6 <= len_ &&
+                            data_[pos_] == '\\' && data_[pos_ + 1] == 'u') {
+                            pos_ += 2;
+                            const uint32_t low = read_unit();
+                            if (low >= 0xdc00 && low <= 0xdfff)
+                                cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+                            else
+                                pos_ -= 6;
                         }
                         if (cp < 0x80) {
                             out.push_back(static_cast<char>(cp));
                         } else if (cp < 0x800) {
                             out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
                             out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                        } else {
+                        } else if (cp < 0x10000) {
                             out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                        } else {
+                            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+                            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
                             out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
                             out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
                         }

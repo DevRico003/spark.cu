@@ -63,7 +63,7 @@ KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DI
 
 all: engine
 
-host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_suffix_automaton $(BUILD_DIR)/test_scratch_policy
+host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_tool_key_filter $(BUILD_DIR)/unique_keys $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_suffix_automaton $(BUILD_DIR)/test_scratch_policy
 
 cuda: bench engine
 
@@ -102,7 +102,13 @@ $(BUILD_DIR)/test_loader: $(TEST_DIR)/test_loader.cpp $(CORE_SRCS) $(CORE_HDRS) 
 $(BUILD_DIR)/test_tekken: $(TEST_DIR)/test_tekken.cpp $(SRC_DIR)/tekken.cpp $(SRC_DIR)/tekken.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_tekken.cpp $(SRC_DIR)/tekken.cpp $(LDFLAGS) -o $@
 
-$(BUILD_DIR)/test_http_server: $(TEST_DIR)/test_http_server.cpp $(SRC_DIR)/http_server.cpp $(SRC_DIR)/http_server.hpp $(SRC_DIR)/tekken.cpp $(SRC_DIR)/tekken.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/unique_keys: $(TEST_DIR)/unique_keys.cpp $(SRC_DIR)/unique_keys.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $< $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/test_tool_key_filter: $(TEST_DIR)/test_tool_key_filter.cpp $(SRC_DIR)/tool_key_filter.hpp $(SRC_DIR)/unique_keys.hpp $(SRC_DIR)/tekken.cpp $(SRC_DIR)/tekken.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $< $(SRC_DIR)/tekken.cpp $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/test_http_server: $(TEST_DIR)/test_http_server.cpp $(SRC_DIR)/json_min.hpp $(SRC_DIR)/http_server.cpp $(SRC_DIR)/http_server.hpp $(SRC_DIR)/tekken.cpp $(SRC_DIR)/tekken.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_http_server.cpp $(SRC_DIR)/http_server.cpp $(SRC_DIR)/tekken.cpp $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/test_prefix_plan: $(TEST_DIR)/test_prefix_plan.cpp $(SRC_DIR)/prefix_plan.hpp | $(BUILD_DIR)
@@ -126,10 +132,12 @@ $(BUILD_DIR)/test_mtp_adaptive: $(TEST_DIR)/test_mtp_adaptive.cpp $(SRC_DIR)/mtp
 $(BUILD_DIR)/test_scratch_policy: $(TEST_DIR)/test_scratch_policy.cpp $(SRC_DIR)/scratch_policy.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_scratch_policy.cpp $(LDFLAGS) -o $@
 
-test_host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_draft_context $(BUILD_DIR)/test_batched_suffix $(BUILD_DIR)/test_mtp_adaptive $(BUILD_DIR)/test_scratch_policy
+test_host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_tool_key_filter $(BUILD_DIR)/unique_keys $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_draft_context $(BUILD_DIR)/test_batched_suffix $(BUILD_DIR)/test_mtp_adaptive $(BUILD_DIR)/test_scratch_policy
 	./$(BUILD_DIR)/test_loader
 	./$(BUILD_DIR)/test_tekken
 	./$(BUILD_DIR)/test_http_server
+	./$(BUILD_DIR)/unique_keys
+	./$(BUILD_DIR)/test_tool_key_filter
 	./$(BUILD_DIR)/test_draft_context
 	./$(BUILD_DIR)/test_batched_suffix
 	./$(BUILD_DIR)/test_mtp_adaptive
@@ -141,7 +149,7 @@ $(BUILD_DIR)/bench_mxfp4_fp8: $(TEST_DIR)/bench_mxfp4_fp8.cu $(KERNEL_HDRS) | $(
 $(BUILD_DIR)/bench_mxfp4_fp8_exact: $(TEST_DIR)/bench_mxfp4_fp8.cu $(KERNEL_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCC_EXACT) $< -o $@
 
-$(BUILD_DIR)/spark-cu: $(SRC_DIR)/main.cpp $(SRC_DIR)/model.cu $(SRC_DIR)/vision.cu $(CORE_SRCS) $(HOST_SRCS) $(SRC_DIR)/model.hpp $(SRC_DIR)/tekken.hpp $(SRC_DIR)/http_server.hpp $(CORE_HDRS) $(KERNEL_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/spark-cu: $(SRC_DIR)/tool_key_filter.hpp $(SRC_DIR)/unique_keys.hpp $(SRC_DIR)/main.cpp $(SRC_DIR)/model.cu $(SRC_DIR)/vision.cu $(CORE_SRCS) $(HOST_SRCS) $(SRC_DIR)/model.hpp $(SRC_DIR)/tekken.hpp $(SRC_DIR)/http_server.hpp $(CORE_HDRS) $(KERNEL_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $(SRC_DIR)/model.cu $(SRC_DIR)/vision.cu $(SRC_DIR)/main.cpp $(CORE_SRCS) $(HOST_SRCS) -lcublas -lcublasLt -o $@
 
 $(BUILD_DIR)/bench_prefill_v2: $(TEST_DIR)/bench_prefill_v2.cu $(KERNEL_HDRS) | $(BUILD_DIR)

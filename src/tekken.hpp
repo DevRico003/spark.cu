@@ -174,6 +174,7 @@ public:
     void finish(const EventCallback& cb);
 
     bool in_reasoning() const { return state_ == State::Reasoning; }
+    bool legacy_tool_array() const { return state_ == State::ToolJsonArray; }
     bool in_tool_call() const {
         return state_ == State::ToolName || state_ == State::ToolCallId ||
                state_ == State::ToolArgs || state_ == State::ToolJsonArray;
