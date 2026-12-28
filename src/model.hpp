@@ -278,7 +278,7 @@ struct EngineOptions {
     bool  fitq_nonmoe = true;        // --fitq-nonmoe 0|1 (Family A Dense + Family C Shared/Dense W2)
     bool  fitq_w1 = true;            // --fitq-w1 0|1 (Family B MoE W1)
     bool  fitq_w2 = true;            // --fitq-w2 0|1 (Family C MoE W2)
-    int   fitq_max_m = 12;           // Max decode batch M for FITQ dispatch when native prefill weights exist (1..16)
+    int   fitq_max_m = 16;           // Max decode batch M for single-read FITQ dispatch when native prefill weights exist (1..16)
     // Wave 5E / V10.6 Zero-KL Silicon, Drafting & Concurrency flags
     bool  v10_dyn_morph = false;     // 0-Sync CUDA 13 4-Way Dynamic Morph: {Tree-5 (M=5), Chain-4 (M=5), Chain-6 (M=7), Chain-11 (M=12)}
     bool  v10_dyn_morph_c11 = true;  // Enable 4th branch Chain-11 (M=12) on ultra-confident structured/code runs (0.0000 KL!)

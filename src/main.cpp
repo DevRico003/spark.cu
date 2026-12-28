@@ -3835,7 +3835,7 @@ int main(int argc, char** argv) {
     bool set_fitq_nonmoe = false; bool val_fitq_nonmoe = true;
     bool set_fitq_w1 = false; bool val_fitq_w1 = true;
     bool set_fitq_w2 = false; bool val_fitq_w2 = true;
-    bool set_fitq_max_m = false; int val_fitq_max_m = 12;
+    bool set_fitq_max_m = false; int val_fitq_max_m = 16;
     bool set_v10_turbo_adaptive = false; bool val_v10_turbo_adaptive = false;
     bool set_v10_dyn_morph = false; bool val_v10_dyn_morph = false;
     bool set_v10_dyn_morph_c11 = false; bool val_v10_dyn_morph_c11 = true;

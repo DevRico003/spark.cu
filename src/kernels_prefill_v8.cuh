@@ -12142,7 +12142,8 @@ __global__ void __launch_bounds__(512) dsa_splitk_mqa_v8_kernel(
     uint32_t B_rows,
     uint32_t max_pages_per_seq,
     uint32_t topk_stride,
-    uint32_t num_splits)
+    uint32_t num_splits,
+    uint32_t q_stride = 4096u)
 {
     constexpr uint32_t TILE_K     = 16u;
     constexpr float    ATTN_SCALE = 0.0625f; // 1 / sqrt(256)
@@ -12187,7 +12188,7 @@ __global__ void __launch_bounds__(512) dsa_splitk_mqa_v8_kernel(
     float q_reg[8];
     {
         const uint4 qv = ld_nc_u4(reinterpret_cast<const uint4*>(
-            d_Q + (static_cast<size_t>(row) * 16u + warp_id) * 256u) + lane);
+            d_Q + static_cast<size_t>(row) * q_stride + warp_id * 256u) + lane);
         q_reg[0] = detail_prefill_v8::bf16x2_lo_f32(qv.x) * ATTN_SCALE;
         q_reg[1] = detail_prefill_v8::bf16x2_hi_f32(qv.x) * ATTN_SCALE;
         q_reg[2] = detail_prefill_v8::bf16x2_lo_f32(qv.y) * ATTN_SCALE;
@@ -12431,7 +12432,8 @@ inline void launch_dsa_splitk_mqa(
     int max_pages_per_seq,
     int topk_stride,
     int num_splits = 0,               // 0 = auto-tune to saturate 48 GB10 SMs!
-    cudaStream_t stream = nullptr)
+    cudaStream_t stream = nullptr,
+    int q_stride = 4096)
 {
     if (B_rows <= 0) return;
 
@@ -12440,6 +12442,7 @@ inline void launch_dsa_splitk_mqa(
         if (B_rows <= 3)       splits = 16;
         else if (B_rows <= 6)  splits = 8;
         else if (B_rows <= 12) splits = 4;
+        else if (B_rows <= 16) splits = 3; // 16 * 3 = 48 CTAs = 100% GB10 SM saturation!
         else if (B_rows <= 36) splits = 2;
         else                   splits = 1;
     }
@@ -12450,7 +12453,8 @@ inline void launch_dsa_splitk_mqa(
     dsa_splitk_mqa_v8_kernel<<<grid_mqa, 512, 0, stream>>>(
         d_Q, d_kv_fp8, d_page_tables, d_slot_ids, d_topk_indices, d_topk_lens, d_O,
         static_cast<uint32_t>(B_rows), static_cast<uint32_t>(max_pages_per_seq),
-        static_cast<uint32_t>(topk_stride), static_cast<uint32_t>(splits));
+        static_cast<uint32_t>(topk_stride), static_cast<uint32_t>(splits),
+        static_cast<uint32_t>(q_stride));
 
     if (splits > 1) {
         const dim3 grid_red(16, B_rows);

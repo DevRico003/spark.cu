@@ -1283,6 +1283,52 @@ static inline int v11_qtip_w1_max_m() {
     return cap;
 }
 
+// V11 Surgeon H (Decode B=16 Speed) A/B env-var toggles (all default ON = 1):
+static inline bool v11_dsa_m16_splitk_enabled() {
+    static const bool en = []() {
+        const char* e = std::getenv("SPARK_V11_DSA_M16_SPLITK");
+        return (e != nullptr) ? (std::atoi(e) != 0) : true;
+    }();
+    return en;
+}
+
+static inline bool v11_affq4_df_seed_enabled() {
+    static const bool en = []() {
+        const char* e = std::getenv("SPARK_V11_AFFQ4_DF_SEED");
+        return (e != nullptr) ? (std::atoi(e) != 0) : true;
+    }();
+    return en;
+}
+
+static inline bool v11_fitq_m16_single_read_enabled() {
+    static const bool en = []() {
+        const char* e = std::getenv("SPARK_V11_FITQ_M16_SINGLE_READ");
+        return (e != nullptr) ? (std::atoi(e) != 0) : true;
+    }();
+    return en;
+}
+
+static inline int v11_fitq_eff_max_m(int fitq_max_m) {
+    return v11_fitq_m16_single_read_enabled() ? fitq_max_m : std::min(fitq_max_m, 12);
+}
+
+static inline int v11_fitq_dense_eff_max_m(const LinearWeight& lw, int fitq_max_m) {
+    const int base = v11_fitq_eff_max_m(fitq_max_m);
+    if (v11_fitq_m16_single_read_enabled() &&
+        lw.fitq_dense.codec == static_cast<uint8_t>(spark_v11::fitq_eora::V11TrellisCodec::CODEC_3INSTP_F16)) {
+        return std::min(base, 8);
+    }
+    return base;
+}
+
+static inline bool v11_dflash_fused_nv4_enabled() {
+    static const bool en = []() {
+        const char* e = std::getenv("SPARK_V11_DFLASH_FUSED_NV4");
+        return (e != nullptr) ? (std::atoi(e) != 0) : true;
+    }();
+    return en;
+}
+
 // V11 Wave 1C (12K+ Prefill Core) A/B env-var toggles (all default ON):
 static inline int v11_pf_fused_gdp_bd() {
     static const int mode = []() {
@@ -3925,9 +3971,11 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
         std::string lp = "layers." + std::to_string(b.ckpt_layer_idx);
         const bool skip_mxfp4 = (!opts_.keep_mxfp4_prefill) &&
                                 (wht64_file_layers.count(b.ckpt_layer_idx) > 0 || wht64_file_layers.count(b.moe_slot) > 0);
-        const bool skip_w1_bp = (qtip_eora_compressed_layers.count(b.ckpt_layer_idx) > 0) ||
+        const bool is_qtip_layer = (qtip_eora_compressed_layers.count(b.ckpt_layer_idx) > 0);
+        const bool skip_w1_bp = (is_qtip_layer && (opts_.w1_bitplane_c <= 0.0f || v11_qtip_w1_max_m() >= 16)) ||
                                 (fitq_w1_layers.count(b.ckpt_layer_idx) > 0);
-        const bool skip_dn_perm = skip_w1_bp || (fitq_w2_layers.count(b.ckpt_layer_idx) > 0);
+        const bool skip_dn_perm = is_qtip_layer || (fitq_w1_layers.count(b.ckpt_layer_idx) > 0) ||
+                                  (fitq_w2_layers.count(b.ckpt_layer_idx) > 0);
         const bool skip_sh_w2_col = (fitq_shared_w2_layers.count(b.ckpt_layer_idx) > 0);
         const bool skip_dn_w2_col = (fitq_dense_w2_layers.count(b.ckpt_layer_idx) > 0);
         switch (b.kind) {
@@ -6417,7 +6465,7 @@ void NemoChonkEngine::run_linear_on_stream(
         const bool native_missing = (lw.w_fp8 == nullptr && lw.wht16.w_e2m1 == nullptr &&
                                      lw.w_bf16 == nullptr && lw.w_int4 == nullptr &&
                                      lw.w_mxfp4 == nullptr && lw.w_w3 == nullptr && lw.qnl_mag == nullptr);
-        if (M <= opts_.fitq_max_m || native_missing) {
+        if (M <= v11_fitq_dense_eff_max_m(lw, opts_.fitq_max_m) || native_missing) {
             const int sidx = (s == stream_) ? 0 : 1;
             spark_v11::fitq_kernels::V11DensePrepBuffers prep{
                 d_fitq_dense_z_[sidx], d_fitq_dense_xh_[sidx], d_fitq_dense_xi8_[sidx],
@@ -6445,7 +6493,7 @@ void NemoChonkEngine::run_linear_on_stream(
         const bool native_missing = (lw.w_fp8 == nullptr && lw.wht16.w_e2m1 == nullptr &&
                                      lw.w_bf16 == nullptr && lw.dense_w2_col_fp8.w_col_e4m3 == nullptr &&
                                      lw.dense_w2_col_nvfp4.w_col_e2m1 == nullptr);
-        if (M <= opts_.fitq_max_m || native_missing) {
+        if (M <= v11_fitq_eff_max_m(opts_.fitq_max_m) || native_missing) {
             const int sidx = (s == stream_) ? 0 : 1;
             const auto rate  = static_cast<spark_v11::fitq_eora::V11TrellisRate>(lw.fitq_w2_colsp.rate);
             const auto codec = static_cast<spark_v11::fitq_eora::V11TrellisCodec>(lw.fitq_w2_colsp.codec);
@@ -6748,8 +6796,8 @@ void NemoChonkEngine::run_ffn_pair(
         const bool w1_native_missing = (w1.w_fp8 == nullptr && w1.wht16.w_e2m1 == nullptr && w1.w_bf16 == nullptr);
         const bool w2_native_missing = (w2.w_fp8 == nullptr && w2.wht16.w_e2m1 == nullptr && w2.w_bf16 == nullptr &&
                                         w2.dense_w2_col_fp8.w_col_e4m3 == nullptr && w2.dense_w2_col_nvfp4.w_col_e2m1 == nullptr);
-        const bool use_fitq_w1 = w1.fitq_dense.loaded && (M <= opts_.fitq_max_m || w1_native_missing);
-        const bool use_fitq_w2 = w2.fitq_w2_colsp.loaded && (M <= opts_.fitq_max_m || w2_native_missing);
+        const bool use_fitq_w1 = w1.fitq_dense.loaded && (M <= v11_fitq_dense_eff_max_m(w1, opts_.fitq_max_m) || w1_native_missing);
+        const bool use_fitq_w2 = w2.fitq_w2_colsp.loaded && (M <= v11_fitq_eff_max_m(opts_.fitq_max_m) || w2_native_missing);
         if (use_fitq_w1 || use_fitq_w2) {
             if (use_fitq_w1) {
                 run_linear(w1, X, mid, M, true);
@@ -7230,7 +7278,7 @@ void NemoChonkEngine::run_gdp(int layer_slot, int seq_slot, const __nv_bfloat16*
     // 1 fused 18560x3072 NVFP4 prefill GEMM (V11) or 18432x3072 + 96x3072 GEMV/TC/cuBLAS!
     bool fused_qkv_ab_ready = false;
     const bool use_fitq_qkvg = w.wqkv_gate.fitq_dense.loaded &&
-                               (T <= opts_.fitq_max_m || (w.wqkv_gate.w_fp8 == nullptr && w.wqkv_gate.wht16.w_e2m1 == nullptr));
+                               (T <= v11_fitq_dense_eff_max_m(w.wqkv_gate, opts_.fitq_max_m) || (w.wqkv_gate.w_fp8 == nullptr && w.wqkv_gate.wht16.w_e2m1 == nullptr));
     if (use_fitq_qkvg) {
         run_linear(w.wqkv_gate, x_in, d_gdp_qkvz_, T);
         run_linear(w.w_decay_beta, x_in, d_gdp_ab_, T);
@@ -7297,7 +7345,7 @@ void NemoChonkEngine::run_gdp(int layer_slot, int seq_slot, const __nv_bfloat16*
 
     // Wave 5B: Fused o_norm_gated + FP8 wo (kept on 5 protected exact FP8 layers; skipped when FITQ runs on GDP wo!)
     const bool use_fitq_wo = w.wo.fitq_dense.loaded &&
-                             (T <= opts_.fitq_max_m || (w.wo.w_fp8 == nullptr && w.wo.wht16.w_e2m1 == nullptr));
+                             (T <= v11_fitq_dense_eff_max_m(w.wo, opts_.fitq_max_m) || (w.wo.w_fp8 == nullptr && w.wo.wht16.w_e2m1 == nullptr));
     const bool use_fused_onorm_wo = opts_.use_gdp_v8 && (T >= 1 && T <= 16) && !use_fitq_wo &&
                                     w.wo.dtype == WeightDType::FP8 && (w.wo.in_dim & 63) == 0 &&
                                     !(T > 32 && !save_ckpts);
@@ -7507,7 +7555,7 @@ void NemoChonkEngine::run_gdp_tree(
     const bool use_fp8_s  = opts_.use_gdp_v8 && !use_fp16_s && opts_.gdp_state_fp8 && (gdp_fp8_live_[seq_slot].s_fp8 != nullptr);
 
     const bool use_fitq_qkvg = w.wqkv_gate.fitq_dense.loaded &&
-                               (T <= opts_.fitq_max_m || (w.wqkv_gate.w_fp8 == nullptr && w.wqkv_gate.wht16.w_e2m1 == nullptr));
+                               (T <= v11_fitq_dense_eff_max_m(w.wqkv_gate, opts_.fitq_max_m) || (w.wqkv_gate.w_fp8 == nullptr && w.wqkv_gate.wht16.w_e2m1 == nullptr));
     if (use_fitq_qkvg) {
         run_linear(w.wqkv_gate, x_in, d_gdp_qkvz_, T);
         run_linear(w.w_decay_beta, x_in, d_gdp_ab_, T);
@@ -7529,7 +7577,7 @@ void NemoChonkEngine::run_gdp_tree(
     }
 
     const bool use_fitq_wo = w.wo.fitq_dense.loaded &&
-                             (T <= opts_.fitq_max_m || (w.wo.w_fp8 == nullptr && w.wo.wht16.w_e2m1 == nullptr));
+                             (T <= v11_fitq_dense_eff_max_m(w.wo, opts_.fitq_max_m) || (w.wo.w_fp8 == nullptr && w.wo.wht16.w_e2m1 == nullptr));
     const bool use_fused_onorm_wo = opts_.use_gdp_v8 && (T >= 1 && T <= 16) && !use_fitq_wo &&
                                     w.wo.dtype == WeightDType::FP8 && (w.wo.in_dim & 63) == 0;
 
@@ -7610,7 +7658,7 @@ void NemoChonkEngine::run_gdp_tree_devmask(
     const bool use_fp8_s  = opts_.use_gdp_v8 && !use_fp16_s && opts_.gdp_state_fp8 && (gdp_fp8_live_[seq_slot].s_fp8 != nullptr);
 
     const bool use_fitq_qkvg = w.wqkv_gate.fitq_dense.loaded &&
-                               (T <= opts_.fitq_max_m || (w.wqkv_gate.w_fp8 == nullptr && w.wqkv_gate.wht16.w_e2m1 == nullptr));
+                               (T <= v11_fitq_dense_eff_max_m(w.wqkv_gate, opts_.fitq_max_m) || (w.wqkv_gate.w_fp8 == nullptr && w.wqkv_gate.wht16.w_e2m1 == nullptr));
     if (use_fitq_qkvg) {
         run_linear(w.wqkv_gate, x_in, d_gdp_qkvz_, T);
         run_linear(w.w_decay_beta, x_in, d_gdp_ab_, T);
@@ -7624,7 +7672,7 @@ void NemoChonkEngine::run_gdp_tree_devmask(
     }
 
     const bool use_fitq_wo = w.wo.fitq_dense.loaded &&
-                             (T <= opts_.fitq_max_m || (w.wo.w_fp8 == nullptr && w.wo.wht16.w_e2m1 == nullptr));
+                             (T <= v11_fitq_dense_eff_max_m(w.wo, opts_.fitq_max_m) || (w.wo.w_fp8 == nullptr && w.wo.wht16.w_e2m1 == nullptr));
     const bool use_fused_onorm_wo = opts_.use_gdp_v8 && (T >= 1 && T <= 16) && !use_fitq_wo &&
                                     w.wo.dtype == WeightDType::FP8 && (w.wo.in_dim & 63) == 0;
 
@@ -7690,7 +7738,7 @@ void NemoChonkEngine::run_gdp_tree16_devmask(
     const bool use_fp8_s  = opts_.use_gdp_v8 && !use_fp16_s && opts_.gdp_state_fp8 && (gdp_fp8_live_[seq_slot].s_fp8 != nullptr);
 
     const bool use_fitq_qkvg = w.wqkv_gate.fitq_dense.loaded &&
-                               (T <= opts_.fitq_max_m || (w.wqkv_gate.w_fp8 == nullptr && w.wqkv_gate.wht16.w_e2m1 == nullptr));
+                               (T <= v11_fitq_dense_eff_max_m(w.wqkv_gate, opts_.fitq_max_m) || (w.wqkv_gate.w_fp8 == nullptr && w.wqkv_gate.wht16.w_e2m1 == nullptr));
     if (use_fitq_qkvg) {
         run_linear(w.wqkv_gate, x_in, d_gdp_qkvz_, T);
         run_linear(w.w_decay_beta, x_in, d_gdp_ab_, T);
@@ -7704,7 +7752,7 @@ void NemoChonkEngine::run_gdp_tree16_devmask(
     }
 
     const bool use_fitq_wo = w.wo.fitq_dense.loaded &&
-                             (T <= opts_.fitq_max_m || (w.wo.w_fp8 == nullptr && w.wo.wht16.w_e2m1 == nullptr));
+                             (T <= v11_fitq_dense_eff_max_m(w.wo, opts_.fitq_max_m) || (w.wo.w_fp8 == nullptr && w.wo.wht16.w_e2m1 == nullptr));
     const bool use_fused_onorm_wo = opts_.use_gdp_v8 && (T >= 1 && T <= 16) && !use_fitq_wo &&
                                     w.wo.dtype == WeightDType::FP8 && (w.wo.in_dim & 63) == 0;
 
@@ -7770,7 +7818,7 @@ void NemoChonkEngine::run_gdp_batch(
     const bool use_fp8_s  = opts_.use_gdp_v8 && !use_fp16_s && opts_.gdp_state_fp8 && (bp.d_S_fp8 != nullptr);
 
     const bool use_fitq_qkvg = w.wqkv_gate.fitq_dense.loaded &&
-                               (M <= opts_.fitq_max_m || (w.wqkv_gate.w_fp8 == nullptr && w.wqkv_gate.wht16.w_e2m1 == nullptr));
+                               (M <= v11_fitq_dense_eff_max_m(w.wqkv_gate, opts_.fitq_max_m) || (w.wqkv_gate.w_fp8 == nullptr && w.wqkv_gate.wht16.w_e2m1 == nullptr));
     if (use_fitq_qkvg) {
         run_linear(w.wqkv_gate, x_in, d_gdp_qkvz_, M);
         run_linear(w.w_decay_beta, x_in, d_gdp_ab_, M);
@@ -7792,7 +7840,7 @@ void NemoChonkEngine::run_gdp_batch(
     }
 
     const bool use_fitq_wo = w.wo.fitq_dense.loaded &&
-                             (M <= opts_.fitq_max_m || (w.wo.w_fp8 == nullptr && w.wo.wht16.w_e2m1 == nullptr));
+                             (M <= v11_fitq_dense_eff_max_m(w.wo, opts_.fitq_max_m) || (w.wo.w_fp8 == nullptr && w.wo.wht16.w_e2m1 == nullptr));
     const bool use_fused_onorm_wo = opts_.use_gdp_v8 && (M >= 1 && M <= 16) && !use_fitq_wo &&
                                     w.wo.dtype == WeightDType::FP8 && (w.wo.in_dim & 63) == 0;
 
@@ -7950,7 +7998,7 @@ void NemoChonkEngine::run_dsa(
 
     // 1. Fused QKV (+ optional Indexer wk/weights_proj!) projection
     const bool use_dsa_qkv_idx_fused = (T >= 1 && T <= 16) &&
-        (!w.wqkv.fitq_dense.loaded || T > opts_.fitq_max_m) &&
+        (!w.wqkv.fitq_dense.loaded || T > v11_fitq_dense_eff_max_m(w.wqkv, opts_.fitq_max_m)) &&
         (w.wqkv.dtype == WeightDType::FP8) && (w.wqkv.w_fp8 != nullptr) && ((w.wqkv.in_dim & 63) == 0) &&
         (is_mtp || (w.idx_wk.dtype == WeightDType::BF16 && w.idx_weights_proj.dtype == WeightDType::BF16));
     const __nv_bfloat16* q_ptr = d_dsa_q_;
@@ -8039,8 +8087,9 @@ void NemoChonkEngine::run_dsa(
             d_idx_topk_, d_idx_topk_len_, kv_pos, d_kv_pos_ptr, cfg_.dsa.topk, T);
     } else {
         // V7/V10.4 Zero-KL Trunk Prefill Bypass: skip indexer Q/weights projections on dense tokens (kv_pos + t < 2048)!
+        const bool dsa_m16_splitk = (T == 16) && opts_.use_dsa_v8 && st.fp8_kv && v11_dsa_m16_splitk_enabled();
         const bool skip_idx_q = (d_kv_pos_ptr == nullptr) && (kv_pos + T <= cfg_.dsa.topk);
-        const bool split_dense_sparse = (d_kv_pos_ptr == nullptr && T >= 16 && identity_paged);
+        const bool split_dense_sparse = (d_kv_pos_ptr == nullptr && T >= 16 && !dsa_m16_splitk && identity_paged);
         const int T_dense_pre  = split_dense_sparse ? std::min(T, std::max(0, cfg_.dsa.topk - kv_pos)) : 0;
         const int T_sparse_pre = T - T_dense_pre;
         const int dsa_M_pad = ((T + 15) & ~15);
@@ -8205,7 +8254,7 @@ void NemoChonkEngine::run_dsa(
                                         (v107_dsa_mqa_opt_en != 0) && (mxfp8_dsa != nullptr) && (T_sparse >= 16) &&
                                         (T_dense + ((T_sparse + 15) & ~15) <= max_batch_tokens_) &&
                                         (w.wo.dtype == WeightDType::FP8) && (w.wo.w_fp8 != nullptr) && !wo_prefer_nv4 &&
-                                        (!w.wo.fitq_dense.loaded || T > opts_.fitq_max_m) &&
+                                        (!w.wo.fitq_dense.loaded || T > v11_fitq_dense_eff_max_m(w.wo, opts_.fitq_max_m)) &&
                                         mxfp8_dsa->ensure_x_sf_capacity(std::min(((T_sparse + 15) & ~15), 4096), w.wo.in_dim);
                 if (can_fused_mqa_wo) {
                     for (int off = 0; off < T_sparse; off += 4096) {
@@ -8402,7 +8451,8 @@ void NemoChonkEngine::run_dsa(
 
     // 4. Single-Kernel Sparse-MQA Attention (16 Q heads sharing 1 KV head)
     bool wo_done_in_4k_mxfp8 = false;
-    if (T >= 16) {
+    const bool dsa_m16_splitk_mqa = (T == 16) && opts_.use_dsa_v8 && st.fp8_kv && v11_dsa_m16_splitk_enabled();
+    if (T >= 16 && !dsa_m16_splitk_mqa) {
         static const int v107_dsa_fp8_mqa2 = []() { const char* e = std::getenv("SPARK_V107_DSA_FP8_MQA"); return e ? std::atoi(e) : 1; }();
         static const int v107_dsa_mqa2 = []() { const char* e = std::getenv("SPARK_V107_DSA_MQA"); return e ? std::atoi(e) : 1; }();
         static const int v106_dsa_mqa2 = []() { const char* e = std::getenv("SPARK_V106_DSA_MQA"); return e ? std::atoi(e) : 0; }();
@@ -8418,7 +8468,7 @@ void NemoChonkEngine::run_dsa(
                            (v107_dsa_mqa_opt2 != 0) && opts_.use_prefill_v8 && T > 64 &&
                            dsa_M_pad2 <= max_batch_tokens_ && d_qmma_x_e4m3_ != nullptr &&
                            (w.wo.dtype == WeightDType::FP8) && (w.wo.w_fp8 != nullptr) && !wo_prefer_nv4_2 &&
-                           (!w.wo.fitq_dense.loaded || T > opts_.fitq_max_m))
+                           (!w.wo.fitq_dense.loaded || T > v11_fitq_dense_eff_max_m(w.wo, opts_.fitq_max_m)))
                               ? static_cast<CublasLtMxfp8Context*>(ensure_mxfp8_prefill_ctx())
                               : nullptr;
         bool can_fused_mqa_wo2 = (mxfp8_wo2 != nullptr) &&
@@ -8481,8 +8531,8 @@ void NemoChonkEngine::run_dsa(
         }
     } else if (opts_.use_dsa_v8 && st.fp8_kv && T <= 64) {
         launch_dsa_splitk_mqa(
-            q_ptr, st.kv_fp8, pt_gpu, nullptr, d_idx_topk_, d_idx_topk_len_,
-            d_dsa_o_, T, max_pages_per_seq_, cfg_.dsa.topk, 0, stream_);
+            q_ptr, st.kv_fp8, identity_paged ? nullptr : pt_gpu, nullptr, d_idx_topk_, d_idx_topk_len_,
+            d_dsa_o_, T, max_pages_per_seq_, cfg_.dsa.topk, 0, stream_, q_stride);
     } else if (st.fp8_kv) {
         dsa_sparse_mqa_kernel<true><<<T, 512, 0, stream_>>>(
             q_ptr, st.kv_fp8, nullptr, nullptr, d_idx_topk_, d_idx_topk_len_, d_dsa_o_, cfg_.dsa.topk, T, pt_gpu);
@@ -8495,7 +8545,7 @@ void NemoChonkEngine::run_dsa(
     if (wo_done_in_4k_mxfp8) {
         return;
     }
-    if ((!w.wo.fitq_dense.loaded || T > opts_.fitq_max_m) && T >= 1 && T <= 16 &&
+    if ((!w.wo.fitq_dense.loaded || T > v11_fitq_dense_eff_max_m(w.wo, opts_.fitq_max_m)) && T >= 1 && T <= 16 &&
         w.wo.dtype == WeightDType::FP8 && w.wo.w_fp8 != nullptr && (w.wo.in_dim & 63) == 0) {
         CHONK_CUDA_CHECK(launch_gdp_wo_fp8_v10<__nv_bfloat16>(
             w.wo.w_fp8, w.wo.s_ue8m0, d_dsa_o_, out,
@@ -8605,7 +8655,7 @@ void NemoChonkEngine::run_dsa_tree(
 
     // 1. Fused QKV + Indexer wk/w projection (Wave 5B!)
     const bool use_dsa_qkv_idx_fused = (T >= 1 && T <= 16) &&
-        (!w.wqkv.fitq_dense.loaded || T > opts_.fitq_max_m) &&
+        (!w.wqkv.fitq_dense.loaded || T > v11_fitq_dense_eff_max_m(w.wqkv, opts_.fitq_max_m)) &&
         (w.wqkv.dtype == WeightDType::FP8) && (w.wqkv.w_fp8 != nullptr) && ((w.wqkv.in_dim & 63) == 0) &&
         (w.idx_wk.dtype == WeightDType::BF16) && (w.idx_weights_proj.dtype == WeightDType::BF16);
     if (use_dsa_qkv_idx_fused) {
@@ -8679,7 +8729,7 @@ void NemoChonkEngine::run_dsa_tree(
     }
 
     // 5. Output projection
-    if ((!w.wo.fitq_dense.loaded || T > opts_.fitq_max_m) && T >= 1 && T <= 16 &&
+    if ((!w.wo.fitq_dense.loaded || T > v11_fitq_dense_eff_max_m(w.wo, opts_.fitq_max_m)) && T >= 1 && T <= 16 &&
         w.wo.dtype == WeightDType::FP8 && w.wo.w_fp8 != nullptr && (w.wo.in_dim & 63) == 0) {
         CHONK_CUDA_CHECK(launch_gdp_wo_fp8_v10<__nv_bfloat16>(
             w.wo.w_fp8, w.wo.s_ue8m0, d_dsa_o_, out,
@@ -8697,7 +8747,7 @@ void NemoChonkEngine::run_dsa_tree_devmask(
     const int32_t* pt_gpu = slot_page_table_gpu(seq_slot);
 
     const bool use_dsa_qkv_idx_fused = (T >= 1 && T <= 16) &&
-        (!w.wqkv.fitq_dense.loaded || T > opts_.fitq_max_m) &&
+        (!w.wqkv.fitq_dense.loaded || T > v11_fitq_dense_eff_max_m(w.wqkv, opts_.fitq_max_m)) &&
         (w.wqkv.dtype == WeightDType::FP8) && (w.wqkv.w_fp8 != nullptr) && ((w.wqkv.in_dim & 63) == 0) &&
         (w.idx_wk.dtype == WeightDType::BF16) && (w.idx_weights_proj.dtype == WeightDType::BF16);
     if (use_dsa_qkv_idx_fused) {
@@ -8803,7 +8853,7 @@ void NemoChonkEngine::run_dsa_tree_devmask(
         }
     }
 
-    if ((!w.wo.fitq_dense.loaded || T > opts_.fitq_max_m) && T >= 1 && T <= 16 &&
+    if ((!w.wo.fitq_dense.loaded || T > v11_fitq_dense_eff_max_m(w.wo, opts_.fitq_max_m)) && T >= 1 && T <= 16 &&
         w.wo.dtype == WeightDType::FP8 && w.wo.w_fp8 != nullptr && (w.wo.in_dim & 63) == 0) {
         CHONK_CUDA_CHECK(launch_gdp_wo_fp8_v10<__nv_bfloat16>(
             w.wo.w_fp8, w.wo.s_ue8m0, d_dsa_o_, out,
@@ -8821,7 +8871,7 @@ void NemoChonkEngine::run_dsa_tree16_devmask(
     const int32_t* pt_gpu = slot_page_table_gpu(seq_slot);
 
     const bool use_dsa_qkv_idx_fused = (T >= 1 && T <= 16) &&
-        (!w.wqkv.fitq_dense.loaded || T > opts_.fitq_max_m) &&
+        (!w.wqkv.fitq_dense.loaded || T > v11_fitq_dense_eff_max_m(w.wqkv, opts_.fitq_max_m)) &&
         (w.wqkv.dtype == WeightDType::FP8) && (w.wqkv.w_fp8 != nullptr) && ((w.wqkv.in_dim & 63) == 0) &&
         (w.idx_wk.dtype == WeightDType::BF16) && (w.idx_weights_proj.dtype == WeightDType::BF16);
     if (use_dsa_qkv_idx_fused) {
@@ -8927,7 +8977,7 @@ void NemoChonkEngine::run_dsa_tree16_devmask(
         }
     }
 
-    if ((!w.wo.fitq_dense.loaded || T > opts_.fitq_max_m) && T >= 1 && T <= 16 &&
+    if ((!w.wo.fitq_dense.loaded || T > v11_fitq_dense_eff_max_m(w.wo, opts_.fitq_max_m)) && T >= 1 && T <= 16 &&
         w.wo.dtype == WeightDType::FP8 && w.wo.w_fp8 != nullptr && (w.wo.in_dim & 63) == 0) {
         CHONK_CUDA_CHECK(launch_gdp_wo_fp8_v10<__nv_bfloat16>(
             w.wo.w_fp8, w.wo.s_ue8m0, d_dsa_o_, out,
@@ -8944,7 +8994,7 @@ void NemoChonkEngine::run_dsa_batch(
 
     const int M = B * T_per_seq;
     const bool use_dsa_qkv_idx_fused = (M >= 1 && M <= 16) &&
-        (!w.wqkv.fitq_dense.loaded || M > opts_.fitq_max_m) &&
+        (!w.wqkv.fitq_dense.loaded || M > v11_fitq_dense_eff_max_m(w.wqkv, opts_.fitq_max_m)) &&
         (w.wqkv.dtype == WeightDType::FP8) && (w.wqkv.w_fp8 != nullptr) && ((w.wqkv.in_dim & 63) == 0) &&
         (is_mtp || (w.idx_wk.dtype == WeightDType::BF16 && w.idx_weights_proj.dtype == WeightDType::BF16));
     const __nv_bfloat16* q_ptr = d_dsa_q_;
@@ -9074,7 +9124,7 @@ void NemoChonkEngine::run_dsa_batch(
             d_batch_slots_, d_page_tables_, max_pages_per_seq_, d_dsa_o_, cfg_.dsa.topk, T_per_seq);
     }
 
-    if ((!w.wo.fitq_dense.loaded || M > opts_.fitq_max_m) && M >= 1 && M <= 16 &&
+    if ((!w.wo.fitq_dense.loaded || M > v11_fitq_dense_eff_max_m(w.wo, opts_.fitq_max_m)) && M >= 1 && M <= 16 &&
         w.wo.dtype == WeightDType::FP8 && w.wo.w_fp8 != nullptr && (w.wo.in_dim & 63) == 0) {
         CHONK_CUDA_CHECK(launch_gdp_wo_fp8_v10<__nv_bfloat16>(
             w.wo.w_fp8, w.wo.s_ue8m0, d_dsa_o_, out,
@@ -9254,12 +9304,13 @@ void NemoChonkEngine::run_moe(
     const bool has_wht64 = (w.d_wht64_w1_mag_ptrs != nullptr);
     const bool is_mtp = (moe_slot < 0);
     // V11 FITQ-EoRA Family B (MoE W1) + Family C (MoE W2)
+    const int fitq_moe_max_m = v11_fitq_eff_max_m(opts_.fitq_max_m);
     const bool use_fitq_w1 = (!is_mtp && w.fitq_w1.loaded && w.fitq_w1.w_trellis_ptrs != nullptr &&
                               w.fitq_w1.u16_hyb_ptrs != nullptr && w.fitq_w1.v16_shared != nullptr &&
-                              (T <= opts_.fitq_max_m || w.exp_w1_slab == nullptr));
+                              (T <= fitq_moe_max_m || w.exp_w1_slab == nullptr));
     const bool use_fitq_w2 = (!is_mtp && w.fitq_w2.loaded && w.fitq_w2.w2_col_ptrs != nullptr &&
                               w.fitq_w2.s2_col_ptrs != nullptr &&
-                              (T <= opts_.fitq_max_m || !w.has_w2_col));
+                              (T <= fitq_moe_max_m || !w.has_w2_col));
     // Wave 5E (Specialist 5): Fix M=16 MoE cliff (-13.5 ms)! Gate QTIP-EoRA W1 to T <= 8 (overridable via SPARK_V11_QTIP_W1_MAX_M) when native MXFP4 W1 is available!
     const bool use_qtip_eora_w1 = (!use_fitq_w1 && w.qtip_eora.loaded && w.qtip_eora.w_qtip_ptrs != nullptr &&
                                    w.qtip_eora.u16_hyb_ptrs != nullptr && w.qtip_eora.v16_shared != nullptr &&
@@ -10686,7 +10737,7 @@ void NemoChonkEngine::run_trunk_body_on_stream(
             return false;
         }
         if (mw.shared_w1.dtype != WeightDType::FP8 || mw.shared_w1.w_fp8 == nullptr) return false;
-        if (mw.shared_w1.fitq_dense.loaded && T <= opts_.fitq_max_m) return false;
+        if (mw.shared_w1.fitq_dense.loaded && T <= v11_fitq_dense_eff_max_m(mw.shared_w1, opts_.fitq_max_m)) return false;
         const bool w1_nv4_ov = opts_.use_nvfp4_prefill &&
                                (mw.shared_w1.wht16.s_ue4m3_swiz != nullptr ||
                                 (mw.shared_w1.nvfp4.w_e2m1 != nullptr && !mw.shared_w1.nvfp4.is_rotated)) &&
@@ -15761,6 +15812,23 @@ void NemoChonkEngine::step_dflash_draft_c1(
     const bool use_shortlist_lm = (d_draft_w2_w_ != nullptr && w_lm_head_.dtype == WeightDType::FP8 && opts_.fast_lm_head);
     const int Vd_df = mtp_w2_scan_rows(allow_shortlist, slot);
 
+    auto run_dflash_linear = [&](const LinearWeight& lw, const __nv_bfloat16* X, __nv_bfloat16* Y, int M_rows) {
+        if (v11_dflash_fused_nv4_enabled() &&
+            lw.is_wht16() && !lw.fitq_dense.loaded && !lw.fitq_w2_colsp.loaded &&
+            lw.wht16.w_e2m1 != nullptr && lw.wht16.s_ue4m3 != nullptr &&
+            M_rows >= 4 && M_rows <= 16 &&
+            (lw.wht16.K & 255) == 0 &&
+            ((reinterpret_cast<uintptr_t>(lw.wht16.w_e2m1) & 31u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(lw.wht16.s_ue4m3) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u) &&
+            (lw.wht16.N <= 4096 || (d_dflash_x_h_ != nullptr && lw.wht16.K <= std::max(dflash_w_.fc.in_dim, 5 * D)))) {
+            CHONK_CUDA_CHECK(launch_wht16_nvfp4_fused_v10(
+                lw.wht16, X, d_dflash_x_h_, Y, M_rows, false, opts_.enable_pdl, stream_));
+        } else {
+            run_linear(lw, X, Y, M_rows, false);
+        }
+    };
+
     auto emit_draft_body = [&]() {
         // 1. Embed noise block [anchor_tok, mask, mask, ...] using target token embeddings
         embedding_lookup_bf16_kernel<<<B, 256, 0, stream_>>>(d_tok_embeddings_, d_dflash_block_ids_, d_dflash_h_, D, B);
@@ -15773,12 +15841,12 @@ void NemoChonkEngine::step_dflash_draft_c1(
 
             dflash_rmsnorm_bf16_kernel<<<B, rms_tpb, 0, stream_>>>(
                 d_dflash_h_, lw.input_layernorm, d_dflash_xn_, B, D, dflash_w_.rms_eps);
-            run_linear(lw.attn_conv_proj, d_dflash_xn_, d_dflash_dyn_, B, false);
+            run_dflash_linear(lw.attn_conv_proj, d_dflash_xn_, d_dflash_dyn_, B);
             launch_dflash_grouped_dynamic_conv_vec8_bf16(
                 d_dflash_xn_, d_dflash_dyn_, lw.attn_conv_base, d_dflash_xc_,
                 B, D, dflash_w_.conv_kernel, dflash_w_.conv_group, 0, stream_);
 
-            run_linear(lw.wqkv, d_dflash_xc_, d_dflash_qkv_, B, false);
+            run_dflash_linear(lw.wqkv, d_dflash_xc_, d_dflash_qkv_, B);
             dflash_noise_qkv_norm_rope_kernel<<<dim3(dflash_w_.n_q_heads + dflash_w_.n_kv_heads, B), 128, 0, stream_>>>(
                 d_dflash_qkv_, lw.q_norm, lw.k_norm, d_dflash_q_, d_dflash_kn_, d_dflash_vn_,
                 B, dflash_w_.n_q_heads, dflash_w_.n_kv_heads, dflash_w_.head_dim,
@@ -15797,21 +15865,21 @@ void NemoChonkEngine::step_dflash_draft_c1(
                     0, d_dflash_pos_, ring, lw.window, 0, cap, dflash_w_.is_causal ? 1 : 0, stream_);
             }
 
-            run_linear(lw.wo, d_dflash_ao_, d_dflash_xn_, B, false);
+            run_dflash_linear(lw.wo, d_dflash_ao_, d_dflash_xn_, B);
             launch_dflash_grouped_dynamic_conv_add_vec8_bf16(
                 d_dflash_xn_, d_dflash_dyn_, lw.attn_conv_base, d_dflash_h_, d_dflash_xc_,
                 B, D, dflash_w_.conv_kernel, dflash_w_.conv_group, 1, stream_);
 
             dflash_rmsnorm_bf16_kernel<<<B, rms_tpb, 0, stream_>>>(
                 d_dflash_h_, lw.post_attention_layernorm, d_dflash_xn_, B, D, dflash_w_.rms_eps);
-            run_linear(lw.mlp_conv_proj, d_dflash_xn_, d_dflash_dyn_, B, false);
+            run_dflash_linear(lw.mlp_conv_proj, d_dflash_xn_, d_dflash_dyn_, B);
             launch_dflash_grouped_dynamic_conv_vec8_bf16(
                 d_dflash_xn_, d_dflash_dyn_, lw.mlp_conv_base, d_dflash_xc_,
                 B, D, dflash_w_.conv_kernel, dflash_w_.conv_group, 0, stream_);
 
-            run_linear(lw.wgu, d_dflash_xc_, d_dflash_gu_, B, false);
+            run_dflash_linear(lw.wgu, d_dflash_xc_, d_dflash_gu_, B);
             launch_dflash_silu_mul_vec8_bf16(d_dflash_gu_, d_dflash_mid_, B, I, stream_);
-            run_linear(lw.wdown, d_dflash_mid_, d_dflash_xn_, B, false);
+            run_dflash_linear(lw.wdown, d_dflash_mid_, d_dflash_xn_, B);
             launch_dflash_grouped_dynamic_conv_add_vec8_bf16(
                 d_dflash_xn_, d_dflash_dyn_, lw.mlp_conv_base, d_dflash_h_, d_dflash_xc_,
                 B, D, dflash_w_.conv_kernel, dflash_w_.conv_group, 1, stream_);
@@ -15945,6 +16013,23 @@ void NemoChonkEngine::step_dflash_fused_c1(
     const int key = (slot << 6) | (allow_shortlist ? 1 : 0) | (use_shortlist_lm ? 2 : 0) |
                     (fast_lm ? 4 : 0) | (lat_tier ? 8 : 0) | (b1_tier ? 16 : 0) | (need_sample ? 32 : 0);
 
+    auto run_dflash_linear = [&](const LinearWeight& lw, const __nv_bfloat16* X, __nv_bfloat16* Y, int M_rows) {
+        if (v11_dflash_fused_nv4_enabled() &&
+            lw.is_wht16() && !lw.fitq_dense.loaded && !lw.fitq_w2_colsp.loaded &&
+            lw.wht16.w_e2m1 != nullptr && lw.wht16.s_ue4m3 != nullptr &&
+            M_rows >= 4 && M_rows <= 16 &&
+            (lw.wht16.K & 255) == 0 &&
+            ((reinterpret_cast<uintptr_t>(lw.wht16.w_e2m1) & 31u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(lw.wht16.s_ue4m3) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u) &&
+            (lw.wht16.N <= 4096 || (d_dflash_x_h_ != nullptr && lw.wht16.K <= std::max(dflash_w_.fc.in_dim, 5 * D)))) {
+            CHONK_CUDA_CHECK(launch_wht16_nvfp4_fused_v10(
+                lw.wht16, X, d_dflash_x_h_, Y, M_rows, false, opts_.enable_pdl, stream_));
+        } else {
+            run_linear(lw, X, Y, M_rows, false);
+        }
+    };
+
     auto emit_fused_dflash_body = [&]() {
         // 2. Init noise block [anchor_tok, mask, mask, ...] on GPU + embed
         launch_dflash_init_block_ids(d_dflash_block_ids_, d_dflash_anchor_tok_, dflash_w_.mask_token_id, B, stream_);
@@ -15958,12 +16043,12 @@ void NemoChonkEngine::step_dflash_fused_c1(
 
             dflash_rmsnorm_bf16_kernel<<<B, rms_tpb, 0, stream_>>>(
                 d_dflash_h_, lw.input_layernorm, d_dflash_xn_, B, D, dflash_w_.rms_eps);
-            run_linear(lw.attn_conv_proj, d_dflash_xn_, d_dflash_dyn_, B, false);
+            run_dflash_linear(lw.attn_conv_proj, d_dflash_xn_, d_dflash_dyn_, B);
             launch_dflash_grouped_dynamic_conv_vec8_bf16(
                 d_dflash_xn_, d_dflash_dyn_, lw.attn_conv_base, d_dflash_xc_,
                 B, D, dflash_w_.conv_kernel, dflash_w_.conv_group, 0, stream_);
 
-            run_linear(lw.wqkv, d_dflash_xc_, d_dflash_qkv_, B, false);
+            run_dflash_linear(lw.wqkv, d_dflash_xc_, d_dflash_qkv_, B);
             dflash_noise_qkv_norm_rope_kernel<<<dim3(dflash_w_.n_q_heads + dflash_w_.n_kv_heads, B), 128, 0, stream_>>>(
                 d_dflash_qkv_, lw.q_norm, lw.k_norm, d_dflash_q_, d_dflash_kn_, d_dflash_vn_,
                 B, dflash_w_.n_q_heads, dflash_w_.n_kv_heads, dflash_w_.head_dim,
@@ -15982,21 +16067,21 @@ void NemoChonkEngine::step_dflash_fused_c1(
                     0, d_dflash_ctx_len_dev_, ring, lw.window, 0, cap, dflash_w_.is_causal ? 1 : 0, stream_);
             }
 
-            run_linear(lw.wo, d_dflash_ao_, d_dflash_xn_, B, false);
+            run_dflash_linear(lw.wo, d_dflash_ao_, d_dflash_xn_, B);
             launch_dflash_grouped_dynamic_conv_add_vec8_bf16(
                 d_dflash_xn_, d_dflash_dyn_, lw.attn_conv_base, d_dflash_h_, d_dflash_xc_,
                 B, D, dflash_w_.conv_kernel, dflash_w_.conv_group, 1, stream_);
 
             dflash_rmsnorm_bf16_kernel<<<B, rms_tpb, 0, stream_>>>(
                 d_dflash_h_, lw.post_attention_layernorm, d_dflash_xn_, B, D, dflash_w_.rms_eps);
-            run_linear(lw.mlp_conv_proj, d_dflash_xn_, d_dflash_dyn_, B, false);
+            run_dflash_linear(lw.mlp_conv_proj, d_dflash_xn_, d_dflash_dyn_, B);
             launch_dflash_grouped_dynamic_conv_vec8_bf16(
                 d_dflash_xn_, d_dflash_dyn_, lw.mlp_conv_base, d_dflash_xc_,
                 B, D, dflash_w_.conv_kernel, dflash_w_.conv_group, 0, stream_);
 
-            run_linear(lw.wgu, d_dflash_xc_, d_dflash_gu_, B, false);
+            run_dflash_linear(lw.wgu, d_dflash_xc_, d_dflash_gu_, B);
             launch_dflash_silu_mul_vec8_bf16(d_dflash_gu_, d_dflash_mid_, B, I, stream_);
-            run_linear(lw.wdown, d_dflash_mid_, d_dflash_xn_, B, false);
+            run_dflash_linear(lw.wdown, d_dflash_mid_, d_dflash_xn_, B);
             launch_dflash_grouped_dynamic_conv_add_vec8_bf16(
                 d_dflash_xn_, d_dflash_dyn_, lw.mlp_conv_base, d_dflash_h_, d_dflash_xc_,
                 B, D, dflash_w_.conv_kernel, dflash_w_.conv_group, 1, stream_);
@@ -16054,8 +16139,17 @@ void NemoChonkEngine::step_dflash_fused_c1(
         }
 
         // 6. Exact 262K Trunk LM Head (greedy or Top-512)
+        // V11 Surgeon H: Seed AffQ4Cert Stage-0 with DFlash2 top-4 draft runner-ups + exact prefix early-reject!
         if (fast_lm && !need_sample) {
-            emit_fast_trunk_lm_head_on_stream(d_final_hidden_, B, allow_shortlist);
+            if (v11_affq4_df_seed_enabled() && affq4_cert_ready_ && spark_v11_cert_lm_head_enabled() &&
+                d_affq4_seed_cands_ != nullptr) {
+                launch_dflash_pack_affq4_seeds(d_dflash_top_i_, d_token_ids_, d_affq4_seed_cands_, B, stream_);
+                emit_fast_trunk_lm_head_on_stream(
+                    d_final_hidden_, B, allow_shortlist, nullptr, nullptr, 0, 1,
+                    d_token_ids_, d_affq4_seed_cands_, /*early_reject_chain=*/true);
+            } else {
+                emit_fast_trunk_lm_head_on_stream(d_final_hidden_, B, allow_shortlist);
+            }
             unpack_best_mn_to_toks_kernel<<<1, 32, 0, stream_>>>(d_cs_best_, d_target_toks_, V, B);
         } else if (fast_lm) {
             emit_fast_trunk_lm_head_top512_on_stream(d_final_hidden_, B, allow_shortlist, nullptr, nullptr, 0, 1, 512);
@@ -16204,6 +16298,23 @@ void NemoChonkEngine::step_dflash_tree_fused_c1(
     const int key = (slot << 9) | (eff_forks << 6) | (allow_shortlist ? 1 : 0) | (use_shortlist_lm ? 2 : 0) |
                     (fast_lm ? 4 : 0) | (lat_tier ? 8 : 0) | (b1_tier ? 16 : 0) | (need_sample ? 32 : 0);
 
+    auto run_dflash_linear = [&](const LinearWeight& lw, const __nv_bfloat16* X, __nv_bfloat16* Y, int M_rows) {
+        if (v11_dflash_fused_nv4_enabled() &&
+            lw.is_wht16() && !lw.fitq_dense.loaded && !lw.fitq_w2_colsp.loaded &&
+            lw.wht16.w_e2m1 != nullptr && lw.wht16.s_ue4m3 != nullptr &&
+            M_rows >= 4 && M_rows <= 16 &&
+            (lw.wht16.K & 255) == 0 &&
+            ((reinterpret_cast<uintptr_t>(lw.wht16.w_e2m1) & 31u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(lw.wht16.s_ue4m3) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u) &&
+            (lw.wht16.N <= 4096 || (d_dflash_x_h_ != nullptr && lw.wht16.K <= std::max(dflash_w_.fc.in_dim, 5 * D)))) {
+            CHONK_CUDA_CHECK(launch_wht16_nvfp4_fused_v10(
+                lw.wht16, X, d_dflash_x_h_, Y, M_rows, false, opts_.enable_pdl, stream_));
+        } else {
+            run_linear(lw, X, Y, M_rows, false);
+        }
+    };
+
     auto emit_tree_dflash_body = [&]() {
         // 2. Init noise block [anchor_tok, mask, mask, ...] on GPU + embed
         launch_dflash_init_block_ids(d_dflash_block_ids_, d_dflash_anchor_tok_, dflash_w_.mask_token_id, B, stream_);
@@ -16217,37 +16328,45 @@ void NemoChonkEngine::step_dflash_tree_fused_c1(
 
             dflash_rmsnorm_bf16_kernel<<<B, 256, 0, stream_>>>(
                 d_dflash_h_, lw.input_layernorm, d_dflash_xn_, B, D, dflash_w_.rms_eps);
-            run_linear(lw.attn_conv_proj, d_dflash_xn_, d_dflash_dyn_, B, false);
+            run_dflash_linear(lw.attn_conv_proj, d_dflash_xn_, d_dflash_dyn_, B);
             launch_dflash_grouped_dynamic_conv_vec8_bf16(
                 d_dflash_xn_, d_dflash_dyn_, lw.attn_conv_base, d_dflash_xc_,
                 B, D, dflash_w_.conv_kernel, dflash_w_.conv_group, 0, stream_);
 
-            run_linear(lw.wqkv, d_dflash_xc_, d_dflash_qkv_, B, false);
+            run_dflash_linear(lw.wqkv, d_dflash_xc_, d_dflash_qkv_, B);
             dflash_noise_qkv_norm_rope_kernel<<<dim3(dflash_w_.n_q_heads + dflash_w_.n_kv_heads, B), 128, 0, stream_>>>(
                 d_dflash_qkv_, lw.q_norm, lw.k_norm, d_dflash_q_, d_dflash_kn_, d_dflash_vn_,
                 B, dflash_w_.n_q_heads, dflash_w_.n_kv_heads, dflash_w_.head_dim,
                 0, d_dflash_ctx_len_dev_, lw.use_rope ? 1 : 0, dflash_w_.rms_eps, dflash_w_.rope_theta, 0);
 
-            launch_dflash_gqa_attn_bf16(
-                d_dflash_q_, d_dflash_k_cache_[l], d_dflash_v_cache_[l], d_dflash_kn_, d_dflash_vn_,
-                d_dflash_ao_, B, dflash_w_.n_q_heads, dflash_w_.n_kv_heads, dflash_w_.head_dim,
-                0, d_dflash_ctx_len_dev_, ring, lw.window, 0, cap, dflash_w_.is_causal ? 1 : 0, stream_);
+            if (dflash_fp8_kv_) {
+                launch_dflash_gqa_attn_fp8(
+                    d_dflash_q_, d_dflash_k_cache_fp8_[l], d_dflash_v_cache_fp8_[l], d_dflash_kv_scale_[l],
+                    d_dflash_kn_, d_dflash_vn_, d_dflash_ao_,
+                    B, dflash_w_.n_q_heads, dflash_w_.n_kv_heads, dflash_w_.head_dim,
+                    0, d_dflash_ctx_len_dev_, ring, lw.window, 0, cap, dflash_w_.is_causal ? 1 : 0, stream_);
+            } else {
+                launch_dflash_gqa_attn_bf16(
+                    d_dflash_q_, d_dflash_k_cache_[l], d_dflash_v_cache_[l], d_dflash_kn_, d_dflash_vn_,
+                    d_dflash_ao_, B, dflash_w_.n_q_heads, dflash_w_.n_kv_heads, dflash_w_.head_dim,
+                    0, d_dflash_ctx_len_dev_, ring, lw.window, 0, cap, dflash_w_.is_causal ? 1 : 0, stream_);
+            }
 
-            run_linear(lw.wo, d_dflash_ao_, d_dflash_xn_, B, false);
+            run_dflash_linear(lw.wo, d_dflash_ao_, d_dflash_xn_, B);
             launch_dflash_grouped_dynamic_conv_add_vec8_bf16(
                 d_dflash_xn_, d_dflash_dyn_, lw.attn_conv_base, d_dflash_h_, d_dflash_xc_,
                 B, D, dflash_w_.conv_kernel, dflash_w_.conv_group, 1, stream_);
 
             dflash_rmsnorm_bf16_kernel<<<B, 256, 0, stream_>>>(
                 d_dflash_h_, lw.post_attention_layernorm, d_dflash_xn_, B, D, dflash_w_.rms_eps);
-            run_linear(lw.mlp_conv_proj, d_dflash_xn_, d_dflash_dyn_, B, false);
+            run_dflash_linear(lw.mlp_conv_proj, d_dflash_xn_, d_dflash_dyn_, B);
             launch_dflash_grouped_dynamic_conv_vec8_bf16(
                 d_dflash_xn_, d_dflash_dyn_, lw.mlp_conv_base, d_dflash_xc_,
                 B, D, dflash_w_.conv_kernel, dflash_w_.conv_group, 0, stream_);
 
-            run_linear(lw.wgu, d_dflash_xc_, d_dflash_gu_, B, false);
+            run_dflash_linear(lw.wgu, d_dflash_xc_, d_dflash_gu_, B);
             launch_dflash_silu_mul_vec8_bf16(d_dflash_gu_, d_dflash_mid_, B, I, stream_);
-            run_linear(lw.wdown, d_dflash_mid_, d_dflash_xn_, B, false);
+            run_dflash_linear(lw.wdown, d_dflash_mid_, d_dflash_xn_, B);
             launch_dflash_grouped_dynamic_conv_add_vec8_bf16(
                 d_dflash_xn_, d_dflash_dyn_, lw.mlp_conv_base, d_dflash_h_, d_dflash_xc_,
                 B, D, dflash_w_.conv_kernel, dflash_w_.conv_group, 1, stream_);
@@ -16324,8 +16443,18 @@ void NemoChonkEngine::step_dflash_tree_fused_c1(
         }
 
         // 6. Exact 262K Trunk LM Head (greedy or Top-512)
+        // V11 Surgeon H: Seed AffQ4Cert Stage-0 with DFlash2 top-4 draft runner-ups!
+        // NOTE: Tree verify MUST keep early_reject_chain=false so alt-fork nodes remain 0-ULP exact!
         if (fast_lm && !need_sample) {
-            emit_fast_trunk_lm_head_on_stream(d_final_hidden_, B, allow_shortlist);
+            if (v11_affq4_df_seed_enabled() && affq4_cert_ready_ && spark_v11_cert_lm_head_enabled() &&
+                d_affq4_seed_cands_ != nullptr) {
+                launch_dflash_pack_affq4_seeds(d_dflash_top_i_, d_token_ids_, d_affq4_seed_cands_, B, stream_);
+                emit_fast_trunk_lm_head_on_stream(
+                    d_final_hidden_, B, allow_shortlist, nullptr, nullptr, 0, 1,
+                    d_token_ids_, d_affq4_seed_cands_, /*early_reject_chain=*/false);
+            } else {
+                emit_fast_trunk_lm_head_on_stream(d_final_hidden_, B, allow_shortlist);
+            }
             unpack_best_mn_to_toks_kernel<<<1, 32, 0, stream_>>>(d_cs_best_, d_target_toks_, V, B);
         } else if (fast_lm) {
             emit_fast_trunk_lm_head_top512_on_stream(d_final_hidden_, B, allow_shortlist, nullptr, nullptr, 0, 1, 512);
@@ -18830,12 +18959,13 @@ void NemoChonkEngine::run_profile_breakdown(const std::vector<int32_t>& prompt_i
             size_t lat_elems = static_cast<size_t>(T) * K_lat;
             const bool has_wht64 = (mw.d_wht64_w1_mag_ptrs != nullptr);
             const V11EntropyK16Config& k16_cfg = v11_entropy_k16_cfg();
+            const int prof_fitq_moe_max_m = v11_fitq_eff_max_m(opts_.fitq_max_m);
             const bool prof_use_fitq_w1 = (mw.fitq_w1.loaded && mw.fitq_w1.w_trellis_ptrs != nullptr &&
                                            mw.fitq_w1.u16_hyb_ptrs != nullptr && mw.fitq_w1.v16_shared != nullptr &&
-                                           (T <= opts_.fitq_max_m || mw.exp_w1_slab == nullptr));
+                                           (T <= prof_fitq_moe_max_m || mw.exp_w1_slab == nullptr));
             const bool prof_use_fitq_w2 = (mw.fitq_w2.loaded && mw.fitq_w2.w2_col_ptrs != nullptr &&
                                            mw.fitq_w2.s2_col_ptrs != nullptr &&
-                                           (T <= opts_.fitq_max_m || !mw.has_w2_col));
+                                           (T <= prof_fitq_moe_max_m || !mw.has_w2_col));
             const bool prof_entropy_k16 = k16_cfg.enabled && !has_wht64 && (T >= 1 && T <= 16) &&
                                           (mw.has_w2_col || prof_use_fitq_w1 || prof_use_fitq_w2 || (opts_.use_h2_moe && mw.expert_lora_rank == 0));
             const int k_stride = prof_entropy_k16 ? k16_cfg.k_max : TOP_K;
@@ -19536,9 +19666,9 @@ void NemoChonkEngine::run_profile_breakdown(const std::vector<int32_t>& prompt_i
         auto run_gdp_prof = [&](int slot) {
             const auto& gw = gdp_w_[slot]; auto& gs = gdp_slots_[0][slot];
             const bool prof_fitq_qkvg = gw.wqkv_gate.fitq_dense.loaded &&
-                                        (T <= opts_.fitq_max_m || (gw.wqkv_gate.w_fp8 == nullptr && gw.wqkv_gate.wht16.w_e2m1 == nullptr));
+                                        (T <= v11_fitq_dense_eff_max_m(gw.wqkv_gate, opts_.fitq_max_m) || (gw.wqkv_gate.w_fp8 == nullptr && gw.wqkv_gate.wht16.w_e2m1 == nullptr));
             const bool prof_fitq_wo   = gw.wo.fitq_dense.loaded &&
-                                        (T <= opts_.fitq_max_m || (gw.wo.w_fp8 == nullptr && gw.wo.wht16.w_e2m1 == nullptr));
+                                        (T <= v11_fitq_dense_eff_max_m(gw.wo, opts_.fitq_max_m) || (gw.wo.w_fp8 == nullptr && gw.wo.wht16.w_e2m1 == nullptr));
             const bool prof_fused_onorm_wo = opts_.use_gdp_v8 && (T >= 1 && T <= 16) && !prof_fitq_wo &&
                                              gw.wo.dtype == WeightDType::FP8 && (gw.wo.in_dim & 63) == 0;
             t_gdp_proj += measure([&]() {
