@@ -1784,6 +1784,7 @@ private:
     void* nvfp4_prefill_ctx_ = nullptr;         // V5 Opaque CublasLtNvfp4Context* (lazy NVFP4 W4A4 cublasLtMatmul)
     void* mxfp8_prefill_ctx_ = nullptr;         // V10.4 Opaque CublasLtMxfp8Context* (CUDA 13 VEC32_UE8M0 cublasLtMatmul)
     uint32_t* d_wr_wht16_amax_ = nullptr;       // [1] V10.4 exact 0-ULP post-WHT16 amax emitted by WideResid
+    float* d_wr_nv4_gscale_ = nullptr;          // [1] V11 WideResid direct WHT16-NVFP4 global scale (fixed_amax/2688)
     void* ensure_mxfp8_prefill_ctx();
     __nv_bfloat16* d_prefill_w_bf16_ = nullptr; // [18432 * 3072] reusable dequant buf for cuBLAS prefill GEMM
     int32_t* d_moe_pf_offsets_ = nullptr;       // [513] GPU CSR offsets for E=512 MoE prefill
@@ -2256,16 +2257,22 @@ private:
     void run_linear_on_stream(const LinearWeight& lw, const __nv_bfloat16* X, __nv_bfloat16* Y, int M,
                               bool apply_act, bool reuse_x, cudaStream_t s, __half* fp8_x_h, float* int4_gsum,
                               bool reuse_qmma_x = false, const uint32_t* d_ext_wht16_amax = nullptr,
-                              const uint8_t* d_ext_qmma_x_sf_swiz = nullptr);
+                              const uint8_t* d_ext_qmma_x_sf_swiz = nullptr,
+                              const uint8_t* ext_nv4_e2m1 = nullptr,
+                              const void* ext_nv4_scales = nullptr,
+                              const float* ext_nv4_gscale = nullptr);
     void run_linear_f32_on_stream(const LinearWeight& lw, const __nv_bfloat16* X, float* Y, int M,
                                   cudaStream_t s, __half* fp8_x_h, float* int4_gsum);
-    void run_linear(const LinearWeight& lw, const __nv_bfloat16* X, __nv_bfloat16* Y, int M, bool apply_act = false, bool reuse_x = false, bool reuse_qmma_x = false, const uint32_t* d_ext_wht16_amax = nullptr, const uint8_t* d_ext_qmma_x_sf_swiz = nullptr);
+    void run_linear(const LinearWeight& lw, const __nv_bfloat16* X, __nv_bfloat16* Y, int M, bool apply_act = false, bool reuse_x = false, bool reuse_qmma_x = false, const uint32_t* d_ext_wht16_amax = nullptr, const uint8_t* d_ext_qmma_x_sf_swiz = nullptr, const uint8_t* ext_nv4_e2m1 = nullptr, const void* ext_nv4_scales = nullptr, const float* ext_nv4_gscale = nullptr);
     void run_ffn_pair(const LinearWeight& w1, const LinearWeight& w2,
                       const __nv_bfloat16* X, __nv_bfloat16* mid, __nv_bfloat16* Y, int M,
                       bool reuse_qmma_x = false, const uint32_t* d_ext_wht16_amax = nullptr,
-                      const uint8_t* d_ext_qmma_x_sf_swiz = nullptr);
+                      const uint8_t* d_ext_qmma_x_sf_swiz = nullptr,
+                      const uint8_t* ext_nv4_e2m1 = nullptr,
+                      const void* ext_nv4_scales = nullptr,
+                      const float* ext_nv4_gscale = nullptr);
     void run_linear_f32(const LinearWeight& lw, const __nv_bfloat16* X, float* Y, int M);
-    void run_gdp(int layer_slot, int seq_slot, const __nv_bfloat16* x_in, __nv_bfloat16* out, int T, bool save_ckpts, bool allow_ring = true, const uint32_t* d_ext_wht16_amax = nullptr);
+    void run_gdp(int layer_slot, int seq_slot, const __nv_bfloat16* x_in, __nv_bfloat16* out, int T, bool save_ckpts, bool allow_ring = true, const uint32_t* d_ext_wht16_amax = nullptr, const uint8_t* ext_nv4_e2m1 = nullptr, const void* ext_nv4_scales = nullptr, const float* ext_nv4_gscale = nullptr);
     void run_gdp_tree(int layer_slot, int seq_slot, const __nv_bfloat16* x_in, __nv_bfloat16* out,
                       int T, uint32_t packed_parents);
     void run_gdp_batch(int layer_slot, int B, int T_per_seq, const __nv_bfloat16* x_in, __nv_bfloat16* out, bool save_ckpts);
@@ -2310,7 +2317,10 @@ private:
                  __nv_bfloat16* out_routed, __nv_bfloat16* out_shared, int T, int moe_slot = -1, cudaStream_t s = nullptr,
                  const uint32_t* d_ext_shared_wht16_amax = nullptr,
                  bool sc_mxfp8_ready = false, bool shared_qmma_ready = false,
-                 const uint8_t* d_ext_shared_sf_swiz = nullptr);
+                 const uint8_t* d_ext_shared_sf_swiz = nullptr,
+                 const uint8_t* ext_shared_nv4_e2m1 = nullptr,
+                 const void* ext_shared_nv4_scales = nullptr,
+                 const float* ext_shared_nv4_gscale = nullptr);
     void run_moe_prefill_experts_on_stream(const ShortcutMoeWeights& w, int T, int moe_slot, cudaStream_t strm,
                                            bool* out_wrote_bf16 = nullptr);
 };

@@ -2461,7 +2461,8 @@ __global__ void __launch_bounds__(256, 1) moe_prefill_w2_col_omma_v9_s2_kernel(
     const uint32_t* __restrict__ d_tile_k128_mask,
     float* __restrict__ Y_f32,
     uint32_t N_lat,
-    uint32_t K_mid)
+    uint32_t K_mid,
+    bool w2_is_t128 = false)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     const uint32_t num_tiles = d_num_tiles[0];
@@ -2484,8 +2485,8 @@ __global__ void __launch_bounds__(256, 1) moe_prefill_w2_col_omma_v9_s2_kernel(
     const uint32_t gid      = lane >> 2;
     const uint32_t tid4     = lane & 3u;
     const uint32_t row_base = blockIdx.x * 256u;
-    const int32_t  x_w_byte = static_cast<int32_t>(row_base >> 1);
-    const uint32_t g_w_h0   = e * K_mid;
+    const int32_t  x_w_byte = w2_is_t128 ? 0 : static_cast<int32_t>(row_base >> 1);
+    const uint32_t g_w_h0   = w2_is_t128 ? ((e * gridDim.x + blockIdx.x) * K_mid) : (e * K_mid);
     const uint32_t n_k256   = K_mid >> 8;
     const uint32_t k_half   = K_mid >> 1;
     const uint32_t scale_j  = K_mid >> 5;
@@ -2821,7 +2822,7 @@ __global__ void __launch_bounds__(256, 1) moe_prefill_w2_col_omma_v9_s2_kernel(
     }
 #else
     (void)tmapW; (void)s2; (void)d_tiles; (void)d_num_tiles; (void)d_sorted_tok; (void)d_sorted_w;
-    (void)H_fp4; (void)SH_ue8m0; (void)d_tile_k128_mask; (void)Y_f32; (void)N_lat; (void)K_mid;
+    (void)H_fp4; (void)SH_ue8m0; (void)d_tile_k128_mask; (void)Y_f32; (void)N_lat; (void)K_mid; (void)w2_is_t128;
 #endif
 }
 
@@ -2837,29 +2838,33 @@ inline void launch_moe_prefill_w2_col_omma_v9_s2(
     const uint32_t* d_tile_k128_mask,
     float* d_Y_f32,
     int E, int N_lat, int K_mid, int max_tiles,
-    cudaStream_t stream = nullptr)
+    cudaStream_t stream = nullptr,
+    bool w2_is_t128 = false)
 {
     if (max_tiles <= 0 || N_lat <= 0 || K_mid <= 0) return;
+    const bool eff_t128 = w2_is_t128 && ((N_lat & 255) == 0);
+    const uint32_t n_d_tiles = static_cast<uint32_t>((N_lat + 255) / 256);
     CUtensorMap tmapW{};
     detail_prefill_v8::tma_encode_2d_u8(
         tmapW, d_w2_col,
-        static_cast<uint64_t>(N_lat >> 1),
-        static_cast<uint64_t>(E) * static_cast<uint64_t>(K_mid),
+        eff_t128 ? 128ull : static_cast<uint64_t>(N_lat >> 1),
+        eff_t128 ? (static_cast<uint64_t>(E) * static_cast<uint64_t>(n_d_tiles) * static_cast<uint64_t>(K_mid))
+                 : (static_cast<uint64_t>(E) * static_cast<uint64_t>(K_mid)),
         128u, 128u, CU_TENSOR_MAP_SWIZZLE_128B);
 
-    const dim3 grid((N_lat + 255) / 256, max_tiles);
+    const dim3 grid(n_d_tiles, max_tiles);
     if (d_sorted_w != nullptr) {
         detail_prefill_v8::configure_smem_once<moe_prefill_w2_col_omma_v9_s2_kernel<true>>(kV8MoeW2ColSmemBytes);
         moe_prefill_w2_col_omma_v9_s2_kernel<true><<<grid, 256, kV8MoeW2ColSmemBytes, stream>>>(
             tmapW, s2_view, d_tiles, d_num_tiles, d_sorted_tok, d_sorted_w,
             d_H_fp4, d_SH_ue8m0, d_tile_k128_mask, d_Y_f32,
-            static_cast<uint32_t>(N_lat), static_cast<uint32_t>(K_mid));
+            static_cast<uint32_t>(N_lat), static_cast<uint32_t>(K_mid), eff_t128);
     } else {
         detail_prefill_v8::configure_smem_once<moe_prefill_w2_col_omma_v9_s2_kernel<false>>(kV8MoeW2ColSmemBytes);
         moe_prefill_w2_col_omma_v9_s2_kernel<false><<<grid, 256, kV8MoeW2ColSmemBytes, stream>>>(
             tmapW, s2_view, d_tiles, d_num_tiles, d_sorted_tok, d_sorted_w,
             d_H_fp4, d_SH_ue8m0, d_tile_k128_mask, d_Y_f32,
-            static_cast<uint32_t>(N_lat), static_cast<uint32_t>(K_mid));
+            static_cast<uint32_t>(N_lat), static_cast<uint32_t>(K_mid), eff_t128);
     }
 }
 
@@ -5981,7 +5986,8 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_ws_v10_bm256_k
     const int32_t* __restrict__ d_exp_offsets,
     const uint32_t* __restrict__ d_tile_offsets,
     uint32_t E_total,
-    __nv_bfloat16* __restrict__ Y_bf16)               // Optional [T, N_lat] for 128-bit v4.bf16x2 atomic reduce
+    __nv_bfloat16* __restrict__ Y_bf16,               // Optional [T, N_lat] for 128-bit v4.bf16x2 atomic reduce
+    bool w2_is_t128 = false)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     const uint32_t eff_e_end    = min(e_end, E_total);
@@ -6010,7 +6016,7 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_ws_v10_bm256_k
     const uint32_t gid      = lane >> 2;
     const uint32_t tid4     = lane & 3u;
     const uint32_t row_base = blockIdx.x * 256u;
-    const int32_t  x_w_byte = static_cast<int32_t>(row_base >> 1);
+    const int32_t  x_w_byte = w2_is_t128 ? 0 : static_cast<int32_t>(row_base >> 1);
     const uint32_t n_k128   = K_mid >> 7;
     const uint32_t k_half   = K_mid >> 1;
     const uint32_t scale_j  = K_mid >> 5;
@@ -6088,7 +6094,7 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_ws_v10_bm256_k
         if (did_work) __syncthreads();
         did_work = true;
 
-        const uint32_t g_w_h0    = e * K_mid;
+        const uint32_t g_w_h0    = w2_is_t128 ? ((e * gridDim.x + blockIdx.x) * K_mid) : (e * K_mid);
         const uint64_t w_pol     = detail_prefill_v8::l2_tile_pol(evict_w_last);
         const uint32_t tok_start = meta.tok_start;
 
@@ -6488,7 +6494,7 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_ws_v10_bm256_k
     (void)tmapW; (void)s2_view; (void)s2_col_unpacked; (void)d_ws_tiles; (void)d_num_ws_tiles;
     (void)d_sorted_tok; (void)d_sorted_w; (void)H_fp4; (void)SH_ue8m0; (void)d_ws_k128_mask;
     (void)Y_f32; (void)N_lat; (void)K_mid; (void)e_begin; (void)e_end; (void)h_l2_resident;
-    (void)h_row_base; (void)d_exp_offsets; (void)d_tile_offsets; (void)E_total; (void)Y_bf16;
+    (void)h_row_base; (void)d_exp_offsets; (void)d_tile_offsets; (void)E_total; (void)Y_bf16; (void)w2_is_t128;
 #endif
 }
 
@@ -6512,18 +6518,22 @@ inline void launch_moe_prefill_w2_col_omma_ws_v10_bm256(
     int h_row_base = 0,
     const int32_t* d_exp_offsets = nullptr,
     const uint32_t* d_tile_offsets = nullptr,
-    __nv_bfloat16* d_Y_bf16 = nullptr)
+    __nv_bfloat16* d_Y_bf16 = nullptr,
+    bool w2_is_t128 = false)
 {
     if (max_ws_tiles <= 0 || N_lat <= 0 || K_mid <= 0) return;
     const int eff_e_beg = (e_begin > 0) ? e_begin : 0;
     const int eff_e_end = (e_end < E) ? e_end : E;
     if (eff_e_beg >= eff_e_end) return;
 
+    const bool eff_t128 = w2_is_t128 && ((N_lat & 255) == 0);
+    const uint32_t n_d_tiles = static_cast<uint32_t>((N_lat + 255) / 256);
     CUtensorMap tmapW{};
     detail_prefill_v8::tma_encode_2d_u8(
         tmapW, d_w2_col,
-        static_cast<uint64_t>(N_lat >> 1),
-        static_cast<uint64_t>(E) * static_cast<uint64_t>(K_mid),
+        eff_t128 ? 128ull : static_cast<uint64_t>(N_lat >> 1),
+        eff_t128 ? (static_cast<uint64_t>(E) * static_cast<uint64_t>(n_d_tiles) * static_cast<uint64_t>(K_mid))
+                 : (static_cast<uint64_t>(E) * static_cast<uint64_t>(K_mid)),
         128u, 128u, CU_TENSOR_MAP_SWIZZLE_128B);
 
     const bool use_s2   = (s2_view.base != nullptr);
@@ -6533,7 +6543,7 @@ inline void launch_moe_prefill_w2_col_omma_ws_v10_bm256(
     const int grid_y    = (d_tile_offsets != nullptr && wave_e < E)
                               ? std::min(max_ws_tiles, std::max(64, wave_e * 4))
                               : max_ws_tiles;
-    const dim3 grid((N_lat + 255) / 256, grid_y);
+    const dim3 grid(n_d_tiles, grid_y);
 
 #define CHONK_LAUNCH_W2_WS_V10_BM256(RW, S2)                                                          \
     do {                                                                                              \
@@ -6546,7 +6556,7 @@ inline void launch_moe_prefill_w2_col_omma_ws_v10_bm256(
                 static_cast<uint32_t>(N_lat), static_cast<uint32_t>(K_mid),                           \
                 static_cast<uint32_t>(eff_e_beg), static_cast<uint32_t>(eff_e_end),                   \
                 h_l2_resident, static_cast<uint32_t>(h_row_base > 0 ? h_row_base : 0),                \
-                d_exp_offsets, d_tile_offsets, static_cast<uint32_t>(E), d_Y_bf16);                   \
+                d_exp_offsets, d_tile_offsets, static_cast<uint32_t>(E), d_Y_bf16, eff_t128);         \
     } while (0)
 
     if (apply_rw) {
@@ -7361,7 +7371,8 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_v106_kernel(
     bool h_l2_resident,
     uint32_t h_row_base,
     uint32_t E_total,
-    __nv_bfloat16* __restrict__ Y_bf16)               // Optional [T, N_lat] for 128-bit v4.bf16x2 atomic reduce
+    __nv_bfloat16* __restrict__ Y_bf16,               // Optional [T, N_lat] for 128-bit v4.bf16x2 atomic reduce
+    bool w2_is_t128 = false)
 {
     static_assert(BM == 128 || BM == 256, "moe_prefill_w2_col_omma_v106_kernel: BM must be 128 or 256");
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -7391,11 +7402,11 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_v106_kernel(
     const uint32_t gid      = lane >> 2;
     const uint32_t tid4     = lane & 3u;
     const uint32_t row_base = blockIdx.x * 256u;
-    const int32_t  x_w_byte = static_cast<int32_t>(row_base >> 1);
+    const int32_t  x_w_byte = w2_is_t128 ? 0 : static_cast<int32_t>(row_base >> 1);
     const uint32_t n_k128   = K_mid >> 7;
     const uint32_t k_half   = K_mid >> 1;
     const uint32_t scale_j  = K_mid >> 5;
-    const uint32_t g_w_h0   = e * K_mid;
+    const uint32_t g_w_h0   = w2_is_t128 ? ((e * gridDim.x + blockIdx.x) * K_mid) : (e * K_mid);
 
     extern __shared__ __align__(1024) uint8_t dsm[];
     struct Sm {
@@ -7811,7 +7822,7 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_v106_kernel(
     (void)tmapW; (void)s2_view; (void)s2_col_unpacked; (void)d_exp_offsets; (void)d_tile_offsets;
     (void)d_sorted_tok; (void)d_sorted_w; (void)H_fp4; (void)SH_ue8m0; (void)d_ws_k128_mask;
     (void)Y_f32; (void)N_lat; (void)K_mid; (void)e_begin; (void)e_end; (void)h_l2_resident;
-    (void)h_row_base; (void)E_total; (void)Y_bf16;
+    (void)h_row_base; (void)E_total; (void)Y_bf16; (void)w2_is_t128;
 #endif
 }
 
@@ -7834,23 +7845,27 @@ inline void launch_moe_prefill_w2_col_omma_v106(
     bool h_l2_resident = true,
     int h_row_base = 0,
     __nv_bfloat16* d_Y_bf16 = nullptr,
-    int bm = 256)                       // 128 or 256 (must match WS_BM & W1 bm!)
+    int bm = 256,                       // 128 or 256 (must match WS_BM & W1 bm!)
+    bool w2_is_t128 = false)
 {
     if (d_exp_offsets == nullptr || N_lat <= 0 || K_mid < 128) return;
     const int eff_e_beg = (e_begin > 0) ? e_begin : 0;
     const int eff_e_end = (e_end < E) ? e_end : E;
     if (eff_e_beg >= eff_e_end) return;
 
+    const bool eff_t128 = w2_is_t128 && ((N_lat & 255) == 0);
+    const uint32_t n_d_tiles = static_cast<uint32_t>((N_lat + 255) / 256);
     CUtensorMap tmapW{};
     detail_prefill_v8::tma_encode_2d_u8(
         tmapW, d_w2_col,
-        static_cast<uint64_t>(N_lat >> 1),
-        static_cast<uint64_t>(E) * static_cast<uint64_t>(K_mid),
+        eff_t128 ? 128ull : static_cast<uint64_t>(N_lat >> 1),
+        eff_t128 ? (static_cast<uint64_t>(E) * static_cast<uint64_t>(n_d_tiles) * static_cast<uint64_t>(K_mid))
+                 : (static_cast<uint64_t>(E) * static_cast<uint64_t>(K_mid)),
         128u, 128u, CU_TENSOR_MAP_SWIZZLE_128B);
 
     const bool use_s2   = (s2_view.base != nullptr);
     const bool apply_rw = (d_sorted_w != nullptr);
-    const dim3 grid((N_lat + 255) / 256, eff_e_end - eff_e_beg);
+    const dim3 grid(n_d_tiles, eff_e_end - eff_e_beg);
 
 #define CHONK_LAUNCH_W2_V106(RW, S2, BM_VAL)                                                            \
     do {                                                                                                \
@@ -7863,7 +7878,7 @@ inline void launch_moe_prefill_w2_col_omma_v106(
                 static_cast<uint32_t>(N_lat), static_cast<uint32_t>(K_mid),                             \
                 static_cast<uint32_t>(eff_e_beg), static_cast<uint32_t>(eff_e_end),                     \
                 h_l2_resident, static_cast<uint32_t>(h_row_base > 0 ? h_row_base : 0),                  \
-                static_cast<uint32_t>(E), d_Y_bf16);                                                    \
+                static_cast<uint32_t>(E), d_Y_bf16, eff_t128);                                          \
     } while (0)
 
 #define CHONK_DISPATCH_W2_V106_BM(BM_VAL)                            \
@@ -9101,7 +9116,8 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bn256_v107_ker
     const int32_t* __restrict__ d_exp_offsets,
     const uint32_t* __restrict__ d_tile_offsets,
     uint32_t E_total,
-    __nv_bfloat16* __restrict__ Y_bf16)               // Optional [T, N_lat] for 128-bit v4.bf16x2 atomic reduce
+    __nv_bfloat16* __restrict__ Y_bf16,               // Optional [T, N_lat] for 128-bit v4.bf16x2 atomic reduce
+    bool w2_is_t128 = false)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     const uint32_t eff_e_end    = min(e_end, E_total);
@@ -9129,7 +9145,7 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bn256_v107_ker
     const uint32_t gid      = lane >> 2;
     const uint32_t tid4     = lane & 3u;
     const uint32_t row_base = blockIdx.x * 256u;
-    const int32_t  x_w_byte = static_cast<int32_t>(row_base >> 1);
+    const int32_t  x_w_byte = w2_is_t128 ? 0 : static_cast<int32_t>(row_base >> 1);
     const uint32_t n_k128   = K_mid >> 7;
     const uint32_t k_half   = K_mid >> 1;
     const uint32_t scale_j  = K_mid >> 5;
@@ -9207,7 +9223,7 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bn256_v107_ker
         if (did_work) __syncthreads();
         did_work = true;
 
-        const uint32_t g_w_h0    = e * K_mid;
+        const uint32_t g_w_h0    = w2_is_t128 ? ((e * gridDim.x + blockIdx.x) * K_mid) : (e * K_mid);
         const uint64_t w_pol     = detail_prefill_v8::l2_tile_pol(evict_w_last);
         const uint32_t tok_start = meta.tok_start;
 
@@ -9654,7 +9670,7 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bn256_v107_ker
     (void)tmapW; (void)tmapH; (void)s2_view; (void)s2_col_unpacked; (void)d_ws_tiles; (void)d_num_ws_tiles;
     (void)d_sorted_tok; (void)d_sorted_w; (void)H_fp4; (void)SH_ue8m0; (void)d_ws_k128_mask;
     (void)Y_f32; (void)N_lat; (void)K_mid; (void)e_begin; (void)e_end; (void)h_l2_resident;
-    (void)h_row_base; (void)d_exp_offsets; (void)d_tile_offsets; (void)E_total; (void)Y_bf16;
+    (void)h_row_base; (void)d_exp_offsets; (void)d_tile_offsets; (void)E_total; (void)Y_bf16; (void)w2_is_t128;
 #endif
 }
 
@@ -9696,7 +9712,8 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_16w_v107_kerne
     const int32_t* __restrict__ d_exp_offsets,
     const uint32_t* __restrict__ d_tile_offsets,
     uint32_t E_total,
-    __nv_bfloat16* __restrict__ Y_bf16)               // Optional [T, N_lat] for 128-bit v4.bf16x2 atomic reduce
+    __nv_bfloat16* __restrict__ Y_bf16,               // Optional [T, N_lat] for 128-bit v4.bf16x2 atomic reduce
+    bool w2_is_t128 = false)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     const uint32_t eff_e_end    = min(e_end, E_total);
@@ -9730,7 +9747,7 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_16w_v107_kerne
     const uint32_t gid      = lane >> 2;
     const uint32_t tid4     = lane & 3u;
     const uint32_t row_base = blockIdx.x * 256u;
-    const int32_t  x_w_byte = static_cast<int32_t>(row_base >> 1);
+    const int32_t  x_w_byte = w2_is_t128 ? 0 : static_cast<int32_t>(row_base >> 1);
     const uint32_t n_k128   = K_mid >> 7;
     const uint32_t scale_j  = K_mid >> 5;
 
@@ -9814,7 +9831,7 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_16w_v107_kerne
         if (did_work) __syncthreads();
         did_work = true;
 
-        const uint32_t g_w_h0    = e * K_mid;
+        const uint32_t g_w_h0    = w2_is_t128 ? ((e * gridDim.x + blockIdx.x) * K_mid) : (e * K_mid);
         const uint64_t w_pol     = detail_prefill_v8::l2_tile_pol(evict_w_last);
         const uint32_t tok_start = meta.tok_start;
 
@@ -10288,7 +10305,7 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_16w_v107_kerne
     (void)tmapW; (void)tmapH; (void)s2_view; (void)s2_col_unpacked; (void)d_ws_tiles; (void)d_num_ws_tiles;
     (void)d_sorted_tok; (void)d_sorted_w; (void)SH_ue8m0; (void)d_ws_k128_mask;
     (void)Y_f32; (void)N_lat; (void)K_mid; (void)e_begin; (void)e_end; (void)h_l2_resident;
-    (void)h_row_base; (void)d_exp_offsets; (void)d_tile_offsets; (void)E_total; (void)Y_bf16;
+    (void)h_row_base; (void)d_exp_offsets; (void)d_tile_offsets; (void)E_total; (void)Y_bf16; (void)w2_is_t128;
 #endif
 }
 
@@ -10313,7 +10330,8 @@ inline void launch_moe_prefill_w2_col_omma_bn256_v107(
     const int32_t* d_exp_offsets = nullptr,
     const uint32_t* d_tile_offsets = nullptr,
     __nv_bfloat16* d_Y_bf16 = nullptr,
-    int H_rows = 0)                      // Total allocated rows in d_H_fp4 (e.g. T * top_k) to enable Dual-TMA H_fp4!
+    int H_rows = 0,                      // Total allocated rows in d_H_fp4 (e.g. T * top_k) to enable Dual-TMA H_fp4!
+    bool w2_is_t128 = false)             // True when d_w2_col is native [E, N_lat/256, K_mid, 128B] w2_col_t128 layout!
 {
     if (max_ws_tiles <= 0 || N_lat <= 0 || K_mid <= 0) return;
     const int eff_e_beg = (e_begin > 0) ? e_begin : 0;
@@ -10325,11 +10343,14 @@ inline void launch_moe_prefill_w2_col_omma_bn256_v107(
         return e ? std::atoi(e) : 0;
     }();
 
+    const bool eff_t128 = w2_is_t128 && ((N_lat & 255) == 0);
+    const uint32_t n_d_tiles = static_cast<uint32_t>((N_lat + 255) / 256);
     CUtensorMap tmapW{}, tmapH{};
     detail_prefill_v8::tma_encode_2d_u8(
         tmapW, d_w2_col,
-        static_cast<uint64_t>(N_lat >> 1),
-        static_cast<uint64_t>(E) * static_cast<uint64_t>(K_mid),
+        eff_t128 ? 128ull : static_cast<uint64_t>(N_lat >> 1),
+        eff_t128 ? (static_cast<uint64_t>(E) * static_cast<uint64_t>(n_d_tiles) * static_cast<uint64_t>(K_mid))
+                 : (static_cast<uint64_t>(E) * static_cast<uint64_t>(K_mid)),
         128u, 128u, CU_TENSOR_MAP_SWIZZLE_128B);
 
     const bool use_tma_h = (H_rows > 0) &&
@@ -10348,7 +10369,7 @@ inline void launch_moe_prefill_w2_col_omma_bn256_v107(
         const int grid_y = (d_tile_offsets != nullptr && wave_e < E)
                                ? std::min(max_ws_tiles, std::max(64, wave_e * 4))
                                : std::min(max_ws_tiles, 80);
-        const dim3 grid((N_lat + 255) / 256, grid_y);
+        const dim3 grid(n_d_tiles, grid_y);
 
 #define CHONK_LAUNCH_W2_16W_V107(RW, S2)                                                           \
     do {                                                                                           \
@@ -10361,7 +10382,7 @@ inline void launch_moe_prefill_w2_col_omma_bn256_v107(
                 static_cast<uint32_t>(N_lat), static_cast<uint32_t>(K_mid),                        \
                 static_cast<uint32_t>(eff_e_beg), static_cast<uint32_t>(eff_e_end),                \
                 h_l2_resident, static_cast<uint32_t>(h_row_base > 0 ? h_row_base : 0),             \
-                d_exp_offsets, d_tile_offsets, static_cast<uint32_t>(E), d_Y_bf16);                \
+                d_exp_offsets, d_tile_offsets, static_cast<uint32_t>(E), d_Y_bf16, eff_t128);      \
     } while (0)
 
         if (apply_rw) {
@@ -10378,7 +10399,7 @@ inline void launch_moe_prefill_w2_col_omma_bn256_v107(
     const int grid_y    = (d_tile_offsets != nullptr && wave_e < E)
                               ? std::min(max_ws_tiles, std::max(128, wave_e * 8))
                               : max_ws_tiles;
-    const dim3 grid((N_lat + 255) / 256, grid_y);
+    const dim3 grid(n_d_tiles, grid_y);
 
 #define CHONK_LAUNCH_W2_BN256_V107(RW, S2, TH)                                                          \
     do {                                                                                                \
@@ -10391,7 +10412,7 @@ inline void launch_moe_prefill_w2_col_omma_bn256_v107(
                 static_cast<uint32_t>(N_lat), static_cast<uint32_t>(K_mid),                             \
                 static_cast<uint32_t>(eff_e_beg), static_cast<uint32_t>(eff_e_end),                     \
                 h_l2_resident, static_cast<uint32_t>(h_row_base > 0 ? h_row_base : 0),                  \
-                d_exp_offsets, d_tile_offsets, static_cast<uint32_t>(E), d_Y_bf16);                     \
+                d_exp_offsets, d_tile_offsets, static_cast<uint32_t>(E), d_Y_bf16, eff_t128);           \
     } while (0)
 
 #define CHONK_DISPATCH_W2_BN256_V107_TH(TH)                               \

@@ -2189,6 +2189,22 @@ __device__ __forceinline__ uint32_t qkvz_col_v(uint32_t vu, uint32_t h) {
     return 12288u + h * 192u + vu * 64u;
 }
 
+// V11 Split-2 qkvz addressing:
+//   When qkvz_hi == nullptr: contiguous [T, qkvz_stride] buffer (stride 18432 or 18560).
+//   When qkvz_hi != nullptr: split-2 [T, 9216] lo ([0..9216): Q + K[h=0..15]) and
+//                            [T, 9216] hi ([9216..18432): K[h=16..23] + V[0..23] + Z[0..23])!
+__device__ __forceinline__ const __nv_bfloat16* qkvz_row_ptr(
+    const __nv_bfloat16* qkvz_lo,
+    const __nv_bfloat16* qkvz_hi,
+    uint32_t row,
+    uint32_t qkvz_stride,
+    uint32_t col) {
+    if (qkvz_hi != nullptr && col >= 9216u) {
+        return qkvz_hi + static_cast<uint64_t>(row) * qkvz_stride + (col - 9216u);
+    }
+    return qkvz_lo + static_cast<uint64_t>(row) * qkvz_stride + col;
+}
+
 __device__ __forceinline__ void dev_gdp_wy_prep_v8(
     uint32_t bx,
     const __nv_bfloat16* __restrict__ qkvz,
@@ -2217,7 +2233,8 @@ __device__ __forceinline__ void dev_gdp_wy_prep_v8(
     const uint32_t* __restrict__ d_done,
     uint32_t c_stride,
     uint32_t ring_mask,
-    __nv_bfloat16* __restrict__  d_Zgate = nullptr)
+    __nv_bfloat16* __restrict__  d_Zgate = nullptr,
+    const __nv_bfloat16* __restrict__ qkvz_hi = nullptr)
 {
     using namespace detail_v8;
     extern __shared__ __align__(16) uint8_t smem_raw[];
@@ -2247,7 +2264,7 @@ __device__ __forceinline__ void dev_gdp_wy_prep_v8(
         for (uint32_t s = 0u; s < 4u; ++s) {
             const uint32_t pcol = qkvz_col_kq(s, h) + cp_c8 * 8u;
             cp_async_cg_16_hint(&sm.b0.bf16_kq[s][cp_r][cp_c8 * 8u],
-                                cp_v ? (qkvz + static_cast<uint64_t>(t0_arg + cp_r) * qkvz_stride + pcol) : qkvz,
+                                cp_v ? qkvz_row_ptr(qkvz, qkvz_hi, t0_arg + cp_r, qkvz_stride, pcol) : qkvz,
                                 cp_v ? 16 : 0, cp_pol);
         }
         cp_async_commit();
@@ -2258,14 +2275,14 @@ __device__ __forceinline__ void dev_gdp_wy_prep_v8(
         const uint32_t vc8 = tid & 7u;
         const bool     vv  = (vr < v_arg);
         cp_async_cg_16_hint(&sm.b2.s2_early.bf16_v[vu][vr][vc8 * 8u],
-                            vv ? (qkvz + static_cast<uint64_t>(t0_arg + vr) * qkvz_stride + qkvz_col_v(vu, h) + vc8 * 8u) : qkvz,
+                            vv ? qkvz_row_ptr(qkvz, qkvz_hi, t0_arg + vr, qkvz_stride, qkvz_col_v(vu, h) + vc8 * 8u) : qkvz,
                             vv ? 16 : 0, (vr >= 13u) ? l2_el : l2_ef);
         if (tid < 128u) {
             const uint32_t vr2  = tid >> 3;
             const uint32_t vc82 = tid & 7u;
             const bool     vv2  = (vr2 < v_arg);
             cp_async_cg_16_hint(&sm.b2.s2_early.bf16_v[2u][vr2][vc82 * 8u],
-                                vv2 ? (qkvz + static_cast<uint64_t>(t0_arg + vr2) * qkvz_stride + qkvz_col_v(2u, h) + vc82 * 8u) : qkvz,
+                                vv2 ? qkvz_row_ptr(qkvz, qkvz_hi, t0_arg + vr2, qkvz_stride, qkvz_col_v(2u, h) + vc82 * 8u) : qkvz,
                                 vv2 ? 16 : 0, (vr2 >= 13u) ? l2_el : l2_ef);
         }
         cp_async_commit();
@@ -2368,9 +2385,9 @@ __device__ __forceinline__ void dev_gdp_wy_prep_v8(
                 }
             } else {
                 const uint32_t p0 = qkvz_col_kq(uq, h) + k0;
-                kh_u0 = ld_na_u2_hint(qkvz + static_cast<uint64_t>(t0 - 3u) * qkvz_stride + p0, l2_ef);
-                kh_u1 = ld_na_u2_hint(qkvz + static_cast<uint64_t>(t0 - 2u) * qkvz_stride + p0, l2_ef);
-                kh_u2 = ld_na_u2_hint(qkvz + static_cast<uint64_t>(t0 - 1u) * qkvz_stride + p0, l2_ef);
+                kh_u0 = ld_na_u2_hint(qkvz_row_ptr(qkvz, qkvz_hi, t0 - 3u, qkvz_stride, p0), l2_ef);
+                kh_u1 = ld_na_u2_hint(qkvz_row_ptr(qkvz, qkvz_hi, t0 - 2u, qkvz_stride, p0), l2_ef);
+                kh_u2 = ld_na_u2_hint(qkvz_row_ptr(qkvz, qkvz_hi, t0 - 1u, qkvz_stride, p0), l2_ef);
             }
         }
         uint32_t vh01 = 0u, vh2 = 0u;
@@ -2386,9 +2403,9 @@ __device__ __forceinline__ void dev_gdp_wy_prep_v8(
                 vh2  = static_cast<uint32_t>(b2);
             } else {
                 const uint32_t vp = qkvz_col_v(vu, h) + vc;
-                const uint16_t b0 = ld_na_u16_hint(qkvz + static_cast<uint64_t>(t0 - 3u) * qkvz_stride + vp, l2_ef);
-                const uint16_t b1 = ld_na_u16_hint(qkvz + static_cast<uint64_t>(t0 - 2u) * qkvz_stride + vp, l2_ef);
-                const uint16_t b2 = ld_na_u16_hint(qkvz + static_cast<uint64_t>(t0 - 1u) * qkvz_stride + vp, l2_ef);
+                const uint16_t b0 = ld_na_u16_hint(qkvz_row_ptr(qkvz, qkvz_hi, t0 - 3u, qkvz_stride, vp), l2_ef);
+                const uint16_t b1 = ld_na_u16_hint(qkvz_row_ptr(qkvz, qkvz_hi, t0 - 2u, qkvz_stride, vp), l2_ef);
+                const uint16_t b2 = ld_na_u16_hint(qkvz_row_ptr(qkvz, qkvz_hi, t0 - 1u, qkvz_stride, vp), l2_ef);
                 vh01 = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
                 vh2  = static_cast<uint32_t>(b2);
             }
@@ -2477,7 +2494,7 @@ __device__ __forceinline__ void dev_gdp_wy_prep_v8(
             const uint32_t gc8 = tid & 7u;  // 0..7 (0..3 -> v_tile 0, 4..7 -> v_tile 1)
             if (gr < valid) {
                 zg_v = ld_na_u4_hint(
-                    qkvz + static_cast<uint64_t>(t0 + gr) * qkvz_stride + 16896u + static_cast<uint64_t>(h) * DV + gc8 * 8u,
+                    qkvz_row_ptr(qkvz, qkvz_hi, t0 + gr, qkvz_stride, 16896u + h * DV + gc8 * 8u),
                     l2_ef);
             }
         }
@@ -3048,7 +3065,8 @@ __device__ __forceinline__ void dev_gdp_wy_rec_v8(
     uint32_t* __restrict__       y_sf_T_out = nullptr,
     uint32_t                     y_sf_T_stride = 0u,
     const __nv_bfloat16* __restrict__ d_Zgate = nullptr,
-    bool                         y_sf_swiz = false)
+    bool                         y_sf_swiz = false,
+    const __nv_bfloat16* __restrict__ qkvz_hi = nullptr)
 {
     using namespace detail_v8;
     extern __shared__ __align__(16) uint8_t smem_raw[];
@@ -3288,7 +3306,7 @@ __device__ __forceinline__ void dev_gdp_wy_rec_v8(
             } else {
                 const bool gv = (gr < valid);
                 cp_async_cg_16_hint(&sm.gate_buf[gr][gc8 * 8u],
-                                    gv ? (qkvz + static_cast<uint64_t>(t0 + gr) * qkvz_stride + 16896u + static_cast<uint64_t>(h) * DV + v0 + gc8 * 8u) : qkvz,
+                                    gv ? qkvz_row_ptr(qkvz, qkvz_hi, t0 + gr, qkvz_stride, 16896u + h * DV + v0 + gc8 * 8u) : qkvz,
                                     gv ? 16 : 0, l2_ef);
             }
         }
@@ -3621,14 +3639,15 @@ __global__ void __launch_bounds__(256, 2) k_gdp_wy_prep_v8(
     uint32_t chunks_per_cta,
     uint32_t qkvz_stride,
     uint32_t ab_stride,
-    uint32_t pdl_mode)
+    uint32_t pdl_mode,
+    const __nv_bfloat16* __restrict__ qkvz_hi = nullptr)
 {
     pdl_wait_if(pdl_mode);
     dev_gdp_wy_prep_v8(blockIdx.x, qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias,
                        conv_q_in, conv_k_in, conv_v_in,
                        d_K, d_Q, d_W, d_U0, d_M_QK, d_G,
                        T, sub_t0, n_chunks_sub, chunks_per_cta, qkvz_stride, ab_stride,
-                       nullptr, nullptr, 1u, 0xffffffffu);
+                       nullptr, nullptr, 1u, 0xffffffffu, nullptr, qkvz_hi);
     pdl_launch_dependents_if(pdl_mode);
 }
 
@@ -3659,7 +3678,8 @@ __global__ void __launch_bounds__(256, 2) k_gdp_wy_rec_v8(
     uint8_t* __restrict__ y_e4m3_out = nullptr,
     uint32_t* __restrict__ y_sf_T_out = nullptr,
     uint32_t y_sf_T_stride = 0u,
-    bool y_sf_swiz = false)
+    bool y_sf_swiz = false,
+    const __nv_bfloat16* __restrict__ qkvz_hi = nullptr)
 {
     pdl_wait_if(pdl_mode);
     dev_gdp_wy_rec_v8(blockIdx.x, d_K, d_Q, d_W, d_U0, d_M_QK, d_G,
@@ -3667,7 +3687,7 @@ __global__ void __launch_bounds__(256, 2) k_gdp_wy_rec_v8(
                       T, sub_t0, n_chunks_sub, prev_sub_t0, prev_sub_T, qkvz_stride, pdl_mode,
                       nullptr, nullptr, nullptr, nullptr, nullptr, 0xffffffffu,
                       snap_at_tok, d_S_snap_out, S_state_fp16, y_e4m3_out, y_sf_T_out, y_sf_T_stride,
-                      nullptr, y_sf_swiz);
+                      nullptr, y_sf_swiz, qkvz_hi);
 }
 
 // ============================================================================
@@ -3796,7 +3816,8 @@ __global__ void __launch_bounds__(512, 1) k_gdp_wy_48cta_16w_v107(
     uint8_t* __restrict__ y_e4m3_out,
     uint32_t* __restrict__ y_sf_T_out,
     uint32_t y_sf_T_stride,
-    bool y_sf_swiz)
+    bool y_sf_swiz,
+    const __nv_bfloat16* __restrict__ qkvz_hi = nullptr)
 {
     using namespace detail_v8;
     extern __shared__ __align__(16) uint8_t smem_raw[];
@@ -3885,7 +3906,7 @@ __global__ void __launch_bounds__(512, 1) k_gdp_wy_48cta_16w_v107(
         for (uint32_t s = 0u; s < 4u; ++s) {
             const uint32_t pcol = qkvz_col_kq(s, h) + cp_c8 * 8u;
             cp_async_cg_16_pure(&sm.prep.b0.bf16_kq[s][cp_r][cp_c8 * 8u],
-                                cp_v ? (qkvz + static_cast<uint64_t>(t0_arg + cp_r) * qkvz_stride + pcol) : qkvz,
+                                cp_v ? qkvz_row_ptr(qkvz, qkvz_hi, t0_arg + cp_r, qkvz_stride, pcol) : qkvz,
                                 cp_v ? 16 : 0);
         }
         cp_async_commit();
@@ -3897,7 +3918,7 @@ __global__ void __launch_bounds__(512, 1) k_gdp_wy_48cta_16w_v107(
             const uint32_t vc8 = tid & 3u;          // 0..3 -> 32 BF16 = V_TILE
             const bool     vv  = (vr < v_arg);
             cp_async_cg_16_pure(&sm.prep.b2.s2_early.bf16_v[vu][vr][vc8 * 8u],
-                                vv ? (qkvz + static_cast<uint64_t>(t0_arg + vr) * qkvz_stride + qkvz_col_v(vu, h) + v0 + vc8 * 8u) : qkvz,
+                                vv ? qkvz_row_ptr(qkvz, qkvz_hi, t0_arg + vr, qkvz_stride, qkvz_col_v(vu, h) + v0 + vc8 * 8u) : qkvz,
                                 vv ? 16 : 0);
         } else {
             const uint32_t zt  = tid - 192u;        // 0..63
@@ -3905,7 +3926,7 @@ __global__ void __launch_bounds__(512, 1) k_gdp_wy_48cta_16w_v107(
             const uint32_t zc8 = zt & 3u;           // 0..3 -> 32 BF16 = V_TILE
             const bool     zv  = (zr < v_arg);
             cp_async_cg_16_pure(&sm.prep.zgate[zr][zc8 * 8u],
-                                zv ? (qkvz + static_cast<uint64_t>(t0_arg + zr) * qkvz_stride + 16896u + static_cast<uint64_t>(h) * DV + v0 + zc8 * 8u) : qkvz,
+                                zv ? qkvz_row_ptr(qkvz, qkvz_hi, t0_arg + zr, qkvz_stride, 16896u + h * DV + v0 + zc8 * 8u) : qkvz,
                                 zv ? 16 : 0);
         }
         cp_async_commit();
@@ -5003,6 +5024,7 @@ static_assert(CLUSTER2_SMEM_BYTES <= 101376u, "CLUSTER2_SMEM_BYTES must fit 99 K
 
 struct GdpCluster2ParamsV11 {
     const __nv_bfloat16* qkvz;
+    const __nv_bfloat16* qkvz_hi;
     const __nv_bfloat16* ab;
     const __nv_bfloat16* q_conv_w;
     const __nv_bfloat16* k_conv_w;
@@ -5044,7 +5066,8 @@ __device__ __forceinline__ void dev_gdp_wy_cluster2_prep_v11(
     uint32_t total_chunks,
     uint32_t qkvz_stride,
     uint32_t ab_stride,
-    uint32_t pdl_mode)
+    uint32_t pdl_mode,
+    const __nv_bfloat16* __restrict__ qkvz_hi = nullptr)
 {
     using namespace detail_v8;
     extern __shared__ __align__(16) uint8_t smem_raw[];
@@ -5102,10 +5125,10 @@ __device__ __forceinline__ void dev_gdp_wy_cluster2_prep_v11(
         const uint32_t pcol0 = qkvz_col_kq(s_lo,      h) + cp_c8 * 8u;
         const uint32_t pcol1 = qkvz_col_kq(s_lo + 2u, h) + cp_c8 * 8u;
         cp_async_cg_16_pure(&sm.b0.bf16_kq[s_lo][cp_r][cp_c8 * 8u],
-                            cp_v ? (qkvz + static_cast<uint64_t>(t0_arg + cp_r) * qkvz_stride + pcol0) : qkvz,
+                            cp_v ? qkvz_row_ptr(qkvz, qkvz_hi, t0_arg + cp_r, qkvz_stride, pcol0) : qkvz,
                             cp_v ? 16 : 0);
         cp_async_cg_16_pure(&sm.b0.bf16_kq[s_lo + 2u][cp_r][cp_c8 * 8u],
-                            cp_v ? (qkvz + static_cast<uint64_t>(t0_arg + cp_r) * qkvz_stride + pcol1) : qkvz,
+                            cp_v ? qkvz_row_ptr(qkvz, qkvz_hi, t0_arg + cp_r, qkvz_stride, pcol1) : qkvz,
                             cp_v ? 16 : 0);
         cp_async_commit();
     };
@@ -5116,7 +5139,7 @@ __device__ __forceinline__ void dev_gdp_wy_cluster2_prep_v11(
             const uint32_t vc8 = tid & 7u;         // 0..7 -> full DV=64
             const bool     vv  = (vr < v_arg);
             cp_async_cg_16_pure(&sm.bf16_v[vu][vr][vc8 * 8u],
-                                vv ? (qkvz + static_cast<uint64_t>(t0_arg + vr) * qkvz_stride + qkvz_col_v(vu, h) + vc8 * 8u) : qkvz,
+                                vv ? qkvz_row_ptr(qkvz, qkvz_hi, t0_arg + vr, qkvz_stride, qkvz_col_v(vu, h) + vc8 * 8u) : qkvz,
                                 vv ? 16 : 0);
         } else {
             const uint32_t zt  = tid - 384u;       // 0..127
@@ -5124,7 +5147,7 @@ __device__ __forceinline__ void dev_gdp_wy_cluster2_prep_v11(
             const uint32_t zc8 = zt & 7u;          // 0..7 -> full DV=64
             const bool     zv  = (zr < v_arg);
             cp_async_cg_16_pure(&sm.zgate[zr][zc8 * 8u],
-                                zv ? (qkvz + static_cast<uint64_t>(t0_arg + zr) * qkvz_stride + 16896u + static_cast<uint64_t>(h) * DV + zc8 * 8u) : qkvz,
+                                zv ? qkvz_row_ptr(qkvz, qkvz_hi, t0_arg + zr, qkvz_stride, 16896u + h * DV + zc8 * 8u) : qkvz,
                                 zv ? 16 : 0);
         }
         cp_async_commit();
@@ -6245,7 +6268,7 @@ __global__ void __launch_bounds__(512, 1) k_gdp_wy_cluster2_v11(GdpCluster2Param
         dev_gdp_wy_cluster2_prep_v11(
             p.qkvz, p.ab, p.q_conv_w, p.k_conv_w, p.v_conv_w,
             p.A_log, p.dt_bias, p.conv_q_in, p.conv_k_in, p.conv_v_in,
-            p.T, p.total_chunks, p.qkvz_stride, p.ab_stride, p.pdl_mode);
+            p.T, p.total_chunks, p.qkvz_stride, p.ab_stride, p.pdl_mode, p.qkvz_hi);
     } else {
         dev_gdp_wy_cluster2_rec_v11(
             p.o_norm_w, p.S_state, p.y_out,
@@ -6283,7 +6306,8 @@ __global__ void __launch_bounds__(256, 2) k_gdp_wy_ring_96cta_v8(
     uint8_t* __restrict__ y_e4m3_out = nullptr,
     uint32_t* __restrict__ y_sf_T_out = nullptr,
     uint32_t y_sf_T_stride = 0u,
-    bool y_sf_swiz = false)
+    bool y_sf_swiz = false,
+    const __nv_bfloat16* __restrict__ qkvz_hi = nullptr)
 {
     uint32_t*      d_ready     = reinterpret_cast<uint32_t*>(d_ring_base + RING_OFF_READY);
     uint32_t*      d_done      = reinterpret_cast<uint32_t*>(d_ring_base + RING_OFF_DONE);
@@ -6306,7 +6330,7 @@ __global__ void __launch_bounds__(256, 2) k_gdp_wy_ring_96cta_v8(
             conv_q_in, conv_k_in, conv_v_in,
             d_K, d_Q, d_W, d_U0, d_M_QK, d_G,
             T, 0u, total_chunks, 1u, qkvz_stride, ab_stride,
-            d_ready, d_done, 2u, 3u, d_Zgate);
+            d_ready, d_done, 2u, 3u, d_Zgate, qkvz_hi);
         __syncthreads();
         pdl_launch_dependents_if(pdl_mode);
     } else {
@@ -6316,7 +6340,7 @@ __global__ void __launch_bounds__(256, 2) k_gdp_wy_ring_96cta_v8(
             T, 0u, total_chunks, 0u, 0u, qkvz_stride, pdl_mode,
             d_ready, d_done, d_ssq_ready, d_ssq_buf0, d_ssq_buf1, 3u,
             snap_at_tok, d_S_snap_out, S_state_fp16, y_e4m3_out, y_sf_T_out, y_sf_T_stride,
-            d_Zgate, y_sf_swiz);
+            d_Zgate, y_sf_swiz, qkvz_hi);
     }
 }
 
@@ -6349,7 +6373,8 @@ __global__ void __launch_bounds__(256) k_gdp_wy_finish_v8(
     uint8_t* __restrict__ y_e4m3_out = nullptr,
     uint32_t* __restrict__ y_sf_T_out = nullptr,
     uint32_t y_sf_T_stride = 0u,
-    bool y_sf_swiz = false)
+    bool y_sf_swiz = false,
+    const __nv_bfloat16* __restrict__ qkvz_hi = nullptr)
 {
     using namespace detail_v8;
     constexpr uint32_t V_dim = H_HEADS * DV; // 1536
@@ -6388,12 +6413,13 @@ __global__ void __launch_bounds__(256) k_gdp_wy_finish_v8(
                                     __nv_bfloat16* cv) {
                 #pragma unroll
                 for (uint32_t s = 0u; s < 3u; ++s) {
-                    const uint64_t row_off = static_cast<uint64_t>(end_tok - 3u + s) * qkvz_stride;
+                    const uint32_t tok_s = end_tok - 3u + s;
                     if (idx4 < 384u) {
                         if (cq != nullptr) {
                             const uint32_t h    = idx4 >> 4;
                             const uint32_t off4 = idx4 & 15u;
-                            const uint4 v = ld_coh_u4(reinterpret_cast<const uint4*>(qkvz + row_off + h * 128u) + off4);
+                            const uint4 v = ld_coh_u4(reinterpret_cast<const uint4*>(
+                                qkvz_row_ptr(qkvz, qkvz_hi, tok_s, qkvz_stride, h * 128u)) + off4);
                             reinterpret_cast<uint4*>(cq + (h * 3u + s) * 128u)[off4] = v;
                         }
                     } else if (idx4 < 1536u) {
@@ -6401,7 +6427,8 @@ __global__ void __launch_bounds__(256) k_gdp_wy_finish_v8(
                             const uint32_t k4   = idx4 - 384u;
                             const uint32_t h    = k4 / 48u;
                             const uint32_t off4 = k4 - h * 48u;
-                            const uint4 v = ld_coh_u4(reinterpret_cast<const uint4*>(qkvz + row_off + 3072u + h * 384u) + off4);
+                            const uint4 v = ld_coh_u4(reinterpret_cast<const uint4*>(
+                                qkvz_row_ptr(qkvz, qkvz_hi, tok_s, qkvz_stride, 3072u + h * 384u)) + off4);
                             reinterpret_cast<uint4*>(ck + (h * 3u + s) * 384u)[off4] = v;
                         }
                     } else {
@@ -6409,7 +6436,8 @@ __global__ void __launch_bounds__(256) k_gdp_wy_finish_v8(
                             const uint32_t v4   = idx4 - 1536u;
                             const uint32_t h    = v4 / 24u;
                             const uint32_t off4 = v4 - h * 24u;
-                            const uint4 v = ld_coh_u4(reinterpret_cast<const uint4*>(qkvz + row_off + 12288u + h * 192u) + off4);
+                            const uint4 v = ld_coh_u4(reinterpret_cast<const uint4*>(
+                                qkvz_row_ptr(qkvz, qkvz_hi, tok_s, qkvz_stride, 12288u + h * 192u)) + off4);
                             reinterpret_cast<uint4*>(cv + (h * 3u + s) * 192u)[off4] = v;
                         }
                     }
@@ -6666,6 +6694,7 @@ inline cudaError_t launch_gdp_prefill_cluster2_v11(
 
     GdpCluster2ParamsV11 params{};
     params.qkvz          = qkvz;
+    params.qkvz_hi       = nullptr;
     params.ab            = eff_ab;
     params.q_conv_w      = q_conv_w;
     params.k_conv_w      = k_conv_w;
@@ -6707,7 +6736,8 @@ inline cudaError_t launch_gdp_prefill_cluster2_v11(
         static_cast<uint32_t>(qkvz_stride), conv_blocks, pdl_mode,
         static_cast<uint32_t*>(nullptr), 0u, static_cast<const uint8_t*>(nullptr), size_t(0),
         u_snap_tok, d_conv_q_snap, d_conv_k_snap, d_conv_v_snap,
-        y_e4m3_out, y_sf_T_out, eff_y_sf_stride, y_sf_swiz);
+        y_e4m3_out, y_sf_T_out, eff_y_sf_stride, y_sf_swiz,
+        static_cast<const __nv_bfloat16*>(nullptr));
 }
 
 // Host launcher: 96-CTA 3.56 MiB L2-Ring WY GDP Prefill (exact Mistral 5 Nano math!).
@@ -6744,7 +6774,8 @@ inline cudaError_t launch_gdp_prefill_96cta_wy(
     uint8_t*             y_e4m3_out = nullptr,
     uint32_t*            y_sf_T_out = nullptr,
     int                  y_sf_T_stride = 0,
-    bool                 y_sf_swiz = false)
+    bool                 y_sf_swiz = false,
+    const __nv_bfloat16* qkvz_hi = nullptr)
 {
     using namespace detail_v8;
     using namespace detail_wy_v8;
@@ -6753,14 +6784,21 @@ inline cudaError_t launch_gdp_prefill_96cta_wy(
     const __nv_bfloat16* const eff_ab        = (ab != nullptr) ? ab : (qkvz + 18432);
     const int                  eff_ab_stride = (ab != nullptr) ? ab_stride : qkvz_stride;
     const bool direct_ext = (S_state_fp16 != nullptr) || (y_e4m3_out != nullptr);
+    if (qkvz_hi != nullptr &&
+        (ab == nullptr || T < 3 || (qkvz_stride & 7) != 0 ||
+         ((reinterpret_cast<uintptr_t>(qkvz) & 15u) != 0u) ||
+         ((reinterpret_cast<uintptr_t>(qkvz_hi) & 15u) != 0u))) {
+        return cudaErrorInvalidValue;
+    }
     const bool use_decode_fallback =
-        (T < 3) ||
-        (!direct_ext && T < static_cast<int>(CHUNK_T)) ||
-        (qkvz_stride & 7) != 0 ||
-        ((reinterpret_cast<uintptr_t>(qkvz) & 15u) != 0u) ||
-        ((reinterpret_cast<uintptr_t>(q_conv_w) & 15u) != 0u) ||
-        ((reinterpret_cast<uintptr_t>(k_conv_w) & 15u) != 0u) ||
-        ((reinterpret_cast<uintptr_t>(v_conv_w) & 15u) != 0u);
+        (qkvz_hi == nullptr) &&
+        ((T < 3) ||
+         (!direct_ext && T < static_cast<int>(CHUNK_T)) ||
+         (qkvz_stride & 7) != 0 ||
+         ((reinterpret_cast<uintptr_t>(qkvz) & 15u) != 0u) ||
+         ((reinterpret_cast<uintptr_t>(q_conv_w) & 15u) != 0u) ||
+         ((reinterpret_cast<uintptr_t>(k_conv_w) & 15u) != 0u) ||
+         ((reinterpret_cast<uintptr_t>(v_conv_w) & 15u) != 0u));
     if (use_decode_fallback) {
         return launch_gdp_decode_48cta_pingpong(
             qkvz, eff_ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
@@ -6776,6 +6814,7 @@ inline cudaError_t launch_gdp_prefill_96cta_wy(
     GdpWyRingScratchV8& scratch = get_wy_ring_scratch_v8();
     std::lock_guard<std::mutex> lk(scratch.mu);
     if (!scratch.ensure_attrs_locked(dev)) {
+        if (qkvz_hi != nullptr) return cudaErrorNotSupported;
         return launch_gdp_decode_48cta_pingpong(
             qkvz, eff_ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
             S_state, conv_q, conv_k, conv_v,
@@ -6797,6 +6836,7 @@ inline cudaError_t launch_gdp_prefill_96cta_wy(
     if (v11_pf_gdp_cluster2_enabled() && scratch.attr_c2 && scratch.occ_c2 >= 1 && num_sms >= 2) {
         GdpCluster2ParamsV11 params{};
         params.qkvz          = qkvz;
+        params.qkvz_hi       = qkvz_hi;
         params.ab            = eff_ab;
         params.q_conv_w      = q_conv_w;
         params.k_conv_w      = k_conv_w;
@@ -6838,7 +6878,7 @@ inline cudaError_t launch_gdp_prefill_96cta_wy(
             static_cast<uint32_t>(qkvz_stride), conv_blocks, pdl_mode,
             static_cast<uint32_t*>(nullptr), 0u, static_cast<const uint8_t*>(nullptr), size_t(0),
             u_snap_tok, d_conv_q_snap, d_conv_k_snap, d_conv_v_snap,
-            y_e4m3_out, y_sf_T_out, eff_y_sf_stride, y_sf_swiz);
+            y_e4m3_out, y_sf_T_out, eff_y_sf_stride, y_sf_swiz, qkvz_hi);
     }
 
     // V10.7 Fast Path (SPARK_V107_GDP_WY_FAST=1, default 0): 48-CTA Cluster-2 x 16-Warp Fused Warp-Specialized WY Prefill!
@@ -6853,7 +6893,7 @@ inline cudaError_t launch_gdp_prefill_96cta_wy(
             uT, total_chunks,
             static_cast<uint32_t>(qkvz_stride), static_cast<uint32_t>(eff_ab_stride),
             pdl_mode, u_snap_tok, eff_S_snap,
-            S_state_fp16, y_e4m3_out, y_sf_T_out, eff_y_sf_stride, y_sf_swiz);
+            S_state_fp16, y_e4m3_out, y_sf_T_out, eff_y_sf_stride, y_sf_swiz, qkvz_hi);
         if (err != cudaSuccess) return err;
 
         // Epilogue ONLY copies final 3-token conv_q/k/v state (+ optional snap + y_sf_T pad zeroing)
@@ -6868,7 +6908,7 @@ inline cudaError_t launch_gdp_prefill_96cta_wy(
             static_cast<uint32_t>(qkvz_stride), conv_blocks, pdl_mode,
             static_cast<uint32_t*>(nullptr), 0u, static_cast<const uint8_t*>(nullptr), size_t(0),
             u_snap_tok, d_conv_q_snap, d_conv_k_snap, d_conv_v_snap,
-            y_e4m3_out, y_sf_T_out, eff_y_sf_stride, y_sf_swiz);
+            y_e4m3_out, y_sf_T_out, eff_y_sf_stride, y_sf_swiz, qkvz_hi);
     }
 
     // Deadlock-free guarantee: ALL 96 CTAs (4 * 24) MUST be co-resident on the GPU!
@@ -6916,7 +6956,7 @@ inline cudaError_t launch_gdp_prefill_96cta_wy(
             uT, total_chunks,
             static_cast<uint32_t>(qkvz_stride), static_cast<uint32_t>(eff_ab_stride),
             pdl_mode, u_snap_tok, eff_S_snap,
-            S_state_fp16, y_e4m3_out, y_sf_T_out, eff_y_sf_stride, y_sf_swiz);
+            S_state_fp16, y_e4m3_out, y_sf_T_out, eff_y_sf_stride, y_sf_swiz, qkvz_hi);
         if (err != cudaSuccess) return err;
 
         last_sub_t0 = (total_chunks - 1u) * CHUNK_T;
@@ -6940,7 +6980,7 @@ inline cudaError_t launch_gdp_prefill_96cta_wy(
                 d_K, d_Q, d_W, d_U0, d_M_QK, d_G,
                 uT, sub_t0, n_chunks_sub, chunks_per_cta,
                 static_cast<uint32_t>(qkvz_stride), static_cast<uint32_t>(eff_ab_stride),
-                pdl_mode);
+                pdl_mode, qkvz_hi);
             if (err != cudaSuccess) return err;
 
             const float* d_ssq_prev = d_ssq[(sb ^ 1u) & 1u];
@@ -6953,7 +6993,7 @@ inline cudaError_t launch_gdp_prefill_96cta_wy(
                 uT, sub_t0, n_chunks_sub, prev_t0, prev_T,
                 static_cast<uint32_t>(qkvz_stride), pdl_mode,
                 u_snap_tok, eff_S_snap,
-                S_state_fp16, y_e4m3_out, y_sf_T_out, eff_y_sf_stride, y_sf_swiz);
+                S_state_fp16, y_e4m3_out, y_sf_T_out, eff_y_sf_stride, y_sf_swiz, qkvz_hi);
             if (err != cudaSuccess) return err;
 
             prev_t0 = sub_t0;
@@ -6977,7 +7017,7 @@ inline cudaError_t launch_gdp_prefill_96cta_wy(
         static_cast<uint32_t>(qkvz_stride), conv_blocks, pdl_mode,
         use_ring ? d_flags : nullptr, RING_N_FLAGS, slots_base, n_lines,
         u_snap_tok, d_conv_q_snap, d_conv_k_snap, d_conv_v_snap,
-        y_e4m3_out, y_sf_T_out, eff_y_sf_stride, y_sf_swiz);
+        y_e4m3_out, y_sf_T_out, eff_y_sf_stride, y_sf_swiz, qkvz_hi);
 }
 
 // ============================================================================

@@ -1807,6 +1807,7 @@ public:
         static constexpr struct { int M, N, K, ldc; } kLargeAndSpecialShapes[] = {
             {4096,  9216,  3072,  9216}, // 32x GDP wqkv_gate (contiguous 2-split, ldc=9216)
             {8192,  9216,  3072,  9216}, // 32x GDP wqkv_gate M=8192 (contiguous 2-split, ldc=9216)
+            {8192,  3072,  1536,  3072}, // 32x GDP wo M=8192 (V11 SPARK_V11_PF_GDP_WO_8K)
             {8192, 18432,  3072, 18432}, // 32x GDP wqkv_gate M=8192 (single-call N=18432)
             {8192,  6144,  3072, 18432}, // 32x GDP wqkv_gate M=8192 (strided 3-split fallback)
             {8192,    96,  3072,    96}, // 32x GDP w_decay_beta WHT16-NVFP4 reuse_x M=8192
@@ -2117,7 +2118,7 @@ public:
             X_e2m1, X_scales, Y_hi, M, N_half, K, N_half, stream);
     }
 
-    // V9 Single-Pass Fused WHT16-NVFP4 GEMM (ZERO intermediate d_x_wht_bf16_, optional external-amax bypass!)
+    // V9 Single-Pass Fused WHT16-NVFP4 GEMM (ZERO intermediate d_x_wht_bf16_, optional external-amax or pre-packed NVFP4 X!)
     cublasStatus_t gemm_nvfp4_wht16_fused_to_bf16(
         const Nvfp4PackedWeight& W,
         const __nv_bfloat16* X_bf16,
@@ -2129,9 +2130,18 @@ public:
         float fixed_amax = 256.0f,
         const uint32_t* d_external_bf16_amax_u32 = nullptr,
         float external_amax_mult = 4.0f,
-        bool allow_n_split = true) {
+        bool allow_n_split = true,
+        const uint8_t* ext_x_e2m1 = nullptr,
+        const __nv_fp8_e4m3* ext_x_scales = nullptr,
+        const float* ext_d_scale_x = nullptr) {
         const int eff_pad = (M_pad >= M_valid) ? M_pad : M_valid;
         if (!can_run(eff_pad, W.N, W.K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+        if (ext_x_e2m1 != nullptr && ext_x_scales != nullptr && ext_d_scale_x != nullptr) {
+            return matmul_nvfp4_to_bf16(
+                W.w_e2m1, reinterpret_cast<const __nv_fp8_e4m3*>(W.s_ue4m3), W.d_global_scale,
+                ext_x_e2m1, ext_x_scales, ext_d_scale_x,
+                Y_bf16, eff_pad, W.N, W.K, stream, allow_n_split);
+        }
         if (!reuse_x) {
             if (!ensure_x_cap(eff_pad, W.K)) return CUBLAS_STATUS_ALLOC_FAILED;
             pack_x_wht16_fused(
@@ -2144,8 +2154,8 @@ public:
     }
 
     // V10.6 Contiguous 2-Split Fused WHT16-NVFP4 GEMM for GDP `wqkv_gate` (`N=18432 -> 2x9216, ldc=9216`)!
-    // Packs X once into internal NVFP4 scratch (`M_pad` up to 8192 with ZERO reallocation) and writes
-    // two contiguous `[M_pad, N/2]` buffers `Y_lo` and `Y_hi` with `ldc = N/2` (eliminates strided epilogue stalls!).
+    // Packs X once into internal NVFP4 scratch (`M_pad` up to 8192 with ZERO reallocation) — or consumes
+    // external WideResid-emitted NVFP4 X directly — and writes two contiguous `[M_pad, N/2]` buffers `Y_lo`/`Y_hi`!
     cublasStatus_t gemm_nvfp4_wht16_split2_to_bf16(
         const Nvfp4PackedWeight& W,
         const __nv_bfloat16* X_bf16,
@@ -2157,12 +2167,22 @@ public:
         bool reuse_x = false,
         float fixed_amax = 256.0f,
         const uint32_t* d_external_bf16_amax_u32 = nullptr,
-        float external_amax_mult = 4.0f) {
+        float external_amax_mult = 4.0f,
+        const uint8_t* ext_x_e2m1 = nullptr,
+        const __nv_fp8_e4m3* ext_x_scales = nullptr,
+        const float* ext_d_scale_x = nullptr) {
         const int eff_pad = (M_pad >= M_valid) ? M_pad : M_valid;
         if (M_valid <= 0 || (W.N & 255) != 0 || W.N > kNvfp4MaxN) return CUBLAS_STATUS_NOT_SUPPORTED;
         const int N_half = W.N >> 1;
         if (!can_run(eff_pad, N_half, W.K)) return CUBLAS_STATUS_NOT_SUPPORTED;
-        if (!Y_lo || !Y_hi || (!reuse_x && !X_bf16)) return CUBLAS_STATUS_INVALID_VALUE;
+        const bool use_ext = (ext_x_e2m1 != nullptr && ext_x_scales != nullptr && ext_d_scale_x != nullptr);
+        if (!Y_lo || !Y_hi || (!use_ext && !reuse_x && !X_bf16)) return CUBLAS_STATUS_INVALID_VALUE;
+        if (use_ext) {
+            return matmul_nvfp4_split2_to_bf16(
+                W.w_e2m1, reinterpret_cast<const __nv_fp8_e4m3*>(W.s_ue4m3), W.d_global_scale,
+                ext_x_e2m1, ext_x_scales, ext_d_scale_x,
+                Y_lo, Y_hi, eff_pad, W.N, W.K, stream);
+        }
         if (!reuse_x) {
             if (!ensure_x_cap(eff_pad, W.K)) return CUBLAS_STATUS_ALLOC_FAILED;
             pack_x_wht16_fused(
