@@ -1909,7 +1909,7 @@ private:
     int32_t* d_batch_ext_draft_n_ = nullptr;    // [kMaxMtpBatchSlots] per-slot override count
     int32_t* d_batch_bias_tok_ = nullptr;      // [kMaxBatchSlots]
     float*   d_batch_bias_val_ = nullptr;      // [kMaxBatchSlots]
-    int32_t* d_img_positions_ = nullptr;       // [8192] temp device buffer for vision [IMG] positions
+    int32_t* d_img_positions_ = nullptr;       // [max_seq_len] temp device buffer for vision [IMG] positions
     __nv_bfloat16* d_batch_sync_h_in_ = nullptr; // [16 * 3072]
     cudaGraphExec_t g_batch_mtp3_[kMaxMtpBatchSlots + 1][4] = {};       // [B=1..32][k=1..3] greedy 1-Graph Fused MTP!
     int g_batch_mtp3_key_[kMaxMtpBatchSlots + 1][4] = {};

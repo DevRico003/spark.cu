@@ -4938,7 +4938,7 @@ void NemoChonkEngine::ensure_fixed_scratch() {
     alloc_t(d_batch_ext_draft_n_, kMaxMtpBatchSlots);
     alloc_t(d_batch_bias_tok_, kMaxBatchSlots);
     alloc_t(d_batch_bias_val_, kMaxBatchSlots);
-    alloc_t(d_img_positions_, 8192);
+    alloc_t(d_img_positions_, static_cast<size_t>(opts_.max_seq_len));
     alloc_t(d_batch_sync_h_in_, static_cast<size_t>(kMaxBatchSlots) * D);
     alloc_t(d_moe_pf_offsets_, 513);
     alloc_t(d_moe_pf_tile_offsets_, 513);
@@ -10715,7 +10715,7 @@ void NemoChonkEngine::prefill_slot(
 
     const bool has_vision = (img_embeds_opt != nullptr && img_positions_opt != nullptr && n_img_tokens > 0);
     if (has_vision) {
-        if (n_img_tokens > 8192) throw std::runtime_error("Too many vision [IMG] tokens (>8192)");
+        if (n_img_tokens > T || n_img_tokens > opts_.max_seq_len) throw std::runtime_error("Image positions exceed the prefill sequence");
         CHONK_CUDA_CHECK(cudaMemcpyAsync(
             d_img_positions_, img_positions_opt,
             static_cast<size_t>(n_img_tokens) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
