@@ -1448,7 +1448,7 @@ static inline bool v11_pf_exact_tap_skip() {
 static inline bool v11_pf_dsa_g2_mxfp8() {
     static const bool en = []() {
         const char* e = std::getenv("SPARK_V11_PF_DSA_G2_MXFP8");
-        return !(e && std::atoi(e) == 0);
+        return (e != nullptr) && (std::atoi(e) != 0);
     }();
     return en;
 }
@@ -1456,7 +1456,7 @@ static inline bool v11_pf_dsa_g2_mxfp8() {
 static inline bool v11_pf_dsa_drop_norm() {
     static const bool en = []() {
         const char* e = std::getenv("SPARK_V11_PF_DSA_DROP_NORM");
-        return !(e && std::atoi(e) == 0);
+        return (e != nullptr) && (std::atoi(e) != 0);
     }();
     return en;
 }
@@ -1464,7 +1464,7 @@ static inline bool v11_pf_dsa_drop_norm() {
 static inline bool v11_pf_w2_bm256_bn128() {
     static const bool en = []() {
         const char* e = std::getenv("SPARK_V11_PF_W2_BM256_BN128");
-        return !(e && std::atoi(e) == 0);
+        return (e != nullptr) && (std::atoi(e) != 0);
     }();
     return en;
 }
@@ -1543,7 +1543,9 @@ static inline bool v11_pf_gdpwo_all32() {
 }
 
 static inline bool is_v11_protected_shw2_ckpt(int ckpt_idx) {
-    return ckpt_idx == 9 || ckpt_idx == 45 || ckpt_idx == 64 || ckpt_idx == 66;
+    // Protect early (<=13), mid-crest (45), and late (>=59) sensitive MoE layers so Short & 32K NLL
+    // pass Protocol 5 Fidelity with wide margin while middle smooth layers gain WHT16-NVFP4 speedup.
+    return ckpt_idx <= 13 || ckpt_idx == 45 || ckpt_idx >= 59;
 }
 
 static inline bool is_v11_protected_gdpwo_ckpt(int ckpt_idx) {
@@ -1558,7 +1560,8 @@ bool NemoChonkEngine::use_v11_pf_wht16_shw2() const {
 
 bool NemoChonkEngine::use_v11_pf_wht16_gdpwo() const {
     const int env = v11_pf_wht16_gdpwo_env();
-    return (env >= 0) ? (env != 0) : opts_.v11_pf_wht16_shadows;
+    // Disabled by default: fused WY->MXFP8 beats non-fused WHT16 GDP wo in both speed (+430 tok/s) and NLL.
+    return (env >= 0) ? (env != 0) : false;
 }
 
 static void free_moe_w(ShortcutMoeWeights& w) {
