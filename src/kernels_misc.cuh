@@ -14,6 +14,8 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
+#include <cuda_fp4.h>
 
 #include <cstdint>
 #include <cmath>
@@ -2588,13 +2590,134 @@ __device__ __forceinline__ size_t mxfp8_sf_swiz_u32_offset(int row, uint32_t k12
     return (tile_idx << 9) + (r_mod32 << 4) + (r_div32 << 2);
 }
 
+// Native cuBLASLt VEC16_UE4M3 128x4 swizzled scale byte offset for 4 consecutive NVFP4 K-blocks
+// (k_blk = 4*k_tile + 0..3 -> 64 elements -> 4-byte aligned uint32_t slot!). Requires (D & 63) == 0.
+__device__ __forceinline__ size_t nvfp4_sf_swiz_u32_offset(int row, uint32_t k_tile, int D) {
+    const size_t k_blocks_padded = ((static_cast<size_t>(D >> 4) + 3ULL) & ~3ULL);
+    const size_t k_tiles  = k_blocks_padded >> 2;
+    const size_t tile_idx = (static_cast<size_t>(row) >> 7) * k_tiles + static_cast<size_t>(k_tile);
+    const size_t r_mod32  = static_cast<size_t>(row & 31);
+    const size_t r_div32  = static_cast<size_t>((row & 127) >> 5);
+    return (tile_idx << 9) + (r_mod32 << 4) + (r_div32 << 2);
+}
+
+// V11 Direct WideResid -> WHT16-NVFP4 emission (BIT-EXACT match to `fused_wht16_to_nvfp4_kernel`!).
+// Operates on 2 consecutive lanes (2 x 8 = 16 BF16 elements) -> orthonormal H_16 / 4 in registers ->
+// 1 coalesced uint32_t E2M1 store per lane (128B/warp) + 1 coalesced uint32_t 128x4 swizzled UE4M3
+// scale store per 8 lanes (64 elements). MUST be called warp-uniformly across all 32 lanes!
+__device__ __forceinline__ void emit_wht16_nv4_chunk_i8(
+    const uint32_t ow[4],
+    bool active,
+    bool stream_io,
+    int tid,
+    int i,
+    int t,
+    int D,
+    float nv4_scale_mult,
+    float nv4_enc_scale,
+    uint8_t* __restrict__ X_nv4_e2m1,
+    uint8_t* __restrict__ X_nv4_scales) {
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+    float v4 = 0.0f, v5 = 0.0f, v6 = 0.0f, v7 = 0.0f;
+    if (active) {
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ow[0]));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ow[1]));
+        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ow[2]));
+        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ow[3]));
+        v0 = f0.x; v1 = f0.y; v2 = f1.x; v3 = f1.y;
+        v4 = f2.x; v5 = f2.y; v6 = f3.x; v7 = f3.y;
+        // Stages 1..3 (8-point WHT in-thread, bit-exact match to fused_wht16_to_nvfp4_kernel)
+        wht_bfly(v0, v1); wht_bfly(v2, v3); wht_bfly(v4, v5); wht_bfly(v6, v7);
+        wht_bfly(v0, v2); wht_bfly(v1, v3); wht_bfly(v4, v6); wht_bfly(v5, v7);
+        wht_bfly(v0, v4); wht_bfly(v1, v5); wht_bfly(v2, v6); wht_bfly(v3, v7);
+    }
+    // Stage 4 (stride 8 across lane ^ 1) + 0.25f orthonormal scaling
+    const bool is_odd = ((tid & 1) != 0);
+    auto s4 = [is_odd](float v) -> float {
+        const float o = __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+        return (is_odd ? (o - v) : (v + o)) * 0.25f;
+    };
+    v0 = s4(v0); v1 = s4(v1); v2 = s4(v2); v3 = s4(v3);
+    v4 = s4(v4); v5 = s4(v5); v6 = s4(v6); v7 = s4(v7);
+
+    float peak = 0.0f;
+    if (active) {
+        peak = fmaxf(fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))),
+                     fmaxf(fmaxf(fabsf(v4), fabsf(v5)), fmaxf(fabsf(v6), fabsf(v7))));
+    }
+    peak = fmaxf(peak, __shfl_xor_sync(0xFFFFFFFFu, peak, 1));
+
+    const float raw_scale =
+        (active && peak > 0.0f && nv4_scale_mult > 0.0f)
+            ? fminf(peak * nv4_scale_mult, 448.0f)
+            : 0.0f;
+    const __nv_fp8_e4m3 scale_e4m3(raw_scale);
+
+    if (active) {
+        const float inv = (scale_e4m3.__x != 0u)
+                              ? (nv4_enc_scale / static_cast<float>(scale_e4m3))
+                              : 0.0f;
+        const uint32_t b0 = static_cast<uint32_t>(__nv_fp4x2_e2m1(make_float2(v0 * inv, v1 * inv)).__x);
+        const uint32_t b1 = static_cast<uint32_t>(__nv_fp4x2_e2m1(make_float2(v2 * inv, v3 * inv)).__x);
+        const uint32_t b2 = static_cast<uint32_t>(__nv_fp4x2_e2m1(make_float2(v4 * inv, v5 * inv)).__x);
+        const uint32_t b3 = static_cast<uint32_t>(__nv_fp4x2_e2m1(make_float2(v6 * inv, v7 * inv)).__x);
+        const uint32_t packed = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(
+            X_nv4_e2m1 + static_cast<size_t>(t) * static_cast<size_t>(D >> 1));
+        st_wr_u32_t(dst_u32 + i, packed, stream_io);
+    }
+
+    // Coalesce 4 consecutive UE4M3 block scales (8 lanes = 4 k_blks = 64 elements -> 1 uint32_t store)
+    const uint32_t s0  = active ? static_cast<uint32_t>(scale_e4m3.__x) : 0u;
+    const uint32_t s1  = __shfl_xor_sync(0xFFFFFFFFu, s0, 2);
+    const uint32_t s01 = s0 | (s1 << 8);
+    const uint32_t s23 = __shfl_xor_sync(0xFFFFFFFFu, s01, 4);
+    if (active && (tid & 7) == 0) {
+        const uint32_t k_tile = static_cast<uint32_t>(i) >> 3;
+        const size_t swiz_off = nvfp4_sf_swiz_u32_offset(t, k_tile, D);
+        st_wr_u32_t(X_nv4_scales + swiz_off, s01 | (s23 << 16), stream_io);
+    }
+}
+
+__device__ __forceinline__ void zero_nvfp4_pad_rows(
+    uint8_t* __restrict__ X_nv4_e2m1,
+    uint8_t* __restrict__ X_nv4_scales,
+    int D,
+    int T,
+    int T_stride,
+    int t,
+    int tid,
+    int block_threads,
+    bool stream_io = true) {
+    const int n_u4 = D >> 3;
+    if (T_stride > T) {
+        for (int p_t = T + t; p_t < T_stride; p_t += T) {
+            uint32_t* pe = reinterpret_cast<uint32_t*>(
+                X_nv4_e2m1 + static_cast<size_t>(p_t) * static_cast<size_t>(D >> 1));
+            for (int idx = tid; idx < n_u4; idx += block_threads) {
+                st_wr_u32_t(pe + idx, 0u, stream_io);
+            }
+        }
+    }
+    const int rows_pad128 = (T_stride + 127) & ~127;
+    if (rows_pad128 > T) {
+        const int k_tiles = static_cast<int>(((static_cast<size_t>(D >> 4) + 3ULL) & ~3ULL) >> 2);
+        for (int p_t = T + t; p_t < rows_pad128; p_t += T) {
+            for (int kt = tid; kt < k_tiles; kt += block_threads) {
+                const size_t swiz_off = nvfp4_sf_swiz_u32_offset(p_t, static_cast<uint32_t>(kt), D);
+                st_wr_u32_t(X_nv4_scales + swiz_off, 0u, stream_io);
+            }
+        }
+    }
+}
+
 // Emits RMSNorm output for 8 elements to optional BF16 Y_out, optional 0-ULP MXFP8
-// (X_e4m3 + transposed X_sf_T and/or native cuBLASLt 128x4 swizzled X_sf_swiz), and
-// optional 0-ULP WHT16 amax accumulation (exact match to `nvfp4_wht16_bf16_amax_kernel`).
+// (X_e4m3 + transposed X_sf_T and/or native cuBLASLt 128x4 swizzled X_sf_swiz),
+// optional 0-ULP WHT16 amax accumulation, and optional V11 direct WHT16-NVFP4 emission!
 // Uses streaming evict-first stores (st.global.cs) when stream_io (T >= 1024) to eliminate 201+ MB L2
 // write-allocate thrashing on GB10's 24 MiB L2!
-// MUST be called warp-uniformly across all 32 lanes when EMIT_SF_T || EMIT_SF_SWIZ || EMIT_WHT16_AMAX!
-template <bool EMIT_SF_T, bool EMIT_SF_SWIZ, bool EMIT_WHT16_AMAX>
+// MUST be called warp-uniformly across all 32 lanes when EMIT_SF_T || EMIT_SF_SWIZ || EMIT_WHT16_AMAX || EMIT_WHT16_NV4!
+template <bool EMIT_SF_T, bool EMIT_SF_SWIZ, bool EMIT_WHT16_AMAX, bool EMIT_WHT16_NV4 = false>
 __device__ __forceinline__ void emit_rmsnorm_chunk_i8(
     const uint32_t mf_bf16x2[4],
     float inv_rms,
@@ -2611,7 +2734,11 @@ __device__ __forceinline__ void emit_rmsnorm_chunk_i8(
     uint32_t* __restrict__ X_sf_T,
     uint8_t* __restrict__ X_sf_swiz,
     bool compute_wht16_amax,
-    float& wht16_amax_unscaled) {
+    float& wht16_amax_unscaled,
+    uint8_t* __restrict__ X_nv4_e2m1 = nullptr,
+    uint8_t* __restrict__ X_nv4_scales = nullptr,
+    float nv4_scale_mult = 0.0f,
+    float nv4_enc_scale = 0.0f) {
     constexpr bool EMIT_MXFP8 = (EMIT_SF_T || EMIT_SF_SWIZ);
     uint32_t ow[4] = {0u, 0u, 0u, 0u};
     float amax = 0.0f;
@@ -2642,6 +2769,13 @@ __device__ __forceinline__ void emit_rmsnorm_chunk_i8(
                 wht16_amax_unscaled,
                 wht16_amax_unscaled_chunk(ow, active, tid & 31));
         }
+    }
+    if constexpr (EMIT_WHT16_NV4) {
+        emit_wht16_nv4_chunk_i8(
+            ow, active, stream_io, tid, i, t, D,
+            nv4_scale_mult, nv4_enc_scale, X_nv4_e2m1, X_nv4_scales);
+    } else {
+        (void)X_nv4_e2m1; (void)X_nv4_scales; (void)nv4_scale_mult; (void)nv4_enc_scale;
     }
     if constexpr (EMIT_MXFP8) {
         // Block-32 amax across 4 consecutive threads (4 x 8 = 32 elements)
@@ -3055,8 +3189,8 @@ __global__ void __launch_bounds__(384, 4) wide_residual_init_i8_from_bf16_kernel
     }
 }
 
-// 5b.2: INT8-g32 Wide Residual Read + RMSNorm (+ optional fused MXFP8 X_sf_T/X_sf_swiz & WHT16 amax)
-template <int MAX_ITERS, bool EMIT_MXFP8, bool EMIT_WHT16_AMAX>
+// 5b.2: INT8-g32 Wide Residual Read + RMSNorm (+ optional fused MXFP8 X_sf_T/X_sf_swiz, WHT16 amax, or WHT16-NVFP4)
+template <int MAX_ITERS, bool EMIT_MXFP8, bool EMIT_WHT16_AMAX, bool EMIT_WHT16_NV4 = false>
 __global__ void __launch_bounds__(384, (MAX_ITERS == 1) ? 4 : 2) wide_residual_read_rmsnorm_i8_kernel(
     const int8_t* __restrict__ streams_i8,        // [T, 3, D]
     const __half* __restrict__ streams_sc,        // [T, 3, D/32]
@@ -3070,7 +3204,11 @@ __global__ void __launch_bounds__(384, (MAX_ITERS == 1) ? 4 : 2) wide_residual_r
     int D,
     float eps,
     int T,
-    int T_stride) {
+    int T_stride,
+    uint8_t* __restrict__ X_nv4_e2m1 = nullptr,
+    uint8_t* __restrict__ X_nv4_scales = nullptr,
+    float* __restrict__ d_nv4_gscale = nullptr,
+    float nv4_fixed_amax = 256.0f) {
 
     const int tid        = threadIdx.x;
     const int warp       = tid >> 5;
@@ -3079,6 +3217,15 @@ __global__ void __launch_bounds__(384, (MAX_ITERS == 1) ? 4 : 2) wide_residual_r
     const int n_g        = D >> 5;
     const bool stream_io = (T >= 1024);
     const uint64_t evict_pol = stream_io ? mxfp4_l2_evict_policy() : 0ull;
+    const float nv4_scale_mult = (nv4_fixed_amax > 0.0f) ? (448.0f / nv4_fixed_amax) : 0.0f;
+    const float nv4_enc_scale  = (nv4_fixed_amax > 0.0f) ? (2688.0f / nv4_fixed_amax) : 0.0f;
+    if constexpr (EMIT_WHT16_NV4) {
+        if (blockIdx.x == 0 && tid == 0 && d_nv4_gscale != nullptr) {
+            *d_nv4_gscale = (nv4_fixed_amax > 0.0f) ? (nv4_fixed_amax * (1.0f / 2688.0f)) : 1.0f;
+        }
+    } else {
+        (void)d_nv4_gscale; (void)nv4_scale_mult; (void)nv4_enc_scale;
+    }
 
     __shared__ float alpha[3];
     __shared__ float warp_sums[12];
@@ -3135,14 +3282,19 @@ __global__ void __launch_bounds__(384, (MAX_ITERS == 1) ? 4 : 2) wide_residual_r
 #pragma unroll
         for (int iter = 0; iter < MAX_ITERS; ++iter) {
             const int i = tid + iter * 384;
-            detail_wr_i8::emit_rmsnorm_chunk_i8<EMIT_MXFP8, EMIT_MXFP8, EMIT_WHT16_AMAX>(
+            detail_wr_i8::emit_rmsnorm_chunk_i8<EMIT_MXFP8, EMIT_MXFP8, EMIT_WHT16_AMAX, EMIT_WHT16_NV4>(
                 mf_bf16x2[iter], s, (i < n_u4), stream_io, tid, i, t, D, T_stride,
-                nw_u4, y_u4, q_u2, X_sf_T, X_sf_swiz, EMIT_WHT16_AMAX, cta_wht16_amax);
+                nw_u4, y_u4, q_u2, X_sf_T, X_sf_swiz, EMIT_WHT16_AMAX, cta_wht16_amax,
+                X_nv4_e2m1, X_nv4_scales, nv4_scale_mult, nv4_enc_scale);
         }
 
         if constexpr (EMIT_MXFP8) {
             detail_wr_i8::zero_mxfp8_pad_rows<true, true>(
                 X_e4m3, X_sf_T, X_sf_swiz, D, T, T_stride, t, tid, 384, stream_io);
+        }
+        if constexpr (EMIT_WHT16_NV4) {
+            detail_wr_i8::zero_nvfp4_pad_rows(
+                X_nv4_e2m1, X_nv4_scales, D, T, T_stride, t, tid, 384, stream_io);
         }
     }
 
@@ -3152,9 +3304,9 @@ __global__ void __launch_bounds__(384, (MAX_ITERS == 1) ? 4 : 2) wide_residual_r
     }
 }
 
-// 5b.3: Fused INT8-g32 Wide Residual Write + Next Read + RMSNorm (+ optional MXFP8 X_sf_T/X_sf_swiz, WHT16 amax & SM121 PDL)
+// 5b.3: Fused INT8-g32 Wide Residual Write + Next Read + RMSNorm (+ optional MXFP8 X_sf_T/X_sf_swiz, WHT16 amax, WHT16-NVFP4 & SM121 PDL)
 //   3 CTAs/SM @ MAX_ITERS==1 (36 warps/SM, 56 regs/thread -> guaranteed 0 local-memory spills + full 8-load MLP!)
-template <int MAX_ITERS, bool EMIT_MXFP8, bool EMIT_WHT16_AMAX>
+template <int MAX_ITERS, bool EMIT_MXFP8, bool EMIT_WHT16_AMAX, bool EMIT_WHT16_NV4 = false>
 __global__ void __launch_bounds__(384, (MAX_ITERS == 1) ? 3 : 2) wide_residual_write_and_read_rmsnorm_i8_kernel(
     int8_t* __restrict__ streams_i8,                   // [T, 3, D] in/out
     __half* __restrict__ streams_sc,                   // [T, 3, D/32] in/out
@@ -3174,7 +3326,11 @@ __global__ void __launch_bounds__(384, (MAX_ITERS == 1) ? 3 : 2) wide_residual_w
     float eps,
     int T,
     int T_stride,
-    uint32_t pdl_mode) {
+    uint32_t pdl_mode,
+    uint8_t* __restrict__ X_nv4_e2m1 = nullptr,
+    uint8_t* __restrict__ X_nv4_scales = nullptr,
+    float* __restrict__ d_nv4_gscale = nullptr,
+    float nv4_fixed_amax = 256.0f) {
 
     const int tid        = threadIdx.x;
     const int warp       = tid >> 5;
@@ -3183,6 +3339,15 @@ __global__ void __launch_bounds__(384, (MAX_ITERS == 1) ? 3 : 2) wide_residual_w
     const int n_g        = D >> 5;
     const bool stream_io = (T >= 1024);
     const uint64_t evict_pol = stream_io ? mxfp4_l2_evict_policy() : 0ull;
+    const float nv4_scale_mult = (nv4_fixed_amax > 0.0f) ? (448.0f / nv4_fixed_amax) : 0.0f;
+    const float nv4_enc_scale  = (nv4_fixed_amax > 0.0f) ? (2688.0f / nv4_fixed_amax) : 0.0f;
+    if constexpr (EMIT_WHT16_NV4) {
+        if (blockIdx.x == 0 && tid == 0 && d_nv4_gscale != nullptr) {
+            *d_nv4_gscale = (nv4_fixed_amax > 0.0f) ? (nv4_fixed_amax * (1.0f / 2688.0f)) : 1.0f;
+        }
+    } else {
+        (void)d_nv4_gscale; (void)nv4_scale_mult; (void)nv4_enc_scale;
+    }
 
     // Preload immutable logits BEFORE pdl_wait (overlaps with predecessor tail!)
     __shared__ float beta[3], gamma[3], alpha[3];
@@ -3252,14 +3417,19 @@ __global__ void __launch_bounds__(384, (MAX_ITERS == 1) ? 3 : 2) wide_residual_w
 #pragma unroll
         for (int iter = 0; iter < MAX_ITERS; ++iter) {
             const int i = tid + iter * 384;
-            detail_wr_i8::emit_rmsnorm_chunk_i8<EMIT_MXFP8, EMIT_MXFP8, EMIT_WHT16_AMAX>(
+            detail_wr_i8::emit_rmsnorm_chunk_i8<EMIT_MXFP8, EMIT_MXFP8, EMIT_WHT16_AMAX, EMIT_WHT16_NV4>(
                 mf_bf16x2[iter], s, (i < n_u4), stream_io, tid, i, t, D, T_stride,
-                nw_u4, y_u4, q_u2, X_sf_T, X_sf_swiz, EMIT_WHT16_AMAX, cta_wht16_amax);
+                nw_u4, y_u4, q_u2, X_sf_T, X_sf_swiz, EMIT_WHT16_AMAX, cta_wht16_amax,
+                X_nv4_e2m1, X_nv4_scales, nv4_scale_mult, nv4_enc_scale);
         }
 
         if constexpr (EMIT_MXFP8) {
             detail_wr_i8::zero_mxfp8_pad_rows<true, true>(
                 X_e4m3, X_sf_T, X_sf_swiz, D, T, T_stride, t, tid, 384, stream_io);
+        }
+        if constexpr (EMIT_WHT16_NV4) {
+            detail_wr_i8::zero_nvfp4_pad_rows(
+                X_nv4_e2m1, X_nv4_scales, D, T, T_stride, t, tid, 384, stream_io);
         }
     }
 
@@ -3270,11 +3440,11 @@ __global__ void __launch_bounds__(384, (MAX_ITERS == 1) ? 3 : 2) wide_residual_w
 }
 
 // 5b.4: Fused INT8-g32 Wide Residual Write + Next DUAL Read + RMSNorm
-//       (+ optional MXFP8 X_sf_T/X_sf_swiz on B and/or A, optional WHT16 amax on A and/or B, & SM121 PDL)
+//       (+ optional MXFP8 X_sf_T/X_sf_swiz on B and/or A, optional WHT16 amax on A and/or B, optional WHT16-NVFP4 on B, & SM121 PDL)
 //   3 CTAs/SM @ MAX_ITERS==1 (36 warps/SM, 56 regs/thread -> eliminates local-memory spills!),
 //   all 8 DRAM loads issued in parallel up front, single INT8 unpack shared across A & B,
 //   streaming st.global.cs on Y_a / Y_b / X_e4m3 / X_sf for T >= 1024!
-template <int MAX_ITERS, bool EMIT_MXFP8_ANY, bool EMIT_WHT16_AMAX_ANY>
+template <int MAX_ITERS, bool EMIT_MXFP8_ANY, bool EMIT_WHT16_AMAX_ANY, bool EMIT_WHT16_NV4_B = false>
 __global__ void __launch_bounds__(384, (MAX_ITERS == 1) ? 3 : 2) wide_residual_write_and_dual_read_rmsnorm_i8_kernel(
     int8_t* __restrict__ streams_i8,                   // [T, 3, D] in/out
     __half* __restrict__ streams_sc,                   // [T, 3, D/32] in/out
@@ -3300,7 +3470,11 @@ __global__ void __launch_bounds__(384, (MAX_ITERS == 1) ? 3 : 2) wide_residual_w
     float eps,
     int T,
     int T_stride,
-    uint32_t pdl_mode) {
+    uint32_t pdl_mode,
+    uint8_t* __restrict__ X_nv4_e2m1_b = nullptr,
+    uint8_t* __restrict__ X_nv4_scales_b = nullptr,
+    float* __restrict__ d_nv4_gscale_b = nullptr,
+    float nv4_fixed_amax_b = 256.0f) {
 
     const int tid        = threadIdx.x;
     const int warp       = tid >> 5;
@@ -3309,6 +3483,15 @@ __global__ void __launch_bounds__(384, (MAX_ITERS == 1) ? 3 : 2) wide_residual_w
     const int n_g        = D >> 5;
     const bool stream_io = (T >= 1024);
     const uint64_t evict_pol = stream_io ? mxfp4_l2_evict_policy() : 0ull;
+    const float nv4_scale_mult = (nv4_fixed_amax_b > 0.0f) ? (448.0f / nv4_fixed_amax_b) : 0.0f;
+    const float nv4_enc_scale  = (nv4_fixed_amax_b > 0.0f) ? (2688.0f / nv4_fixed_amax_b) : 0.0f;
+    if constexpr (EMIT_WHT16_NV4_B) {
+        if (blockIdx.x == 0 && tid == 0 && d_nv4_gscale_b != nullptr) {
+            *d_nv4_gscale_b = (nv4_fixed_amax_b > 0.0f) ? (nv4_fixed_amax_b * (1.0f / 2688.0f)) : 1.0f;
+        }
+    } else {
+        (void)d_nv4_gscale_b; (void)nv4_scale_mult; (void)nv4_enc_scale;
+    }
 
     // Preload immutable logits BEFORE pdl_wait (overlaps with predecessor tail!)
     __shared__ float beta[3], gamma[3], alpha_a[3], alpha_b[3];
@@ -3419,10 +3602,21 @@ __global__ void __launch_bounds__(384, (MAX_ITERS == 1) ? 3 : 2) wide_residual_w
                 }
             }
         }
-        if (Y_out_b != nullptr || (EMIT_MXFP8_ANY && X_e4m3_b != nullptr) || do_amax_b) {
+        if (Y_out_b != nullptr || (EMIT_MXFP8_ANY && X_e4m3_b != nullptr) || do_amax_b || EMIT_WHT16_NV4_B) {
             const uint4* nwb_u4 = reinterpret_cast<const uint4*>(norm_w_b);
             uint4* yb_u4 = Y_out_b ? reinterpret_cast<uint4*>(Y_out_b + row_off) : nullptr;
-            if constexpr (EMIT_MXFP8_ANY) {
+            if constexpr (EMIT_WHT16_NV4_B) {
+#pragma unroll
+                for (int iter = 0; iter < MAX_ITERS; ++iter) {
+                    const int i = tid + iter * 384;
+                    detail_wr_i8::emit_rmsnorm_chunk_i8<false, false, false, true>(
+                        mfb_bf16x2[iter], sb, (i < n_u4), stream_io, tid, i, t, D, T_stride,
+                        nwb_u4, yb_u4, nullptr, nullptr, nullptr, false, cta_amax_b,
+                        X_nv4_e2m1_b, X_nv4_scales_b, nv4_scale_mult, nv4_enc_scale);
+                }
+                detail_wr_i8::zero_nvfp4_pad_rows(
+                    X_nv4_e2m1_b, X_nv4_scales_b, D, T, T_stride, t, tid, 384, stream_io);
+            } else if constexpr (EMIT_MXFP8_ANY) {
                 if (X_e4m3_b != nullptr) {
                     uint2* qb_u2 = reinterpret_cast<uint2*>(X_e4m3_b + row_off);
 #pragma unroll
@@ -3453,6 +3647,9 @@ __global__ void __launch_bounds__(384, (MAX_ITERS == 1) ? 3 : 2) wide_residual_w
                 }
             }
         }
+        if constexpr (!EMIT_WHT16_NV4_B) {
+            (void)X_nv4_e2m1_b; (void)X_nv4_scales_b;
+        }
     }
 
     if constexpr (EMIT_WHT16_AMAX_ANY) {
@@ -3470,7 +3667,7 @@ __global__ void __launch_bounds__(384, (MAX_ITERS == 1) ? 3 : 2) wide_residual_w
 }
 
 // 5b.3b: V10.7 Fast Fused INT8-g32 Wide Residual Write + Next Read + RMSNorm (D <= 3072, D % 256 == 0, T >= 1024)
-template <bool EMIT_MXFP8, bool EMIT_WHT16_AMAX>
+template <bool EMIT_MXFP8, bool EMIT_WHT16_AMAX, bool EMIT_WHT16_NV4 = false>
 __global__ void __launch_bounds__(384, 3) wide_residual_write_and_read_rmsnorm_i8_v107_kernel(
     int8_t* __restrict__ streams_i8,                   // [T, 3, D] in/out
     __half* __restrict__ streams_sc,                   // [T, 3, D/32] in/out
@@ -3490,7 +3687,11 @@ __global__ void __launch_bounds__(384, 3) wide_residual_write_and_read_rmsnorm_i
     float eps,
     int T,
     int T_stride,
-    uint32_t pdl_mode) {
+    uint32_t pdl_mode,
+    uint8_t* __restrict__ X_nv4_e2m1 = nullptr,
+    uint8_t* __restrict__ X_nv4_scales = nullptr,
+    float* __restrict__ d_nv4_gscale = nullptr,
+    float nv4_fixed_amax = 256.0f) {
 
     const int tid    = threadIdx.x;
     const int warp   = tid >> 5;
@@ -3499,6 +3700,15 @@ __global__ void __launch_bounds__(384, 3) wide_residual_write_and_read_rmsnorm_i
     const int n_g    = D >> 5;
     const bool active = (tid < n_u4);
     const float inv_D = 1.0f / static_cast<float>(D);
+    const float nv4_scale_mult = (nv4_fixed_amax > 0.0f) ? (448.0f / nv4_fixed_amax) : 0.0f;
+    const float nv4_enc_scale  = (nv4_fixed_amax > 0.0f) ? (2688.0f / nv4_fixed_amax) : 0.0f;
+    if constexpr (EMIT_WHT16_NV4) {
+        if (blockIdx.x == 0 && tid == 0 && d_nv4_gscale != nullptr) {
+            *d_nv4_gscale = (nv4_fixed_amax > 0.0f) ? (nv4_fixed_amax * (1.0f / 2688.0f)) : 1.0f;
+        }
+    } else {
+        (void)d_nv4_gscale; (void)nv4_scale_mult; (void)nv4_enc_scale;
+    }
 
     __shared__ float beta[3], gamma[3], alpha[3];
     __shared__ float warp_sums[2][12];
@@ -3585,13 +3795,18 @@ __global__ void __launch_bounds__(384, 3) wide_residual_write_and_read_rmsnorm_i
             const bool stream_y = (t >= 1536);
             uint4* y_u4 = Y_out ? reinterpret_cast<uint4*>(Y_out + static_cast<size_t>(t) * static_cast<size_t>(D)) : nullptr;
             uint2* q_u2 = EMIT_MXFP8 ? reinterpret_cast<uint2*>(X_e4m3 + static_cast<size_t>(t) * static_cast<size_t>(D)) : nullptr;
-            detail_wr_i8::emit_rmsnorm_chunk_i8<EMIT_MXFP8, EMIT_MXFP8, EMIT_WHT16_AMAX>(
+            detail_wr_i8::emit_rmsnorm_chunk_i8<EMIT_MXFP8, EMIT_MXFP8, EMIT_WHT16_AMAX, EMIT_WHT16_NV4>(
                 mf_bf16x2, s, active, stream_y, tid, tid, t, D, T_stride,
-                nw_u4, y_u4, q_u2, X_sf_T, X_sf_swiz, EMIT_WHT16_AMAX, cta_wht16_amax);
+                nw_u4, y_u4, q_u2, X_sf_T, X_sf_swiz, EMIT_WHT16_AMAX, cta_wht16_amax,
+                X_nv4_e2m1, X_nv4_scales, nv4_scale_mult, nv4_enc_scale);
 
             if constexpr (EMIT_MXFP8) {
                 detail_wr_i8::zero_mxfp8_pad_rows<true, true>(
                     X_e4m3, X_sf_T, X_sf_swiz, D, T, T_stride, t, tid, 384, true);
+            }
+            if constexpr (EMIT_WHT16_NV4) {
+                detail_wr_i8::zero_nvfp4_pad_rows(
+                    X_nv4_e2m1, X_nv4_scales, D, T, T_stride, t, tid, 384, true);
             }
 
             if (!has_next) break;
@@ -3610,7 +3825,7 @@ __global__ void __launch_bounds__(384, 3) wide_residual_write_and_read_rmsnorm_i
 }
 
 // 5b.4b: V10.7 Fast Fused INT8-g32 Wide Residual Write + Next DUAL Read + RMSNorm (D <= 3072, D % 256 == 0, T >= 1024)
-template <bool EMIT_MXFP8_ANY, bool EMIT_WHT16_AMAX_ANY>
+template <bool EMIT_MXFP8_ANY, bool EMIT_WHT16_AMAX_ANY, bool EMIT_WHT16_NV4_B = false>
 __global__ void __launch_bounds__(384, 3) wide_residual_write_and_dual_read_rmsnorm_i8_v107_kernel(
     int8_t* __restrict__ streams_i8,                   // [T, 3, D] in/out
     __half* __restrict__ streams_sc,                   // [T, 3, D/32] in/out
@@ -3636,7 +3851,11 @@ __global__ void __launch_bounds__(384, 3) wide_residual_write_and_dual_read_rmsn
     float eps,
     int T,
     int T_stride,
-    uint32_t pdl_mode) {
+    uint32_t pdl_mode,
+    uint8_t* __restrict__ X_nv4_e2m1_b = nullptr,
+    uint8_t* __restrict__ X_nv4_scales_b = nullptr,
+    float* __restrict__ d_nv4_gscale_b = nullptr,
+    float nv4_fixed_amax_b = 256.0f) {
 
     const int tid    = threadIdx.x;
     const int warp   = tid >> 5;
@@ -3645,6 +3864,15 @@ __global__ void __launch_bounds__(384, 3) wide_residual_write_and_dual_read_rmsn
     const int n_g    = D >> 5;
     const bool active = (tid < n_u4);
     const float inv_D = 1.0f / static_cast<float>(D);
+    const float nv4_scale_mult = (nv4_fixed_amax_b > 0.0f) ? (448.0f / nv4_fixed_amax_b) : 0.0f;
+    const float nv4_enc_scale  = (nv4_fixed_amax_b > 0.0f) ? (2688.0f / nv4_fixed_amax_b) : 0.0f;
+    if constexpr (EMIT_WHT16_NV4_B) {
+        if (blockIdx.x == 0 && tid == 0 && d_nv4_gscale_b != nullptr) {
+            *d_nv4_gscale_b = (nv4_fixed_amax_b > 0.0f) ? (nv4_fixed_amax_b * (1.0f / 2688.0f)) : 1.0f;
+        }
+    } else {
+        (void)d_nv4_gscale_b; (void)nv4_scale_mult; (void)nv4_enc_scale;
+    }
 
     __shared__ float beta[3], gamma[3], alpha_a[3], alpha_b[3];
     __shared__ float ws_a[2][12], ws_b[2][12];
@@ -3763,9 +3991,16 @@ __global__ void __launch_bounds__(384, 3) wide_residual_write_and_dual_read_rmsn
                         nwa_u4, ya_u4, nullptr, nullptr, nullptr, do_amax_a, cta_amax_a);
                 }
             }
-            if (Y_out_b != nullptr || (EMIT_MXFP8_ANY && X_e4m3_b != nullptr) || do_amax_b) {
+            if (Y_out_b != nullptr || (EMIT_MXFP8_ANY && X_e4m3_b != nullptr) || do_amax_b || EMIT_WHT16_NV4_B) {
                 uint4* yb_u4 = Y_out_b ? reinterpret_cast<uint4*>(Y_out_b + row_off) : nullptr;
-                if constexpr (EMIT_MXFP8_ANY) {
+                if constexpr (EMIT_WHT16_NV4_B) {
+                    detail_wr_i8::emit_rmsnorm_chunk_i8<false, false, false, true>(
+                        mfb_bf16x2, sb, active, stream_y, tid, tid, t, D, T_stride,
+                        nwb_u4, yb_u4, nullptr, nullptr, nullptr, false, cta_amax_b,
+                        X_nv4_e2m1_b, X_nv4_scales_b, nv4_scale_mult, nv4_enc_scale);
+                    detail_wr_i8::zero_nvfp4_pad_rows(
+                        X_nv4_e2m1_b, X_nv4_scales_b, D, T, T_stride, t, tid, 384, true);
+                } else if constexpr (EMIT_MXFP8_ANY) {
                     if (X_e4m3_b != nullptr) {
                         uint2* qb_u2 = reinterpret_cast<uint2*>(X_e4m3_b + row_off);
                         detail_wr_i8::emit_rmsnorm_chunk_i8<true, true, EMIT_WHT16_AMAX_ANY>(
@@ -3783,6 +4018,9 @@ __global__ void __launch_bounds__(384, 3) wide_residual_write_and_dual_read_rmsn
                         mfb_bf16x2, sb, active, stream_y, tid, tid, t, D, T_stride,
                         nwb_u4, yb_u4, nullptr, nullptr, nullptr, do_amax_b, cta_amax_b);
                 }
+            }
+            if constexpr (!EMIT_WHT16_NV4_B) {
+                (void)X_nv4_e2m1_b; (void)X_nv4_scales_b;
             }
 
             if (!has_next) break;
@@ -3885,36 +4123,48 @@ inline void launch_wide_residual_read_rmsnorm_i8(
     uint32_t* X_sf_T_opt = nullptr,
     int T_stride = 0,
     uint8_t* X_sf_swiz_opt = nullptr,
-    uint32_t* d_amax_out = nullptr) {
+    uint32_t* d_amax_out = nullptr,
+    uint8_t* X_nv4_e2m1_opt = nullptr,
+    uint8_t* X_nv4_scales_opt = nullptr,
+    float* d_nv4_gscale_opt = nullptr,
+    float nv4_fixed_amax = 256.0f) {
     if (T <= 0 || D <= 0 || (D & 31) != 0) return;
     const unsigned int grid_x = detail_wr_i8::grid_x_for_rows(T);
-    const bool emit_sf_swiz   = (X_e4m3_opt != nullptr && X_sf_swiz_opt != nullptr && (D & 127) == 0);
-    const bool emit_mxfp8     = (X_e4m3_opt != nullptr && (X_sf_T_opt != nullptr || X_sf_swiz_opt != nullptr) && (D & 127) == 0);
-    const bool emit_amax      = (d_amax_out != nullptr);
-    const int min_stride      = emit_sf_swiz ? ((T + 15) & ~15) : T;
+    const bool emit_nv4       = (X_nv4_e2m1_opt != nullptr && X_nv4_scales_opt != nullptr && (D & 63) == 0);
+    const bool emit_sf_swiz   = !emit_nv4 && (X_e4m3_opt != nullptr && X_sf_swiz_opt != nullptr && (D & 127) == 0);
+    const bool emit_mxfp8     = !emit_nv4 && (X_e4m3_opt != nullptr && (X_sf_T_opt != nullptr || X_sf_swiz_opt != nullptr) && (D & 127) == 0);
+    const bool emit_amax      = !emit_nv4 && (d_amax_out != nullptr);
+    const int min_stride      = (emit_sf_swiz || emit_nv4) ? ((T + 15) & ~15) : T;
     const int eff_stride      = (T_stride >= T) ? T_stride : min_stride;
     if (emit_amax) {
         cudaMemsetAsync(d_amax_out, 0, sizeof(uint32_t), stream);
     }
     auto dispatch = [&](auto tag_iters) {
         constexpr int MI = decltype(tag_iters)::value;
-        auto launch_cfg = [&](auto tag_mxfp8, auto tag_amax) {
+        auto launch_cfg = [&](auto tag_mxfp8, auto tag_amax, auto tag_nv4) {
             constexpr bool EM = decltype(tag_mxfp8)::value;
             constexpr bool EA = decltype(tag_amax)::value;
-            wide_residual_read_rmsnorm_i8_kernel<MI, EM, EA><<<grid_x, 384, 0, stream>>>(
+            constexpr bool EN = decltype(tag_nv4)::value;
+            wide_residual_read_rmsnorm_i8_kernel<MI, EM, EA, EN><<<grid_x, 384, 0, stream>>>(
                 streams_i8, streams_sc, read_logit, norm_w, Y_out,
-                EM ? X_e4m3_opt    : static_cast<uint8_t*>(nullptr),
-                EM ? X_sf_T_opt    : static_cast<uint32_t*>(nullptr),
-                EM ? X_sf_swiz_opt : static_cast<uint8_t*>(nullptr),
-                EA ? d_amax_out    : static_cast<uint32_t*>(nullptr),
-                D, eps, T, eff_stride);
+                EM ? X_e4m3_opt       : static_cast<uint8_t*>(nullptr),
+                EM ? X_sf_T_opt       : static_cast<uint32_t*>(nullptr),
+                EM ? X_sf_swiz_opt    : static_cast<uint8_t*>(nullptr),
+                EA ? d_amax_out       : static_cast<uint32_t*>(nullptr),
+                D, eps, T, eff_stride,
+                EN ? X_nv4_e2m1_opt   : static_cast<uint8_t*>(nullptr),
+                EN ? X_nv4_scales_opt : static_cast<uint8_t*>(nullptr),
+                EN ? d_nv4_gscale_opt : static_cast<float*>(nullptr),
+                nv4_fixed_amax);
         };
-        if (emit_mxfp8) {
-            if (emit_amax) launch_cfg(std::integral_constant<bool, true>{},  std::integral_constant<bool, true>{});
-            else           launch_cfg(std::integral_constant<bool, true>{},  std::integral_constant<bool, false>{});
+        if (emit_nv4) {
+            launch_cfg(std::false_type{}, std::false_type{}, std::true_type{});
+        } else if (emit_mxfp8) {
+            if (emit_amax) launch_cfg(std::true_type{},  std::true_type{},  std::false_type{});
+            else           launch_cfg(std::true_type{},  std::false_type{}, std::false_type{});
         } else {
-            if (emit_amax) launch_cfg(std::integral_constant<bool, false>{}, std::integral_constant<bool, true>{});
-            else           launch_cfg(std::integral_constant<bool, false>{}, std::integral_constant<bool, false>{});
+            if (emit_amax) launch_cfg(std::false_type{}, std::true_type{},  std::false_type{});
+            else           launch_cfg(std::false_type{}, std::false_type{}, std::false_type{});
         }
     };
     if (D <= 3072)      dispatch(std::integral_constant<int, 1>{});
@@ -3942,13 +4192,18 @@ inline void launch_wide_residual_write_and_read_i8(
     uint32_t* X_sf_T_opt = nullptr,
     int T_stride = 0,
     uint8_t* X_sf_swiz_opt = nullptr,
-    uint32_t* d_amax_out = nullptr) {
+    uint32_t* d_amax_out = nullptr,
+    uint8_t* X_nv4_e2m1_opt = nullptr,
+    uint8_t* X_nv4_scales_opt = nullptr,
+    float* d_nv4_gscale_opt = nullptr,
+    float nv4_fixed_amax = 256.0f) {
     if (T <= 0 || D <= 0 || (D & 31) != 0) return;
     const unsigned int grid_x = detail_wr_i8::grid_x_for_rows(T);
-    const bool emit_sf_swiz   = (X_e4m3_opt != nullptr && X_sf_swiz_opt != nullptr && (D & 127) == 0);
-    const bool emit_mxfp8     = (X_e4m3_opt != nullptr && (X_sf_T_opt != nullptr || X_sf_swiz_opt != nullptr) && (D & 127) == 0);
-    const bool emit_amax      = (d_amax_out != nullptr);
-    const int min_stride      = emit_sf_swiz ? ((T + 15) & ~15) : T;
+    const bool emit_nv4       = (X_nv4_e2m1_opt != nullptr && X_nv4_scales_opt != nullptr && (D & 63) == 0);
+    const bool emit_sf_swiz   = !emit_nv4 && (X_e4m3_opt != nullptr && X_sf_swiz_opt != nullptr && (D & 127) == 0);
+    const bool emit_mxfp8     = !emit_nv4 && (X_e4m3_opt != nullptr && (X_sf_T_opt != nullptr || X_sf_swiz_opt != nullptr) && (D & 127) == 0);
+    const bool emit_amax      = !emit_nv4 && (d_amax_out != nullptr);
+    const int min_stride      = (emit_sf_swiz || emit_nv4) ? ((T + 15) & ~15) : T;
     const int eff_stride      = (T_stride >= T) ? T_stride : min_stride;
     const uint32_t pdl_mode   = enable_pdl ? 1u : 0u;
     if (emit_amax) {
@@ -3957,53 +4212,67 @@ inline void launch_wide_residual_write_and_read_i8(
     if (detail_wr_i8::v107_wr_fast_enabled() && T >= 1024 && D <= 3072 && (D & 255) == 0 &&
         ((reinterpret_cast<uintptr_t>(streams_sc) & 3u) == 0u)) {
         const unsigned int fast_grid_x = static_cast<unsigned int>(std::min(T, detail_wr_i8::v107_wr_num_sms() * 3));
-        auto launch_fast = [&](auto tag_mxfp8, auto tag_amax) {
+        auto launch_fast = [&](auto tag_mxfp8, auto tag_amax, auto tag_nv4) {
             constexpr bool EM = decltype(tag_mxfp8)::value;
             constexpr bool EA = decltype(tag_amax)::value;
+            constexpr bool EN = decltype(tag_nv4)::value;
             detail_misc_pdl::launch_pdl(
                 enable_pdl, dim3(fast_grid_x), dim3(384u), 0u, stream,
-                wide_residual_write_and_read_rmsnorm_i8_v107_kernel<EM, EA>,
+                wide_residual_write_and_read_rmsnorm_i8_v107_kernel<EM, EA, EN>,
                 streams_i8, streams_sc, update, extra_update,
                 write_logit, retention_logit, max_forget,
                 read_logit, norm_w, Y_out,
-                EM ? X_e4m3_opt    : static_cast<uint8_t*>(nullptr),
-                EM ? X_sf_T_opt    : static_cast<uint32_t*>(nullptr),
-                EM ? X_sf_swiz_opt : static_cast<uint8_t*>(nullptr),
-                EA ? d_amax_out    : static_cast<uint32_t*>(nullptr),
-                D, eps, T, eff_stride, pdl_mode);
+                EM ? X_e4m3_opt       : static_cast<uint8_t*>(nullptr),
+                EM ? X_sf_T_opt       : static_cast<uint32_t*>(nullptr),
+                EM ? X_sf_swiz_opt    : static_cast<uint8_t*>(nullptr),
+                EA ? d_amax_out       : static_cast<uint32_t*>(nullptr),
+                D, eps, T, eff_stride, pdl_mode,
+                EN ? X_nv4_e2m1_opt   : static_cast<uint8_t*>(nullptr),
+                EN ? X_nv4_scales_opt : static_cast<uint8_t*>(nullptr),
+                EN ? d_nv4_gscale_opt : static_cast<float*>(nullptr),
+                nv4_fixed_amax);
         };
-        if (emit_mxfp8) {
-            if (emit_amax) launch_fast(std::integral_constant<bool, true>{},  std::integral_constant<bool, true>{});
-            else           launch_fast(std::integral_constant<bool, true>{},  std::integral_constant<bool, false>{});
+        if (emit_nv4) {
+            launch_fast(std::false_type{}, std::false_type{}, std::true_type{});
+        } else if (emit_mxfp8) {
+            if (emit_amax) launch_fast(std::true_type{},  std::true_type{},  std::false_type{});
+            else           launch_fast(std::true_type{},  std::false_type{}, std::false_type{});
         } else {
-            if (emit_amax) launch_fast(std::integral_constant<bool, false>{}, std::integral_constant<bool, true>{});
-            else           launch_fast(std::integral_constant<bool, false>{}, std::integral_constant<bool, false>{});
+            if (emit_amax) launch_fast(std::false_type{}, std::true_type{},  std::false_type{});
+            else           launch_fast(std::false_type{}, std::false_type{}, std::false_type{});
         }
         return;
     }
     auto dispatch = [&](auto tag_iters) {
         constexpr int MI = decltype(tag_iters)::value;
-        auto launch_cfg = [&](auto tag_mxfp8, auto tag_amax) {
+        auto launch_cfg = [&](auto tag_mxfp8, auto tag_amax, auto tag_nv4) {
             constexpr bool EM = decltype(tag_mxfp8)::value;
             constexpr bool EA = decltype(tag_amax)::value;
+            constexpr bool EN = decltype(tag_nv4)::value;
             detail_misc_pdl::launch_pdl(
                 enable_pdl, dim3(grid_x), dim3(384u), 0u, stream,
-                wide_residual_write_and_read_rmsnorm_i8_kernel<MI, EM, EA>,
+                wide_residual_write_and_read_rmsnorm_i8_kernel<MI, EM, EA, EN>,
                 streams_i8, streams_sc, update, extra_update,
                 write_logit, retention_logit, max_forget,
                 read_logit, norm_w, Y_out,
-                EM ? X_e4m3_opt    : static_cast<uint8_t*>(nullptr),
-                EM ? X_sf_T_opt    : static_cast<uint32_t*>(nullptr),
-                EM ? X_sf_swiz_opt : static_cast<uint8_t*>(nullptr),
-                EA ? d_amax_out    : static_cast<uint32_t*>(nullptr),
-                D, eps, T, eff_stride, pdl_mode);
+                EM ? X_e4m3_opt       : static_cast<uint8_t*>(nullptr),
+                EM ? X_sf_T_opt       : static_cast<uint32_t*>(nullptr),
+                EM ? X_sf_swiz_opt    : static_cast<uint8_t*>(nullptr),
+                EA ? d_amax_out       : static_cast<uint32_t*>(nullptr),
+                D, eps, T, eff_stride, pdl_mode,
+                EN ? X_nv4_e2m1_opt   : static_cast<uint8_t*>(nullptr),
+                EN ? X_nv4_scales_opt : static_cast<uint8_t*>(nullptr),
+                EN ? d_nv4_gscale_opt : static_cast<float*>(nullptr),
+                nv4_fixed_amax);
         };
-        if (emit_mxfp8) {
-            if (emit_amax) launch_cfg(std::integral_constant<bool, true>{},  std::integral_constant<bool, true>{});
-            else           launch_cfg(std::integral_constant<bool, true>{},  std::integral_constant<bool, false>{});
+        if (emit_nv4) {
+            launch_cfg(std::false_type{}, std::false_type{}, std::true_type{});
+        } else if (emit_mxfp8) {
+            if (emit_amax) launch_cfg(std::true_type{},  std::true_type{},  std::false_type{});
+            else           launch_cfg(std::true_type{},  std::false_type{}, std::false_type{});
         } else {
-            if (emit_amax) launch_cfg(std::integral_constant<bool, false>{}, std::integral_constant<bool, true>{});
-            else           launch_cfg(std::integral_constant<bool, false>{}, std::integral_constant<bool, false>{});
+            if (emit_amax) launch_cfg(std::false_type{}, std::true_type{},  std::false_type{});
+            else           launch_cfg(std::false_type{}, std::false_type{}, std::false_type{});
         }
     };
     if (D <= 3072)      dispatch(std::integral_constant<int, 1>{});
@@ -4037,81 +4306,102 @@ inline void launch_wide_residual_write_and_dual_read_i8(
     uint32_t* d_amax_a_out = nullptr,
     uint32_t* d_amax_b_out = nullptr,
     uint8_t* X_e4m3_a_opt = nullptr,
-    uint8_t* X_sf_swiz_a_opt = nullptr) {
+    uint8_t* X_sf_swiz_a_opt = nullptr,
+    uint8_t* X_nv4_e2m1_b_opt = nullptr,
+    uint8_t* X_nv4_scales_b_opt = nullptr,
+    float* d_nv4_gscale_b_opt = nullptr,
+    float nv4_fixed_amax_b = 256.0f) {
     if (T <= 0 || D <= 0 || (D & 31) != 0) return;
     const unsigned int grid_x = detail_wr_i8::grid_x_for_rows(T);
-    const bool emit_mxfp8_b   = (X_e4m3_b_opt != nullptr && (X_sf_T_b_opt != nullptr || X_sf_swiz_b_opt != nullptr) && (D & 127) == 0);
+    const bool emit_nv4_b     = (X_nv4_e2m1_b_opt != nullptr && X_nv4_scales_b_opt != nullptr && (D & 63) == 0);
+    const bool emit_mxfp8_b   = !emit_nv4_b && (X_e4m3_b_opt != nullptr && (X_sf_T_b_opt != nullptr || X_sf_swiz_b_opt != nullptr) && (D & 127) == 0);
     const bool emit_mxfp8_a   = (X_e4m3_a_opt != nullptr && X_sf_swiz_a_opt != nullptr && (D & 127) == 0);
     const bool emit_mxfp8_any = emit_mxfp8_b || emit_mxfp8_a;
-    const bool emit_swiz_any  = (emit_mxfp8_b && X_sf_swiz_b_opt != nullptr) || emit_mxfp8_a;
-    const bool emit_amax_any  = (d_amax_a_out != nullptr) || (d_amax_b_out != nullptr);
+    const bool emit_swiz_any  = (emit_mxfp8_b && X_sf_swiz_b_opt != nullptr) || emit_mxfp8_a || emit_nv4_b;
+    const bool emit_amax_any  = !emit_nv4_b && ((d_amax_a_out != nullptr) || (d_amax_b_out != nullptr));
     const int min_stride      = emit_swiz_any ? ((T + 15) & ~15) : T;
     const int eff_stride      = (T_stride >= T) ? T_stride : min_stride;
     const uint32_t pdl_mode   = enable_pdl ? 1u : 0u;
-    if (d_amax_a_out != nullptr) {
+    if (emit_amax_any && d_amax_a_out != nullptr) {
         cudaMemsetAsync(d_amax_a_out, 0, sizeof(uint32_t), stream);
     }
-    if (d_amax_b_out != nullptr) {
+    if (emit_amax_any && d_amax_b_out != nullptr) {
         cudaMemsetAsync(d_amax_b_out, 0, sizeof(uint32_t), stream);
     }
     if (detail_wr_i8::v107_wr_fast_enabled() && T >= 1024 && D <= 3072 && (D & 255) == 0 &&
         ((reinterpret_cast<uintptr_t>(streams_sc) & 3u) == 0u)) {
         const unsigned int fast_grid_x = static_cast<unsigned int>(std::min(T, detail_wr_i8::v107_wr_num_sms() * 3));
-        auto launch_fast = [&](auto tag_mxfp8, auto tag_amax) {
+        auto launch_fast = [&](auto tag_mxfp8, auto tag_amax, auto tag_nv4) {
             constexpr bool EM = decltype(tag_mxfp8)::value;
             constexpr bool EA = decltype(tag_amax)::value;
+            constexpr bool EN = decltype(tag_nv4)::value;
             detail_misc_pdl::launch_pdl(
                 enable_pdl, dim3(fast_grid_x), dim3(384u), 0u, stream,
-                wide_residual_write_and_dual_read_rmsnorm_i8_v107_kernel<EM, EA>,
+                wide_residual_write_and_dual_read_rmsnorm_i8_v107_kernel<EM, EA, EN>,
                 streams_i8, streams_sc, update, extra_update,
                 write_logit, retention_logit, max_forget,
                 read_logit_a, norm_w_a, Y_out_a,
                 read_logit_b, norm_w_b, Y_out_b,
-                (EM && emit_mxfp8_b) ? X_e4m3_b_opt    : static_cast<uint8_t*>(nullptr),
-                (EM && emit_mxfp8_b) ? X_sf_T_b_opt    : static_cast<uint32_t*>(nullptr),
-                (EM && emit_mxfp8_b) ? X_sf_swiz_b_opt : static_cast<uint8_t*>(nullptr),
-                (EM && emit_mxfp8_a) ? X_e4m3_a_opt    : static_cast<uint8_t*>(nullptr),
-                (EM && emit_mxfp8_a) ? X_sf_swiz_a_opt : static_cast<uint8_t*>(nullptr),
-                EA ? d_amax_a_out : static_cast<uint32_t*>(nullptr),
-                EA ? d_amax_b_out : static_cast<uint32_t*>(nullptr),
-                D, eps, T, eff_stride, pdl_mode);
+                (EM && emit_mxfp8_b) ? X_e4m3_b_opt       : static_cast<uint8_t*>(nullptr),
+                (EM && emit_mxfp8_b) ? X_sf_T_b_opt       : static_cast<uint32_t*>(nullptr),
+                (EM && emit_mxfp8_b) ? X_sf_swiz_b_opt    : static_cast<uint8_t*>(nullptr),
+                (EM && emit_mxfp8_a) ? X_e4m3_a_opt       : static_cast<uint8_t*>(nullptr),
+                (EM && emit_mxfp8_a) ? X_sf_swiz_a_opt    : static_cast<uint8_t*>(nullptr),
+                EA ? d_amax_a_out       : static_cast<uint32_t*>(nullptr),
+                EA ? d_amax_b_out       : static_cast<uint32_t*>(nullptr),
+                D, eps, T, eff_stride, pdl_mode,
+                EN ? X_nv4_e2m1_b_opt   : static_cast<uint8_t*>(nullptr),
+                EN ? X_nv4_scales_b_opt : static_cast<uint8_t*>(nullptr),
+                EN ? d_nv4_gscale_b_opt : static_cast<float*>(nullptr),
+                nv4_fixed_amax_b);
         };
-        if (emit_mxfp8_any) {
-            if (emit_amax_any) launch_fast(std::integral_constant<bool, true>{},  std::integral_constant<bool, true>{});
-            else               launch_fast(std::integral_constant<bool, true>{},  std::integral_constant<bool, false>{});
+        if (emit_nv4_b) {
+            if (emit_mxfp8_a) launch_fast(std::true_type{},  std::false_type{}, std::true_type{});
+            else              launch_fast(std::false_type{}, std::false_type{}, std::true_type{});
+        } else if (emit_mxfp8_any) {
+            if (emit_amax_any) launch_fast(std::true_type{},  std::true_type{},  std::false_type{});
+            else               launch_fast(std::true_type{},  std::false_type{}, std::false_type{});
         } else {
-            if (emit_amax_any) launch_fast(std::integral_constant<bool, false>{}, std::integral_constant<bool, true>{});
-            else               launch_fast(std::integral_constant<bool, false>{}, std::integral_constant<bool, false>{});
+            if (emit_amax_any) launch_fast(std::false_type{}, std::true_type{},  std::false_type{});
+            else               launch_fast(std::false_type{}, std::false_type{}, std::false_type{});
         }
         return;
     }
     auto dispatch = [&](auto tag_iters) {
         constexpr int MI = decltype(tag_iters)::value;
-        auto launch_cfg = [&](auto tag_mxfp8, auto tag_amax) {
+        auto launch_cfg = [&](auto tag_mxfp8, auto tag_amax, auto tag_nv4) {
             constexpr bool EM = decltype(tag_mxfp8)::value;
             constexpr bool EA = decltype(tag_amax)::value;
+            constexpr bool EN = decltype(tag_nv4)::value;
             detail_misc_pdl::launch_pdl(
                 enable_pdl, dim3(grid_x), dim3(384u), 0u, stream,
-                wide_residual_write_and_dual_read_rmsnorm_i8_kernel<MI, EM, EA>,
+                wide_residual_write_and_dual_read_rmsnorm_i8_kernel<MI, EM, EA, EN>,
                 streams_i8, streams_sc, update, extra_update,
                 write_logit, retention_logit, max_forget,
                 read_logit_a, norm_w_a, Y_out_a,
                 read_logit_b, norm_w_b, Y_out_b,
-                (EM && emit_mxfp8_b) ? X_e4m3_b_opt    : static_cast<uint8_t*>(nullptr),
-                (EM && emit_mxfp8_b) ? X_sf_T_b_opt    : static_cast<uint32_t*>(nullptr),
-                (EM && emit_mxfp8_b) ? X_sf_swiz_b_opt : static_cast<uint8_t*>(nullptr),
-                (EM && emit_mxfp8_a) ? X_e4m3_a_opt    : static_cast<uint8_t*>(nullptr),
-                (EM && emit_mxfp8_a) ? X_sf_swiz_a_opt : static_cast<uint8_t*>(nullptr),
-                EA ? d_amax_a_out : static_cast<uint32_t*>(nullptr),
-                EA ? d_amax_b_out : static_cast<uint32_t*>(nullptr),
-                D, eps, T, eff_stride, pdl_mode);
+                (EM && emit_mxfp8_b) ? X_e4m3_b_opt       : static_cast<uint8_t*>(nullptr),
+                (EM && emit_mxfp8_b) ? X_sf_T_b_opt       : static_cast<uint32_t*>(nullptr),
+                (EM && emit_mxfp8_b) ? X_sf_swiz_b_opt    : static_cast<uint8_t*>(nullptr),
+                (EM && emit_mxfp8_a) ? X_e4m3_a_opt       : static_cast<uint8_t*>(nullptr),
+                (EM && emit_mxfp8_a) ? X_sf_swiz_a_opt    : static_cast<uint8_t*>(nullptr),
+                EA ? d_amax_a_out       : static_cast<uint32_t*>(nullptr),
+                EA ? d_amax_b_out       : static_cast<uint32_t*>(nullptr),
+                D, eps, T, eff_stride, pdl_mode,
+                EN ? X_nv4_e2m1_b_opt   : static_cast<uint8_t*>(nullptr),
+                EN ? X_nv4_scales_b_opt : static_cast<uint8_t*>(nullptr),
+                EN ? d_nv4_gscale_b_opt : static_cast<float*>(nullptr),
+                nv4_fixed_amax_b);
         };
-        if (emit_mxfp8_any) {
-            if (emit_amax_any) launch_cfg(std::integral_constant<bool, true>{},  std::integral_constant<bool, true>{});
-            else               launch_cfg(std::integral_constant<bool, true>{},  std::integral_constant<bool, false>{});
+        if (emit_nv4_b) {
+            if (emit_mxfp8_a) launch_cfg(std::true_type{},  std::false_type{}, std::true_type{});
+            else              launch_cfg(std::false_type{}, std::false_type{}, std::true_type{});
+        } else if (emit_mxfp8_any) {
+            if (emit_amax_any) launch_cfg(std::true_type{},  std::true_type{},  std::false_type{});
+            else               launch_cfg(std::true_type{},  std::false_type{}, std::false_type{});
         } else {
-            if (emit_amax_any) launch_cfg(std::integral_constant<bool, false>{}, std::integral_constant<bool, true>{});
-            else               launch_cfg(std::integral_constant<bool, false>{}, std::integral_constant<bool, false>{});
+            if (emit_amax_any) launch_cfg(std::false_type{}, std::true_type{},  std::false_type{});
+            else               launch_cfg(std::false_type{}, std::false_type{}, std::false_type{});
         }
     };
     if (D <= 3072)      dispatch(std::integral_constant<int, 1>{});
