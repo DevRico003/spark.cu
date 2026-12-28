@@ -212,8 +212,12 @@ inline bool dual_drafter_on_dflash_round(
 
 // Update dual-drafter state after an EAGLE-3 DynMorph verify round.
 // Never auto-promotes when cooldown expires; only breaks cooldown early on n_acc >= 5.
+// promo_mode:
+//   0 (default): n_acc >= 4 || (n_acc >= 3 && eagle_ema >= 2.75f)
+//   1 (sat-gated): n_acc >= 5 || (n_acc >= 4 && eagle_ema >= 3.30f) -> preserves EAGLE-3 on coding/sql
+//   2 (burst-12): n_acc >= 5 -> B=12; n_acc >= 4 && eagle_ema >= 3.50f -> B=8
 // Returns true iff EAGLE-3 should promote cleanly to DFlash2.
-inline bool dual_drafter_on_eagle_round(DualDrafterState& st, int n_acc, int df_B_cfg) {
+inline bool dual_drafter_on_eagle_round(DualDrafterState& st, int n_acc, int df_B_cfg, int promo_mode = 0) {
     st.eagle_ema_acc = 0.65f * st.eagle_ema_acc + 0.35f * static_cast<float>(n_acc);
     bool can_promote = false;
     if (st.dflash_cooldown > 0) {
@@ -235,7 +239,21 @@ inline bool dual_drafter_on_eagle_round(DualDrafterState& st, int n_acc, int df_
             st.dflash_rounds_in_burst = 0;
             return true;
         }
-        if (n_acc >= 4 || (n_acc >= 3 && st.eagle_ema_acc >= 2.75f)) {
+        if (promo_mode == 2 && n_acc >= 5) {
+            st.prefer_dflash = true;
+            st.dflash_cur_block = std::min(12, df_B_cfg);
+            st.dflash_ema_acc = 5.5f;
+            st.dflash_low_streak = 0;
+            st.dflash_marginal_streak = 0;
+            st.dflash_rounds_in_burst = 0;
+            return true;
+        }
+        const bool trig = (promo_mode == 1)
+            ? (n_acc >= 5 || (n_acc >= 4 && st.eagle_ema_acc >= 3.30f))
+            : (promo_mode == 2)
+                ? (n_acc >= 4 && st.eagle_ema_acc >= 3.50f)
+                : (n_acc >= 4 || (n_acc >= 3 && st.eagle_ema_acc >= 2.75f));
+        if (trig) {
             st.prefer_dflash = true;
             st.dflash_cur_block = std::min(8, df_B_cfg);
             st.dflash_ema_acc = std::max(4.0f, static_cast<float>(n_acc) + 0.5f);

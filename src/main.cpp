@@ -2192,7 +2192,7 @@ public:
             }();
             static const bool df_tree_v11 = []() {
                 const char* e = std::getenv("SPARK_V11_TREE_DFLASH");
-                return (e && std::atoi(e) != 0);
+                return !(e && std::atoi(e) == 0);
             }();
             static const bool df_tree_eagle_alt = []() {
                 const char* e = std::getenv("SPARK_V11_TREE_DFLASH_EAGLE_ALT");
@@ -2210,6 +2210,10 @@ public:
                 const char* e = std::getenv("SPARK_V11_TREE_DFLASH_MAX_FORKS");
                 if (!e) return 3;
                 return std::max(1, std::min(4, std::atoi(e)));
+            }();
+            static const float df_tree_struct_bypass_ema = []() {
+                const char* e = std::getenv("SPARK_V11_TREE_STRUCT_BYPASS_EMA");
+                return e ? static_cast<float>(std::atof(e)) : 0.0f;
             }();
             const bool hybrid_dflash = (df_hybrid_env && ss.use_mtp && eng_.options().load_mtp &&
                                         mtp_depth_ >= 3 && eng_.options().v10_dyn_morph &&
@@ -2236,7 +2240,8 @@ public:
                 int     win_path[16] = {};
                 for (int j = 0; j < 16; ++j) win_path[j] = j;
                 int n_acc = 0;
-                const bool use_tree_now = df_tree_v11 && df_B >= 4;
+                const bool use_tree_now = df_tree_v11 && df_B >= 4 &&
+                    !(df_B >= 16 && df_tree_struct_bypass_ema > 0.0f && ss.dflash_ema_acc >= df_tree_struct_bypass_ema);
                 bool used_eagle_alt_now = false;
 
                 if (use_tree_now) {
@@ -2856,7 +2861,11 @@ public:
                         dst.dflash_marginal_streak = ss.dflash_marginal_streak;
                         dst.dflash_rounds_in_burst = ss.dflash_rounds_in_burst;
                         dst.dflash_total_rounds    = ss.dflash_total_rounds;
-                        promote_df = chonk::dual_drafter_on_eagle_round(dst, n_acc, eng_.dflash_block_size());
+                        static const int eagle_promo_mode = []() {
+                            const char* e = std::getenv("SPARK_V11_EAGLE_PROMO_MODE");
+                            return e ? std::atoi(e) : 0;
+                        }();
+                        promote_df = chonk::dual_drafter_on_eagle_round(dst, n_acc, eng_.dflash_block_size(), eagle_promo_mode);
                         ss.prefer_dflash          = dst.prefer_dflash;
                         ss.dflash_cur_block       = dst.dflash_cur_block;
                         ss.dflash_ema_acc         = dst.dflash_ema_acc;

@@ -1349,7 +1349,7 @@ static inline int v11_fitq_w2_eff_max_m(const LinearWeight& lw, int fitq_max_m) 
 static inline bool v11_dflash_fused_nv4_enabled() {
     static const bool en = []() {
         const char* e = std::getenv("SPARK_V11_DFLASH_FUSED_NV4");
-        return (e != nullptr) ? (std::atoi(e) != 0) : false;
+        return (e != nullptr) ? (std::atoi(e) != 0) : true;
     }();
     return en;
 }
@@ -16584,12 +16584,11 @@ void NemoChonkEngine::load_dflash2(const std::string& dir) {
 
     const bool v11_df_fast = []() {
         const char* e = std::getenv("SPARK_V11_DFLASH_FAST");
-        return (e != nullptr) && (std::atoi(e) != 0);
+        return (e != nullptr) ? (std::atoi(e) != 0) : true;
     }();
-    const bool v11_df_fc_nv4 = [&]() {
+    const bool v11_df_fc_nv4 = []() {
         const char* e = std::getenv("SPARK_V11_DFLASH_FC_NV4");
-        if (e != nullptr) return std::atoi(e) != 0;
-        return v11_df_fast;
+        return (e != nullptr) && (std::atoi(e) != 0);
     }();
     const bool v11_df_fp8_kv = []() {
         const char* e = std::getenv("SPARK_V11_DFLASH_FP8_KV");
