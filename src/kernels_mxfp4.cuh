@@ -1094,6 +1094,26 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) moe_mxfp4_w2_atomic_h2_k
 //     uses deterministic in-CTA LPT descending-cnt scheduling + dedicated 1-tok &
 //     2-tok zero-branch fast paths + W2 GROUP_SIZE=8 (BN=32, 24 tiles/expert)!
 // ============================================================================
+__device__ __forceinline__ int32_t mxfp4_ld_coh_i32(const int32_t* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    int32_t v;
+    asm volatile("ld.global.s32 %0, [%1];" : "=r"(v) : "l"(ptr));
+    return v;
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ float mxfp4_ld_coh_f32(const float* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    float v;
+    asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(ptr));
+    return v;
+#else
+    return *ptr;
+#endif
+}
+
 template <int MAX_M = 4>
 __global__ void build_moe_dedup_kernel(
     const int32_t* __restrict__ topk_ids, // [T * k_stride]
@@ -1107,22 +1127,24 @@ __global__ void build_moe_dedup_kernel(
     int k_stride = 10) {
 
     static_assert(MAX_M <= 8, "build_moe_dedup_kernel uses uint8_t token mask (MAX_M <= 8)");
+    __shared__ int32_t s_exp[MAX_M * 16];
+    __shared__ uint8_t s_mask[MAX_M * 16];
     if (threadIdx.x != 0) return;
-    int32_t s_exp[MAX_M * 16];
-    uint8_t s_mask[MAX_M * 16];
     const int ks = (k_stride < 1) ? 1 : ((k_stride > 16) ? 16 : k_stride);
+    const int eff_T = (T < 0) ? 0 : ((T > MAX_M) ? MAX_M : T);
     int U = 0;
-    const int total = T * ks;
+    const int total = eff_T * ks;
     for (int s = 0; s < total; ++s) {
-        int tok = s / ks;
-        int exp_id = topk_ids[s];
-        if (exp_id < 0) continue;
-        float rw = topk_w[s];
+        const int tok = s / ks;
+        const int exp_id = mxfp4_ld_coh_i32(topk_ids + s);
+        if (exp_id < 0 || exp_id >= 512) continue;
+        const float rw = mxfp4_ld_coh_f32(topk_w + s);
         int found = -1;
         for (int u = 0; u < U; ++u) {
             if (s_exp[u] == exp_id) { found = u; break; }
         }
         if (found < 0) {
+            if (U >= MAX_M * 16) continue;
             found = U++;
             s_exp[found] = exp_id;
             s_mask[found] = 0u;
@@ -1233,15 +1255,17 @@ __device__ __forceinline__ void mxfp4_block32_2tok_h2(
 
 // 100%-Deterministic In-CTA LPT Descending-Count Permutations (0 Atomics!)
 // Shared across MXFP4 & WHT-64 dedup MoE kernels so heavy experts always schedule first!
+// Supports up to U <= 128 (MAX_M <= 8, k_stride <= 16).
 template <int MAX_M, int THREADS_PER_BLOCK>
 __device__ __forceinline__ void mxfp4_build_lpt_order_mask(
     const uint8_t* __restrict__ d_unique_mask,
     int U,
-    uint8_t s_cnt[64],
-    uint8_t s_u_order[64],
+    uint8_t* s_cnt,
+    uint8_t* s_u_order,
     int tid) {
 
-    for (int u = tid; u < U; u += THREADS_PER_BLOCK) {
+    const int U_cap = (U < 128) ? U : 128;
+    for (int u = tid; u < U_cap; u += THREADS_PER_BLOCK) {
         int c = __popc(static_cast<uint32_t>(d_unique_mask[u]));
         if (c < 1) c = 1;
         if (c > MAX_M) c = MAX_M;
@@ -1252,16 +1276,20 @@ __device__ __forceinline__ void mxfp4_build_lpt_order_mask(
     if (tid < 32) {
         const int lane = tid;
         const int target_c = MAX_M - lane;
-        uint32_t bm0 = 0u, bm1 = 0u;
+        uint32_t bm0 = 0u, bm1 = 0u, bm2 = 0u, bm3 = 0u;
         int bcnt = 0;
         if (lane < MAX_M) {
-            for (int u = 0; u < U; ++u) {
+            for (int u = 0; u < U_cap; ++u) {
                 if (static_cast<int>(s_cnt[u]) == target_c) {
-                    if (u < 32) bm0 |= (1u << u);
-                    else        bm1 |= (1u << (u - 32));
+                    const int word = u >> 5;
+                    const uint32_t bit = 1u << (u & 31);
+                    if      (word == 0) bm0 |= bit;
+                    else if (word == 1) bm1 |= bit;
+                    else if (word == 2) bm2 |= bit;
+                    else                bm3 |= bit;
                 }
             }
-            bcnt = __popc(bm0) + __popc(bm1);
+            bcnt = __popc(bm0) + __popc(bm1) + __popc(bm2) + __popc(bm3);
         }
         int scan = bcnt;
 #pragma unroll
@@ -1271,16 +1299,17 @@ __device__ __forceinline__ void mxfp4_build_lpt_order_mask(
         }
         int dst = scan - bcnt;
         if (lane < MAX_M) {
-            while (bm0 != 0u) {
-                const int b = __ffs(static_cast<int>(bm0)) - 1;
-                bm0 &= (bm0 - 1u);
-                s_u_order[dst++] = static_cast<uint8_t>(b);
-            }
-            while (bm1 != 0u) {
-                const int b = __ffs(static_cast<int>(bm1)) - 1;
-                bm1 &= (bm1 - 1u);
-                s_u_order[dst++] = static_cast<uint8_t>(32 + b);
-            }
+            auto emit_bm = [&](uint32_t bw, int base) {
+                while (bw != 0u) {
+                    const int b = __ffs(static_cast<int>(bw)) - 1;
+                    bw &= (bw - 1u);
+                    s_u_order[dst++] = static_cast<uint8_t>(base + b);
+                }
+            };
+            emit_bm(bm0, 0);
+            emit_bm(bm1, 32);
+            emit_bm(bm2, 64);
+            emit_bm(bm3, 96);
         }
     }
     __syncthreads();
@@ -1288,17 +1317,18 @@ __device__ __forceinline__ void mxfp4_build_lpt_order_mask(
 
 // Filtered in-CTA LPT descending-cnt order for M=6..16 Split-Partition kernels!
 // Collects ONLY experts with MIN_CNT <= cnt <= MAX_CNT into s_u_order[0..U_filt-1] and returns U_filt.
+// Supports up to U <= 256 (M <= 16, k_stride <= 16).
 template <int MIN_CNT, int MAX_CNT, int THREADS_PER_BLOCK>
 __device__ __forceinline__ int mxfp4_build_lpt_order_m16_range(
     const int32_t* __restrict__ d_u_cnt,
     int U,
-    uint8_t s_cnt[160],
-    uint8_t s_u_order[160],
+    uint8_t* s_cnt,
+    uint8_t* s_u_order,
     int32_t& s_u_filt,
     int tid) {
 
     constexpr int NUM_BUCKETS = MAX_CNT - MIN_CNT + 1;
-    const int U_cap = (U < 160) ? U : 160;
+    const int U_cap = (U < 256) ? U : 256;
     for (int u = tid; u < U_cap; u += THREADS_PER_BLOCK) {
         int c = d_u_cnt[u];
         if (c < 0) c = 0;
@@ -1310,7 +1340,8 @@ __device__ __forceinline__ int mxfp4_build_lpt_order_m16_range(
     if (tid < 32) {
         const int lane = tid;
         const int target_c = MAX_CNT - lane;
-        uint32_t bm0 = 0u, bm1 = 0u, bm2 = 0u, bm3 = 0u, bm4 = 0u;
+        uint32_t bm0 = 0u, bm1 = 0u, bm2 = 0u, bm3 = 0u;
+        uint32_t bm4 = 0u, bm5 = 0u, bm6 = 0u, bm7 = 0u;
         int bcnt = 0;
         if (lane < NUM_BUCKETS) {
             for (int u = 0; u < U_cap; ++u) {
@@ -1321,10 +1352,14 @@ __device__ __forceinline__ int mxfp4_build_lpt_order_m16_range(
                     else if (word == 1) bm1 |= bit;
                     else if (word == 2) bm2 |= bit;
                     else if (word == 3) bm3 |= bit;
-                    else                bm4 |= bit;
+                    else if (word == 4) bm4 |= bit;
+                    else if (word == 5) bm5 |= bit;
+                    else if (word == 6) bm6 |= bit;
+                    else                bm7 |= bit;
                 }
             }
-            bcnt = __popc(bm0) + __popc(bm1) + __popc(bm2) + __popc(bm3) + __popc(bm4);
+            bcnt = __popc(bm0) + __popc(bm1) + __popc(bm2) + __popc(bm3)
+                 + __popc(bm4) + __popc(bm5) + __popc(bm6) + __popc(bm7);
         }
         int scan = bcnt;
 #pragma unroll
@@ -1335,31 +1370,21 @@ __device__ __forceinline__ int mxfp4_build_lpt_order_m16_range(
         if (lane == NUM_BUCKETS - 1) s_u_filt = scan;
         int dst = scan - bcnt;
         if (lane < NUM_BUCKETS) {
-            while (bm0 != 0u) {
-                const int b = __ffs(static_cast<int>(bm0)) - 1;
-                bm0 &= (bm0 - 1u);
-                s_u_order[dst++] = static_cast<uint8_t>(b);
-            }
-            while (bm1 != 0u) {
-                const int b = __ffs(static_cast<int>(bm1)) - 1;
-                bm1 &= (bm1 - 1u);
-                s_u_order[dst++] = static_cast<uint8_t>(32 + b);
-            }
-            while (bm2 != 0u) {
-                const int b = __ffs(static_cast<int>(bm2)) - 1;
-                bm2 &= (bm2 - 1u);
-                s_u_order[dst++] = static_cast<uint8_t>(64 + b);
-            }
-            while (bm3 != 0u) {
-                const int b = __ffs(static_cast<int>(bm3)) - 1;
-                bm3 &= (bm3 - 1u);
-                s_u_order[dst++] = static_cast<uint8_t>(96 + b);
-            }
-            while (bm4 != 0u) {
-                const int b = __ffs(static_cast<int>(bm4)) - 1;
-                bm4 &= (bm4 - 1u);
-                s_u_order[dst++] = static_cast<uint8_t>(128 + b);
-            }
+            auto emit_bm = [&](uint32_t bw, int base) {
+                while (bw != 0u) {
+                    const int b = __ffs(static_cast<int>(bw)) - 1;
+                    bw &= (bw - 1u);
+                    s_u_order[dst++] = static_cast<uint8_t>(base + b);
+                }
+            };
+            emit_bm(bm0, 0);
+            emit_bm(bm1, 32);
+            emit_bm(bm2, 64);
+            emit_bm(bm3, 96);
+            emit_bm(bm4, 128);
+            emit_bm(bm5, 160);
+            emit_bm(bm6, 192);
+            emit_bm(bm7, 224);
         }
     }
     __syncthreads();
@@ -1592,10 +1617,10 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 6) moe_mxfp4_w1_dedup_h2_ke
     if (U <= 0) return;
 
     const int tid = threadIdx.x;
-    __shared__ uint8_t s_cnt_lpt[64];
-    __shared__ uint8_t s_u_order[64];
+    __shared__ uint8_t s_cnt_lpt[128];
+    __shared__ uint8_t s_u_order[128];
     __shared__ uint32_t s_active_t_mask;
-    const bool use_lpt = (U <= 64);
+    const bool use_lpt = (U <= 128);
     if (use_lpt) {
         mxfp4_build_lpt_order_mask<MAX_M, THREADS_PER_BLOCK>(
             d_unique_mask, U, s_cnt_lpt, s_u_order, tid);
@@ -1943,9 +1968,9 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) moe_mxfp4_w2_dedup_h2_no
     if (U <= 0) return;
 
     const int tid = threadIdx.x;
-    __shared__ uint8_t s_cnt_lpt[64];
-    __shared__ uint8_t s_u_order[64];
-    const bool use_lpt = (U <= 64);
+    __shared__ uint8_t s_cnt_lpt[128];
+    __shared__ uint8_t s_u_order[128];
+    const bool use_lpt = (U <= 128);
     if (use_lpt) {
         mxfp4_build_lpt_order_mask<MAX_M, THREADS_PER_BLOCK>(
             d_unique_mask, U, s_cnt_lpt, s_u_order, tid);
@@ -2502,23 +2527,24 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) moe_mxfp4_w2_m1_h2_noato
 }
 
 __global__ void moe_m1_reduce_rmsnorm_kernel(
-    const float* __restrict__ W2_tmp,         // [10, K_lat]
+    const float* __restrict__ W2_tmp,         // [k_stride, K_lat]
     const __nv_bfloat16* __restrict__ norm_w, // [K_lat]
     __nv_bfloat16* __restrict__ Y_normed,     // [K_lat]
     int K_lat,
-    float eps) {
+    float eps,
+    int k_stride = 10) {
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    const int ks = (k_stride < 1) ? 1 : ((k_stride > 16) ? 16 : k_stride);
 
     float vals[4];
     float sum_sq = 0.0f;
     int k_cnt = 0;
     for (int d = tid; d < K_lat; d += 256) {
         float acc = 0.0f;
-#pragma unroll
-        for (int s = 0; s < 10; ++s) acc += W2_tmp[static_cast<size_t>(s) * K_lat + d];
+        for (int s = 0; s < ks; ++s) acc += W2_tmp[static_cast<size_t>(s) * K_lat + d];
         float bf = __bfloat162float(__float2bfloat16_rn(acc));
         vals[k_cnt++] = bf;
         sum_sq = fmaf(bf, bf, sum_sq);
@@ -5364,10 +5390,11 @@ __global__ void build_moe_dedup_m16_kernel(
         const int total = T * ks;
         for (int s = 0; s < total; ++s) {
             const int tok = s / ks;
-            const int e = topk_ids[s];
+            const int e = mxfp4_ld_coh_i32(topk_ids + s);
             if (e < 0 || e >= 512) continue;
             int u = static_cast<int>(exp_to_u[e]);
             if (u < 0) {
+                if (U >= 512) continue;
                 u = U++;
                 exp_to_u[e] = static_cast<int16_t>(u);
                 d_u_exp[u] = e;
@@ -5377,7 +5404,7 @@ __global__ void build_moe_dedup_m16_kernel(
             if (c < max_cnt_stride) {
                 d_u_toks[u * max_cnt_stride + c]  = tok;
                 d_u_slots[u * max_cnt_stride + c] = s;
-                d_u_rws[u * max_cnt_stride + c]   = topk_w[s];
+                d_u_rws[u * max_cnt_stride + c]   = mxfp4_ld_coh_f32(topk_w + s);
                 s_cnt[u] = c + 1;
             }
         }
@@ -6310,8 +6337,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) moe_mxfp4_w2_dedup_m16_l
     if (U <= 0) return;
 
     const int tid = threadIdx.x;
-    __shared__ uint8_t s_cnt_tmp[160];
-    __shared__ uint8_t s_u_order[160];
+    __shared__ uint8_t s_cnt_tmp[256];
+    __shared__ uint8_t s_u_order[256];
     __shared__ int32_t s_u_filt;
     const int U_light = mxfp4_build_lpt_order_m16_range<1, 4, THREADS_PER_BLOCK>(
         d_u_cnt, U, s_cnt_tmp, s_u_order, s_u_filt, tid);
@@ -6417,8 +6444,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) moe_mxfp4_w2_dedup_m16_t
 
     const int tid = threadIdx.x;
     __shared__ alignas(16) __half sX[2][SMEM_ROWS][136]; // 4.35 KiB (M_LE_8) or 8.70 KiB (M<=16)
-    __shared__ uint8_t s_cnt_tmp[160];
-    __shared__ uint8_t s_u_order[160];
+    __shared__ uint8_t s_cnt_tmp[256];
+    __shared__ uint8_t s_u_order[256];
     __shared__ int32_t s_u_filt;
 
     const int U_heavy = mxfp4_build_lpt_order_m16_range<5, MAX_CNT, THREADS_PER_BLOCK>(
@@ -6540,15 +6567,15 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) moe_mxfp4_w1_dedup_m16_h
     const uint4* x8_all = reinterpret_cast<const uint4*>(X_lat_h);
 
     __shared__ alignas(16) __half sX[2][16][136]; // 8.70 KiB (<12 KiB -> 4 CTAs/SM!)
-    __shared__ uint8_t s_cnt_tmp[160];
-    __shared__ uint8_t s_u_order[160];
+    __shared__ uint8_t s_cnt_tmp[256];
+    __shared__ uint8_t s_u_order[256];
     __shared__ int32_t s_u_filt;
     (void)sX;
 
-    const int U_ord = (U <= 160)
+    const int U_ord = (U <= 256)
         ? mxfp4_build_lpt_order_m16_range<1, 16, THREADS_PER_BLOCK>(d_u_cnt, U, s_cnt_tmp, s_u_order, s_u_filt, tid)
         : U;
-    const bool use_lpt = (U <= 160);
+    const bool use_lpt = (U <= 256);
     const int total_tiles = U_ord * n_row_tiles;
 
     for (int tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
@@ -6654,14 +6681,14 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) moe_mxfp4_w2_dedup_m16_h
     const uint4* h8_all = reinterpret_cast<const uint4*>(H_mid_h);
 
     __shared__ alignas(16) __half sX[2][16][136];
-    __shared__ uint8_t s_cnt_tmp[160];
-    __shared__ uint8_t s_u_order[160];
+    __shared__ uint8_t s_cnt_tmp[256];
+    __shared__ uint8_t s_u_order[256];
     __shared__ int32_t s_u_filt;
 
-    const int U_ord = (U <= 160)
+    const int U_ord = (U <= 256)
         ? mxfp4_build_lpt_order_m16_range<1, 16, THREADS_PER_BLOCK>(d_u_cnt, U, s_cnt_tmp, s_u_order, s_u_filt, tid)
         : U;
-    const bool use_lpt = (U <= 160);
+    const bool use_lpt = (U <= 256);
     const int total_tiles = U_ord * n_row_tiles;
 
     for (int tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
@@ -6764,14 +6791,14 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) moe_mxfp4_w2_dedup_m16_n
     const uint4* h8_all = reinterpret_cast<const uint4*>(H_mid_h);
 
     __shared__ alignas(16) __half sX[2][16][136];
-    __shared__ uint8_t s_cnt_tmp[160];
-    __shared__ uint8_t s_u_order[160];
+    __shared__ uint8_t s_cnt_tmp[256];
+    __shared__ uint8_t s_u_order[256];
     __shared__ int32_t s_u_filt;
 
-    const int U_ord = (U <= 160)
+    const int U_ord = (U <= 256)
         ? mxfp4_build_lpt_order_m16_range<1, 16, THREADS_PER_BLOCK>(d_u_cnt, U, s_cnt_tmp, s_u_order, s_u_filt, tid)
         : U;
-    const bool use_lpt = (U <= 160);
+    const bool use_lpt = (U <= 256);
     const int total_tiles = U_ord * n_row_tiles;
 
     for (int tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
@@ -6842,22 +6869,24 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) moe_mxfp4_w2_dedup_m16_n
 }
 
 // Fused L2-Resident M=6..16 Slot Reduction + Latent RMSNorm (Grid=T, Block=256)
-// Deterministically reduces ONLY active slots for token t (works for both exact top-10 & Track 2 adaptive!).
+// Deterministically reduces ONLY active slots for token t (works for exact top-10, Track 2 adaptive, & V11 entropy k<=16!).
 __global__ void moe_m16_reduce_rmsnorm_kernel(
-    const float* __restrict__ W2_tmp,         // [T * 10, K_lat] FP32 (<= 491 KiB L2-resident!)
+    const float* __restrict__ W2_tmp,         // [T * k_stride, K_lat] FP32 (L2-resident!)
     const int32_t* __restrict__ d_num_unique, // [1]
-    const int32_t* __restrict__ d_u_cnt,      // [160]
-    const int32_t* __restrict__ d_u_toks,     // [160 * 16]
-    const int32_t* __restrict__ d_u_slots,    // [160 * 16]
+    const int32_t* __restrict__ d_u_cnt,      // [512]
+    const int32_t* __restrict__ d_u_toks,     // [512 * 16]
+    const int32_t* __restrict__ d_u_slots,    // [512 * 16]
     const __nv_bfloat16* __restrict__ norm_w, // [K_lat]
     __nv_bfloat16* __restrict__ Y_normed,     // [T, K_lat]
     int K_lat,
-    float eps) {
+    float eps,
+    int k_stride = 10) {
 
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    const int ks = (k_stride < 1) ? 1 : ((k_stride > 16) ? 16 : k_stride);
 
     __shared__ uint32_t s_k_mask;
     if (warp == 0) {
@@ -6867,8 +6896,8 @@ __global__ void moe_m16_reduce_rmsnorm_kernel(
             const int cnt = d_u_cnt[u];
             for (int j = 0; j < cnt; ++j) {
                 if (d_u_toks[u * 16 + j] == t) {
-                    int r = d_u_slots[u * 16 + j] - t * 10;
-                    if (r >= 0 && r < 10) local_mask |= (1u << r);
+                    int r = d_u_slots[u * 16 + j] - t * ks;
+                    if (r >= 0 && r < ks) local_mask |= (1u << r);
                 }
             }
         }
@@ -6881,7 +6910,7 @@ __global__ void moe_m16_reduce_rmsnorm_kernel(
     __syncthreads();
 
     const uint32_t k_mask = s_k_mask;
-    const float* w2_base = W2_tmp + static_cast<size_t>(t * 10) * K_lat;
+    const float* w2_base = W2_tmp + static_cast<size_t>(t * ks) * K_lat;
     float vals[4];
     float sum_sq = 0.0f;
     int k_cnt = 0;

@@ -422,17 +422,15 @@ void run_gpu_tests() {
         CUDA_CHECK(cudaMalloc(&d_biases, E * sizeof(float)));
         CUDA_CHECK(cudaMemcpy(d_biases, h_biases.data(), E * sizeof(float), cudaMemcpyHostToDevice));
 
-        for (int M : {1, 4, 8, 16}) {
-            // Craft worst-case disjoint flat logits per token so U reaches M * 16 (up to 256)!
+        for (int M : {1, 4, 5, 7, 8, 12, 16}) {
+            const int k_stride_test = (M == 5 || M == 7 || M == 12) ? 14 : 16;
+            const int k_min_test    = (M == 5 || M == 7 || M == 12) ? 5 : 4;
+            // Craft worst-case disjoint flat logits per token so U reaches M * k_stride_test (up to 256)!
             std::vector<float> h_logits(static_cast<size_t>(M) * E, -2.0f);
             for (int t = 0; t < M; ++t) {
-                for (int j = 0; j < 16; ++j) {
-                    const int eid = (t * 16 + j) % E;
-                    h_logits[static_cast<size_t>(t) * E + eid] = 0.0f; // flat across 16 disjoint + all others close
-                }
-                // Make all E logits nearly flat so H >= h_hi -> k_t = 16!
                 for (int e = 0; e < E; ++e) {
-                    h_logits[static_cast<size_t>(t) * E + e] = 0.001f * ((e >= t * 16 && e < t * 16 + 16) ? 1.0f : 0.0f);
+                    h_logits[static_cast<size_t>(t) * E + e] =
+                        0.001f * ((e >= t * k_stride_test && e < t * k_stride_test + k_stride_test) ? 1.0f : 0.0f);
                 }
             }
 
@@ -440,7 +438,7 @@ void run_gpu_tests() {
             CUDA_CHECK(cudaMalloc(&d_logits, h_logits.size() * sizeof(float)));
             CUDA_CHECK(cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice));
 
-            const size_t ids_len = static_cast<size_t>(M) * 16;
+            const size_t ids_len = static_cast<size_t>(M) * k_stride_test;
             std::vector<uint32_t> h_ids_buf(ids_len + 2 * kCanaryElems, kCanary);
             std::vector<uint32_t> h_w_buf(ids_len + 2 * kCanaryElems, kCanary);
             uint32_t *d_ids_raw = nullptr, *d_w_raw = nullptr;
@@ -453,8 +451,8 @@ void run_gpu_tests() {
             float*   d_w   = reinterpret_cast<float*>(d_w_raw + kCanaryElems);
 
             CUDA_CHECK(launch_moe_route_entropy_k16(
-                d_logits, d_biases, d_ids, d_w, kRoutedScale, E, 16, M,
-                4, 16, 0.28f, 0.62f));
+                d_logits, d_biases, d_ids, d_w, kRoutedScale, E, k_stride_test, M,
+                k_min_test, k_stride_test, 0.28f, 0.62f));
             CUDA_CHECK(cudaDeviceSynchronize());
 
             CUDA_CHECK(cudaMemcpy(h_ids_buf.data(), d_ids_raw, h_ids_buf.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
@@ -464,13 +462,13 @@ void run_gpu_tests() {
                 require(h_w_buf[c]   == kCanary && h_w_buf[kCanaryElems + ids_len + c]   == kCanary, "d_w canary clobbered!");
             }
 
-            // Also test build_moe_dedup_kernel<MAX_M> (for M<=8) and build_moe_dedup_m16_kernel (for all M) with k_stride=16!
+            // Also test build_moe_dedup_kernel<MAX_M> (for M<=8) and build_moe_dedup_m16_kernel (for all M) with k_stride!
             int32_t *d_num_u = nullptr, *d_u_exp = nullptr, *d_u_cnt = nullptr, *d_u_toks = nullptr, *d_u_slots = nullptr;
             uint8_t *d_u_mask = nullptr;
             float   *d_u_rws = nullptr;
             CUDA_CHECK(cudaMalloc(&d_num_u, sizeof(int32_t)));
             CUDA_CHECK(cudaMalloc(&d_u_exp, 512 * sizeof(int32_t)));
-            CUDA_CHECK(cudaMalloc(&d_u_mask, 128 * sizeof(uint8_t)));
+            CUDA_CHECK(cudaMalloc(&d_u_mask, 256 * sizeof(uint8_t)));
             CUDA_CHECK(cudaMalloc(&d_u_cnt, 512 * sizeof(int32_t)));
             CUDA_CHECK(cudaMalloc(&d_u_toks, 512 * 16 * sizeof(int32_t)));
             CUDA_CHECK(cudaMalloc(&d_u_slots, 512 * 16 * sizeof(int32_t)));
@@ -479,25 +477,31 @@ void run_gpu_tests() {
             int32_t h_U = 0;
             if (M == 4) {
                 build_moe_dedup_kernel<4><<<1, 32>>>(
-                    d_ids, d_w, d_num_u, d_u_exp, d_u_mask, d_u_slots, d_u_rws, M, 16);
+                    d_ids, d_w, d_num_u, d_u_exp, d_u_mask, d_u_slots, d_u_rws, M, k_stride_test);
                 CUDA_CHECK(cudaDeviceSynchronize());
                 CUDA_CHECK(cudaMemcpy(&h_U, d_num_u, sizeof(int32_t), cudaMemcpyDeviceToHost));
-                require(h_U == M * 16, "M=4 disjoint k=16 mask dedup U != 64");
-            } else if (M == 8) {
+                require(h_U == M * k_stride_test, "M=4 disjoint mask dedup U mismatch");
+            } else if (M == 5) {
+                build_moe_dedup_kernel<5><<<1, 32>>>(
+                    d_ids, d_w, d_num_u, d_u_exp, d_u_mask, d_u_slots, d_u_rws, M, k_stride_test);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                CUDA_CHECK(cudaMemcpy(&h_U, d_num_u, sizeof(int32_t), cudaMemcpyDeviceToHost));
+                require(h_U == M * k_stride_test, "M=5 disjoint k=14 mask dedup U != 70");
+            } else if (M == 7 || M == 8) {
                 build_moe_dedup_kernel<8><<<1, 32>>>(
-                    d_ids, d_w, d_num_u, d_u_exp, d_u_mask, d_u_slots, d_u_rws, M, 16);
+                    d_ids, d_w, d_num_u, d_u_exp, d_u_mask, d_u_slots, d_u_rws, M, k_stride_test);
                 CUDA_CHECK(cudaDeviceSynchronize());
                 CUDA_CHECK(cudaMemcpy(&h_U, d_num_u, sizeof(int32_t), cudaMemcpyDeviceToHost));
-                require(h_U == M * 16, "M=8 disjoint k=16 mask dedup U != 128");
+                require(h_U == M * k_stride_test, "M=7/8 disjoint mask dedup U mismatch");
             }
 
             build_moe_dedup_m16_kernel<<<1, 32>>>(
-                d_ids, d_w, d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws, M, 16, 16);
+                d_ids, d_w, d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws, M, 16, k_stride_test);
             CUDA_CHECK(cudaDeviceSynchronize());
             CUDA_CHECK(cudaMemcpy(&h_U, d_num_u, sizeof(int32_t), cudaMemcpyDeviceToHost));
-            require(h_U == M * 16, "list dedup U != M * 16");
+            require(h_U == M * k_stride_test, "list dedup U != M * k_stride_test");
 
-            // Verify every emitted slot is in [0, M*16) and weight sum per token == 3.16f
+            // Verify every emitted slot is in [0, M*k_stride) and weight sum per token == 3.16f
             std::vector<int32_t> h_cnt(static_cast<size_t>(h_U));
             std::vector<int32_t> h_toks(static_cast<size_t>(h_U) * 16);
             std::vector<int32_t> h_slots(static_cast<size_t>(h_U) * 16);
@@ -514,14 +518,15 @@ void run_gpu_tests() {
                     const int tok = h_toks[static_cast<size_t>(u) * 16 + c];
                     const int sl  = h_slots[static_cast<size_t>(u) * 16 + c];
                     require(tok >= 0 && tok < M, "dedup tok OOB");
-                    require(sl >= tok * 16 && sl < (tok + 1) * 16, "dedup slot OOB");
+                    require(sl >= tok * k_stride_test && sl < (tok + 1) * k_stride_test, "dedup slot OOB");
                     tok_w_sum[static_cast<size_t>(tok)] += h_rws[static_cast<size_t>(u) * 16 + c];
                 }
             }
             for (int t = 0; t < M; ++t) {
                 require(std::fabs(tok_w_sum[static_cast<size_t>(t)] - kRoutedScale) < 1e-5f, "dedup token weight sum != 3.16f");
             }
-            std::printf("  M=%2d: U=%3d (0 canary clobbers, all slots in bounds, sum(w)==3.16f) -> PASS\n", M, h_U);
+            std::printf("  M=%2d (k_stride=%2d): U=%3d (0 canary clobbers, all slots in bounds, sum(w)==3.16f) -> PASS\n",
+                        M, k_stride_test, h_U);
 
             cudaFree(d_num_u); cudaFree(d_u_exp); cudaFree(d_u_mask);
             cudaFree(d_u_cnt); cudaFree(d_u_toks); cudaFree(d_u_slots); cudaFree(d_u_rws);

@@ -1983,10 +1983,10 @@ __global__ void __launch_bounds__(128, 4) moe_w1_fitq_eora_v11_kernel(
     const float eps_e    = (c_eora >= 1.0f) ? 1e-4f : 0.0f;
     const int   eff_M    = (M_tokens < MAX_M) ? M_tokens : MAX_M;
 
-    // LPT order for multi-token dedup
-    __shared__ uint8_t s_cnt_lpt[160];
-    __shared__ uint8_t s_u_order[160];
-    const bool use_lpt = (!is_t1_direct && U <= 160);
+    // LPT order for multi-token dedup (supports up to M=16 x k=16 = 256!)
+    __shared__ uint8_t s_cnt_lpt[256];
+    __shared__ uint8_t s_u_order[256];
+    const bool use_lpt = (!is_t1_direct && U <= 256);
     if (use_lpt) {
         for (int u = tid; u < U; u += 128) {
             uint8_t cv;

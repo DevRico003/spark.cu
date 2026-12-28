@@ -967,9 +967,9 @@ __global__ void __launch_bounds__(128, 4) moe_w1_qtip_eora_v10_kernel(
     const float c_eff    = (c_eora >= 1.0f) ? (c_eora * 1.008f) : c_eora;
     const float eps_e    = (c_eora >= 1.0f) ? 1e-4f : 0.0f;
 
-    __shared__ uint8_t s_cnt_lpt[160];
-    __shared__ uint8_t s_u_order[160];
-    const bool use_lpt = (U <= 160);
+    __shared__ uint8_t s_cnt_lpt[256];
+    __shared__ uint8_t s_u_order[256];
+    const bool use_lpt = (U <= 256);
     if (use_lpt) {
         for (int u = tid; u < U; u += 128) {
             uint8_t c_val;
