@@ -228,6 +228,12 @@ bool ContinuousBatchScheduler::compute_prompt_logprobs(const std::vector<int32_t
     return out.ok;
 }
 
+void ContinuousBatchScheduler::snapshot_tokens(TokenCounters& out) const {
+    std::lock_guard<std::mutex> lk(prefill_metrics_mutex_);
+    out = prefill_metrics_;
+    out.total_completion_tokens = total_completion_tokens_.load(std::memory_order_relaxed);
+}
+
 SchedulerStats ContinuousBatchScheduler::stats() const {
     SchedulerStats s;
     s.active_slots = active_slots_count_.load(std::memory_order_relaxed);
@@ -239,9 +245,7 @@ SchedulerStats ContinuousBatchScheduler::stats() const {
     s.total_failed = total_failed_.load(std::memory_order_relaxed);
     s.total_batch_steps = total_batch_steps_.load(std::memory_order_relaxed);
     s.max_concurrent_batch_observed = max_concurrent_batch_.load(std::memory_order_relaxed);
-    s.total_prompt_tokens = total_prompt_tokens_.load(std::memory_order_relaxed);
-    s.total_cached_prefix_tokens = total_cached_prefix_tokens_.load(std::memory_order_relaxed);
-    s.total_completion_tokens = total_completion_tokens_.load(std::memory_order_relaxed);
+    snapshot_tokens(s);
     s.total_think_guard_closes = total_think_guard_closes_.load(std::memory_order_relaxed);
     s.total_rep_guard_stops = total_rep_guard_stops_.load(std::memory_order_relaxed);
     s.total_prefill_chunks = total_prefill_chunks_.load(std::memory_order_relaxed);
@@ -577,10 +581,10 @@ void ContinuousBatchScheduler::scheduler_loop() {
                                            double prefill_ms,
                                            int32_t first_token,
                                            bool update_active_atomic = true) {
-        total_prompt_tokens_.fetch_add(static_cast<uint64_t>(p_len), std::memory_order_relaxed);
-        total_cached_prefix_tokens_.fetch_add(
-            static_cast<uint64_t>(std::max<int32_t>(0, cached_prefix)),
-            std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(prefill_metrics_mutex_);
+            prefill_metrics_.record_prefill(p_len, cached_prefix, prefill_ms);
+        }
 
         ActiveSlot slot;
         slot.slot_id = sid;
@@ -809,6 +813,12 @@ void ContinuousBatchScheduler::scheduler_loop() {
             } catch (...) {
             }
             slot_in_use_[static_cast<size_t>(sid)] = false;
+            // Teacher-forced completions bypass normal prefill and token emission.
+            if (res.ok) {
+                std::lock_guard<std::mutex> lk(prefill_metrics_mutex_);
+                prefill_metrics_.record_prefill(static_cast<int32_t>(lp_task->prompt_ids.size()), 0, res.prefill_ms);
+                total_completion_tokens_.fetch_add(1, std::memory_order_relaxed);
+            }
             {
                 std::lock_guard<std::mutex> lk(lp_task->mu);
                 lp_task->result = std::move(res);

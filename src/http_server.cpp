@@ -15,11 +15,18 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <iomanip>
 #include <sstream>
 
 namespace chonk {
 
 namespace {
+
+struct ActiveGuard {
+    std::atomic<uint64_t>& count;
+    explicit ActiveGuard(std::atomic<uint64_t>& c) : count(c) { count.fetch_add(1); }
+    ~ActiveGuard() { count.fetch_sub(1); }
+};
 
 int64_t now_epoch_sec() {
     using namespace std::chrono;
@@ -716,18 +723,25 @@ bool HttpServer::dispatch_prompt_logprobs(const std::vector<int32_t>& prompt_ids
     return false;
 }
 
+double TokenCounters::record_prefill(int32_t prompt, int32_t cached, double ms) {
+    if (prompt <= 0) return 0.0;
+    cached = std::clamp<int32_t>(cached, 0, prompt);
+    total_prompt_tokens += prompt;
+    total_cached_prefix_tokens += cached;
+    if (ms <= 0.0 || !std::isfinite(ms)) return 0.0;
+    ++timed_prefills;
+    total_prefill_ms += ms;
+    computed_prefill_tokens += prompt - cached;
+    return (prompt - cached) * 1000.0 / ms;
+}
+
 void HttpServer::record_metrics(const GenerationStats& st) {
     std::lock_guard<std::mutex> lk(metrics_mutex_);
     total_requests_ += 1;
-    total_prompt_tokens_ += static_cast<uint64_t>(std::max(0, st.prompt_tokens));
-    total_cached_prefix_tokens_ += static_cast<uint64_t>(std::max(0, st.cached_prefix_tokens));
-    total_completion_tokens_ += static_cast<uint64_t>(std::max(0, st.completion_tokens));
+    last_prefill_tok_s_ = completed_tokens_.record_prefill(st.prompt_tokens, st.cached_prefix_tokens, st.prefill_ms);
+    completed_tokens_.total_completion_tokens += static_cast<uint64_t>(std::max(0, st.completion_tokens));
     total_mtp_proposed_ += static_cast<uint64_t>(std::max(0, st.mtp_proposed));
     total_mtp_accepted_ += static_cast<uint64_t>(std::max(0, st.mtp_accepted));
-    if (st.prefill_ms > 0.0 && st.prompt_tokens > 0) {
-        total_prefill_ms_ += st.prefill_ms;
-        last_prefill_tok_s_ = st.prompt_tokens / (st.prefill_ms / 1000.0);
-    }
     if (st.decode_ms > 0.0 && st.completion_tokens > 0) {
         total_decode_ms_ += st.decode_ms;
         last_decode_tok_s_ = st.completion_tokens / (st.decode_ms / 1000.0);
@@ -741,23 +755,24 @@ MetricsSnapshot HttpServer::metrics_snapshot() const {
     {
         std::lock_guard<std::mutex> lk(metrics_mutex_);
         s.total_requests = total_requests_;
-        s.total_prompt_tokens = total_prompt_tokens_;
-        s.total_cached_prefix_tokens = total_cached_prefix_tokens_;
-        s.total_completion_tokens = total_completion_tokens_;
+        static_cast<TokenCounters&>(s) = completed_tokens_;
         s.total_mtp_proposed = total_mtp_proposed_;
         s.total_mtp_accepted = total_mtp_accepted_;
         s.last_decode_tok_s = last_decode_tok_s_;
         s.last_prefill_tok_s = last_prefill_tok_s_;
         s.avg_decode_tok_s = (total_decode_ms_ > 0.0)
-                                 ? (static_cast<double>(total_completion_tokens_) / (total_decode_ms_ / 1000.0))
+                                 ? (static_cast<double>(s.total_completion_tokens) / (total_decode_ms_ / 1000.0))
                                  : 0.0;
-        s.avg_prefill_tok_s = (total_prefill_ms_ > 0.0)
-                                  ? (static_cast<double>(total_prompt_tokens_) / (total_prefill_ms_ / 1000.0))
-                                  : 0.0;
         s.mtp_acceptance_rate = (total_mtp_proposed_ > 0)
                                     ? (static_cast<double>(total_mtp_accepted_) / static_cast<double>(total_mtp_proposed_))
                                     : 0.0;
         s.uptime_seconds = static_cast<double>(now_steady_ms() - start_time_ms_) / 1000.0;
+    }
+    // Decode averages use completed requests only. Live counters already include
+    // those requests, so replace the fallback instead of adding to it.
+    if (scheduler_) scheduler_->snapshot_tokens(s);
+    if (s.total_prefill_ms > 0.0) {
+        s.avg_prefill_tok_s = s.computed_prefill_tokens * 1000.0 / s.total_prefill_ms;
     }
     if (kv_metrics_fn_) {
         KvPoolMetrics km = kv_metrics_fn_();
@@ -926,7 +941,9 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
 
     // Prometheus exposition format (sparkDash + vLLM-compatible metric names)
     std::ostringstream oss;
-    oss << "# HELP spark_cu_active_requests Number of currently running inference requests\n"
+    // Preserve small time deltas even after days of cumulative prefill time.
+    oss << std::setprecision(15)
+        << "# HELP spark_cu_active_requests Number of currently running inference requests\n"
         << "# TYPE spark_cu_active_requests gauge\n"
         << "spark_cu_active_requests " << m.active_requests << "\n"
         << "vllm:num_requests_running " << m.active_requests << "\n"
@@ -941,6 +958,10 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
         << "# TYPE spark_cu_prompt_tokens_total counter\n"
         << "spark_cu_prompt_tokens_total " << m.total_prompt_tokens << "\n"
         << "vllm:prompt_tokens_total " << m.total_prompt_tokens << "\n"
+        << "vllm:prompt_tokens_cached_total " << m.total_cached_prefix_tokens << "\n"
+        << "vllm:request_prefill_time_seconds_count " << m.timed_prefills << "\n"
+        << "vllm:request_prefill_time_seconds_sum " << m.total_prefill_ms / 1000.0 << "\n"
+        << "vllm:request_prefill_kv_computed_tokens_sum " << m.computed_prefill_tokens << "\n"
         << "# HELP spark_cu_completion_tokens_total Total completion tokens generated\n"
         << "# TYPE spark_cu_completion_tokens_total counter\n"
         << "spark_cu_completion_tokens_total " << m.total_completion_tokens << "\n"
@@ -949,7 +970,7 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
         << "# TYPE spark_cu_decode_tokens_per_second gauge\n"
         << "spark_cu_decode_tokens_per_second " << m.last_decode_tok_s << "\n"
         << "spark_cu_avg_decode_tokens_per_second " << m.avg_decode_tok_s << "\n"
-        << "# HELP spark_cu_prefill_tokens_per_second Latest request prefill throughput (tok/s)\n"
+        << "# HELP spark_cu_prefill_tokens_per_second Latest completed request uncached prefill throughput (tok/s)\n"
         << "# TYPE spark_cu_prefill_tokens_per_second gauge\n"
         << "spark_cu_prefill_tokens_per_second " << m.last_prefill_tok_s << "\n"
         << "spark_cu_avg_prefill_tokens_per_second " << m.avg_prefill_tok_s << "\n"
@@ -1159,6 +1180,7 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
 
     const int64_t created = now_epoch_sec();
 
+    ActiveGuard active_guard(active_requests_);
     // Teacher-forced prompt logprobs path (`echo=true, logprobs=1` or `prompt_logprobs>=0`)
     if ((want_echo && want_logprobs) || want_prompt_logprobs) {
         PromptLogprobsResult lp_res;
@@ -1563,11 +1585,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         return;
     }
 
-    struct ActiveGuard {
-        std::atomic<uint64_t>& c;
-        explicit ActiveGuard(std::atomic<uint64_t>& a) : c(a) { c.fetch_add(1); }
-        ~ActiveGuard() { c.fetch_sub(1); }
-    } active_guard(active_requests_);
+    ActiveGuard active_guard(active_requests_);
 
     const int64_t created = now_epoch_sec();
     GenerationStats stats;
@@ -1898,11 +1916,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         req.sampling.max_tokens = std::max<int32_t>(1, limit - prompt_toks);
     }
 
-    struct ActiveGuard {
-        std::atomic<uint64_t>& c;
-        explicit ActiveGuard(std::atomic<uint64_t>& a) : c(a) { c.fetch_add(1); }
-        ~ActiveGuard() { c.fetch_sub(1); }
-    } active_guard(active_requests_);
+    ActiveGuard active_guard(active_requests_);
 
     GenerationStats stats;
     stats.prompt_tokens = prompt_toks;

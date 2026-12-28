@@ -287,9 +287,70 @@ static std::string raw_http_call(int port, const std::string& raw_req) {
     return resp;
 }
 
+// Scrape from inside each decode step so the HTTP request cannot finish before
+// the sample, even when the mock backend runs faster than the polling thread.
+static int test_live_metrics(const std::string& tekken_path) {
+    struct ScrapingBackend : MockBatchBackend {
+        int port = 0;
+        std::vector<std::string> samples;
+        std::string scrape() const {
+            return raw_http_call(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        }
+        std::vector<BatchStepOutput> step_batch(const std::vector<SlotDescriptor>& slots) override {
+            samples.push_back(scrape());
+            return MockBatchBackend::step_batch(slots);
+        }
+    } backend;
+    TekkenTokenizer tok;
+    std::string err;
+    CHECK(tok.load(tekken_path, &err));
+    ContinuousBatchScheduler sched(backend);
+    HttpServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    HttpServer srv(cfg, tok, sched);
+    backend.port = srv.start(&err);
+    CHECK(backend.port > 0);
+    sched.start();
+
+    // Warm the cache, then reuse three of four prompt tokens. Each prefill takes 1 ms.
+    auto generate = [&](int last, int count) {
+        const std::string body = "{\"prompt\":[42,43,44," + std::to_string(last) +
+            "],\"add_special_tokens\":false,\"max_tokens\":" + std::to_string(count) + ",\"stream\":true}";
+        return raw_http_call(backend.port, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+            "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
+    };
+    CHECK(generate(45, 1).find("[DONE]") != std::string::npos);
+    CHECK(generate(46, 3).find("[DONE]") != std::string::npos);
+    const auto done = backend.scrape();
+    srv.stop();
+    sched.stop();
+
+    CHECK(backend.samples.size() == 2);
+    const auto& first = backend.samples[0];
+    CHECK(first.find("vllm:num_requests_running 1\n") != std::string::npos);
+    CHECK(first.find("spark_cu_requests_total 1\n") != std::string::npos);
+    CHECK(first.find("vllm:prompt_tokens_total 8\n") != std::string::npos);
+    CHECK(first.find("vllm:prompt_tokens_cached_total 3\n") != std::string::npos);
+    CHECK(first.find("vllm:request_prefill_time_seconds_count 2\n") != std::string::npos);
+    CHECK(first.find("vllm:request_prefill_time_seconds_sum 0.002\n") != std::string::npos);
+    CHECK(first.find("vllm:request_prefill_kv_computed_tokens_sum 5\n") != std::string::npos);
+    CHECK(first.find("vllm:generation_tokens_total 2\n") != std::string::npos);
+    CHECK(backend.samples[1].find("vllm:generation_tokens_total 3\n") != std::string::npos);
+    CHECK(done.find("spark_cu_requests_total 2\n") != std::string::npos);
+    CHECK(done.find("vllm:generation_tokens_total 4\n") != std::string::npos);
+    CHECK(done.find("vllm:prompt_tokens_total 8\n") != std::string::npos);
+    CHECK(done.find("spark_cu_prefill_tokens_per_second 1000\n") != std::string::npos);
+    CHECK(done.find("spark_cu_avg_prefill_tokens_per_second 2500\n") != std::string::npos);
+    std::printf("[PASS] Live decode, cache-aware prefill and no double counting at completion\n");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     const std::string tekken_path =
         (argc > 1) ? std::string(argv[1]) : std::string("../meta/tekken.json");
+    CHECK(test_live_metrics(tekken_path) == 0);
+    if (argc > 2 && std::string(argv[2]) == "--metrics-only") return 0;
     // 1. 4 concurrent streaming requests (MAX_BATCH = 4) + prefix cache reuse
     {
         MockBatchBackend backend(4, 1500); // 1.5 ms/step so all 4 overlap cleanly in step_batch!
@@ -332,6 +393,9 @@ int main(int argc, char** argv) {
         CHECK(backend.peak_batch() == 4);
         CHECK(sst.max_concurrent_batch_observed == 4);
         CHECK(sst.total_completed == 4);
+        CHECK(sst.total_completion_tokens == 60);
+        CHECK(sst.timed_prefills == 4);
+        CHECK(sst.computed_prefill_tokens == 16);
         CHECK(sst.total_cached_prefix_tokens >= 24); // at least 3 * 8 shared prefix tokens!
         CHECK(backend.active_in_backend() == 0);
         CHECK(backend.prefill_calls() == backend.free_calls());
