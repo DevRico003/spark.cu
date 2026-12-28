@@ -385,7 +385,7 @@ class DFlash2Layer(nn.Module):
         v_c = self._lin(c_ctx, self.v_proj, h16).view(bsz, l_ctx, self.cfg.num_key_value_heads, self.cfg.head_dim)
         k_c = rms_norm(k_c, self.k_norm, self.cfg.rms_norm_eps)
         if self.use_rope:
-            k_c = apply_qwen3_half_rope(k_c, ctx_pos, self.cfg.rope_theta)
+            k_c = apply_qwen3_half_rope(k_c.float(), ctx_pos, self.cfg.rope_theta)
         return k_c, v_c
 
     def forward(
@@ -415,10 +415,10 @@ class DFlash2Layer(nn.Module):
         q = rms_norm(q, self.q_norm, self.cfg.rms_norm_eps)
         kn = rms_norm(kn, self.k_norm, self.cfg.rms_norm_eps)
         if self.use_rope:
-            q = apply_qwen3_half_rope(q, blk_pos, self.cfg.rope_theta)
-            kn = apply_qwen3_half_rope(kn, blk_pos, self.cfg.rope_theta)
+            q = apply_qwen3_half_rope(q.float(), blk_pos, self.cfg.rope_theta)
+            kn = apply_qwen3_half_rope(kn.float(), blk_pos, self.cfg.rope_theta)
 
-        k_all = torch.cat([k_ctx, kn], dim=1)  # [B, L_ctx + B_blk, H_kv, Dh]
+        k_all = torch.cat([k_ctx.float(), kn.float()], dim=1)  # [B, L_ctx + B_blk, H_kv, Dh]
         v_all = torch.cat([v_ctx, vn], dim=1)
         l_ctx = k_ctx.shape[1]
 
@@ -427,34 +427,55 @@ class DFlash2Layer(nn.Module):
         k_rep = k_all.unsqueeze(3).expand(bsz, l_ctx + blk_len, n_kvh, rep, dh).reshape(bsz, l_ctx + blk_len, n_qh, dh)
         v_rep = v_all.unsqueeze(3).expand(bsz, l_ctx + blk_len, n_kvh, rep, dh).reshape(bsz, l_ctx + blk_len, n_qh, dh)
 
-        # Build exact sliding / causal attention mask [B_blk, L_ctx + B_blk]
-        # Context keys have positions `ctx_pos`; block keys have positions `blk_pos`
-        q_p = blk_pos[:, None]  # [B_blk, 1]
-        k_ctx_p = ctx_pos[None, :]  # [1, L_ctx]
-        if self.is_sliding and self.cfg.sliding_window > 0:
-            # Strict 1M-safe sliding window: only attend to ctx keys within `sliding_window`!
-            ctx_allow = (k_ctx_p <= q_p) & ((q_p - k_ctx_p) < int(self.cfg.sliding_window))
-        else:
-            ctx_allow = k_ctx_p <= q_p
+        # Build exact sliding / causal attention mask (supports both 1D [L] and 2D [B, L] positions)
+        if ctx_pos.ndim == 1 and blk_pos.ndim == 1:
+            q_p = blk_pos[:, None]  # [B_blk, 1]
+            k_ctx_p = ctx_pos[None, :]  # [1, L_ctx]
+            if self.is_sliding and self.cfg.sliding_window > 0:
+                # Strict 1M-safe sliding window: only attend to ctx keys within `sliding_window`!
+                ctx_allow = (k_ctx_p <= q_p) & ((q_p - k_ctx_p) < int(self.cfg.sliding_window))
+            else:
+                ctx_allow = k_ctx_p <= q_p
 
-        if self.cfg.is_causal:
-            blk_allow = blk_pos[None, :] <= q_p
-        else:
-            blk_allow = torch.ones((blk_len, blk_len), dtype=torch.bool, device=h.device)
+            if self.cfg.is_causal:
+                blk_allow = blk_pos[None, :] <= q_p
+            else:
+                blk_allow = torch.ones((blk_len, blk_len), dtype=torch.bool, device=h.device)
 
-        allow_mask = torch.cat([ctx_allow, blk_allow], dim=1)  # [B_blk, L_ctx + B_blk]
-        attn_bias = torch.where(
-            allow_mask,
-            torch.zeros((blk_len, l_ctx + blk_len), dtype=torch.float32, device=h.device),
-            torch.full((blk_len, l_ctx + blk_len), -1e9, dtype=torch.float32, device=h.device),
-        )
+            allow_mask = torch.cat([ctx_allow, blk_allow], dim=1)  # [B_blk, L_ctx + B_blk]
+            attn_bias = torch.where(
+                allow_mask,
+                torch.zeros((blk_len, l_ctx + blk_len), dtype=torch.float32, device=h.device),
+                torch.full((blk_len, l_ctx + blk_len), -1e9, dtype=torch.float32, device=h.device),
+            )[None, None, :, :]
+        else:
+            cp = ctx_pos if ctx_pos.ndim == 2 else ctx_pos.unsqueeze(0).expand(bsz, -1)
+            bp = blk_pos if blk_pos.ndim == 2 else blk_pos.unsqueeze(0).expand(bsz, -1)
+            q_p = bp[:, :, None]      # [B, B_blk, 1]
+            k_ctx_p = cp[:, None, :]  # [B, 1, L_ctx]
+            if self.is_sliding and self.cfg.sliding_window > 0:
+                ctx_allow = (k_ctx_p <= q_p) & ((q_p - k_ctx_p) < int(self.cfg.sliding_window))
+            else:
+                ctx_allow = k_ctx_p <= q_p
+
+            if self.cfg.is_causal:
+                blk_allow = bp[:, None, :] <= q_p
+            else:
+                blk_allow = torch.ones((bsz, blk_len, blk_len), dtype=torch.bool, device=h.device)
+
+            allow_mask = torch.cat([ctx_allow, blk_allow], dim=-1)  # [B, B_blk, L_ctx + B_blk]
+            attn_bias = torch.where(
+                allow_mask,
+                torch.zeros((bsz, blk_len, l_ctx + blk_len), dtype=torch.float32, device=h.device),
+                torch.full((bsz, blk_len, l_ctx + blk_len), -1e9, dtype=torch.float32, device=h.device),
+            ).unsqueeze(1)  # [B, 1, B_blk, L_ctx + B_blk]
 
         # Scaled dot-product attention in FP32 for exact numerical stability
         qt = q.transpose(1, 2).float()      # [B, H_q, B_blk, Dh]
         kt = k_rep.transpose(1, 2).float()  # [B, H_q, L_tot, Dh]
         vt = v_rep.transpose(1, 2).float()
         scores = torch.matmul(qt, kt.transpose(-2, -1)) * (1.0 / math.sqrt(float(dh)))
-        scores = scores + attn_bias[None, None, :, :]
+        scores = scores + attn_bias
         probs = torch.softmax(scores, dim=-1)
         ao_h = torch.matmul(probs, vt).transpose(1, 2).reshape(bsz, blk_len, n_qh * dh).to(h.dtype)
 
@@ -554,6 +575,66 @@ class DFlash2DraftModel(nn.Module):
                 )
             else:
                 h = layer(h, k_ctx, v_ctx, ctx_pos, blk_pos, self.h16)
+
+        # 4. Final RMSNorm on draft slots 1..blk_len-1 + logits
+        h_draft = rms_norm(h[:, 1:, :], self.norm, self.cfg.rms_norm_eps)
+        logits = self.lm_head(h_draft.to(self.lm_head.weight.dtype))
+        return logits, h_draft
+
+    def forward_multi_anchor(
+        self,
+        seq_taps: torch.Tensor,          # [B, L_full, 5 * D] (or [B, L_full, 5, D])
+        anchor_positions: torch.Tensor,  # [B, A] int64, each in [ctx_len, L_full]
+        anchor_ids: torch.Tensor,        # [B, A] or [B * A] int64
+        ctx_len: int,
+        block_size: Optional[int] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Multi-anchor sequence reuse: runs `fc` and per-layer `k_proj/v_proj` ONCE on `[B, L_full]`,
+        then slices `A` anchor windows `[anc - ctx_len : anc]` and drafts `[B*A, B_blk-1]` in parallel.
+        Exact shift-invariant RoPE matches calling single-anchor `forward` `A` times!"""
+        bsz, l_full = seq_taps.shape[:2]
+        if seq_taps.ndim == 4:
+            seq_taps = seq_taps.reshape(bsz, l_full, -1)
+        n_anc = int(anchor_positions.shape[1])
+        l_ctx = int(ctx_len)
+        blk_len = int(block_size if block_size is not None else self.cfg.block_size)
+        device = seq_taps.device
+
+        # 1. Project full sequence taps ONCE (`fc` 5*D -> D amortized A times!)
+        c_all = self.project_taps(seq_taps)  # [B, L_full, D]
+        full_pos = torch.arange(0, l_full, dtype=torch.int64, device=device)
+
+        anc_pos = anchor_positions.to(device=device, dtype=torch.int64)  # [B, A]
+        ctx_offsets = torch.arange(-l_ctx, 0, dtype=torch.int64, device=device)
+        gather_idx = anc_pos.unsqueeze(-1) + ctx_offsets[None, None, :]  # [B, A, L_ctx]
+        b_idx = torch.arange(bsz, dtype=torch.int64, device=device)[:, None, None]
+        ctx_pos_2d = gather_idx.reshape(bsz * n_anc, l_ctx)
+        blk_offsets = torch.arange(0, blk_len, dtype=torch.int64, device=device)
+        blk_pos_2d = anc_pos.reshape(bsz * n_anc, 1) + blk_offsets[None, :]
+
+        # 2. Construct noise blocks [B * A, blk_len, D]
+        anc_flat = anchor_ids.reshape(bsz * n_anc).to(device=device, dtype=torch.int64)
+        block_ids = torch.full((bsz * n_anc, blk_len), int(self.cfg.mask_token_id), dtype=torch.int64, device=device)
+        block_ids[:, 0] = anc_flat
+        h = self.embed_tokens(block_ids).to(c_all.dtype)
+
+        # 3. 5 layers: project context K/V ONCE per layer over [B, L_full], then slice each anchor window
+        n_kvh = self.cfg.num_key_value_heads
+        dh = self.cfg.head_dim
+        for layer in self.layers:
+            k_all, v_all = layer.project_ctx_kv(c_all, full_pos, self.h16)  # [B, L_full, H_kv, Dh]
+            k_ctx = k_all[b_idx, gather_idx].reshape(bsz * n_anc, l_ctx, n_kvh, dh)
+            v_ctx = v_all[b_idx, gather_idx].reshape(bsz * n_anc, l_ctx, n_kvh, dh)
+            if self.use_grad_checkpoint and self.training:
+                h = grad_checkpoint(
+                    lambda h_in, kc, vc, _l=layer: _l(h_in, kc, vc, ctx_pos_2d, blk_pos_2d, self.h16),
+                    h,
+                    k_ctx,
+                    v_ctx,
+                    use_reentrant=False,
+                )
+            else:
+                h = layer(h, k_ctx, v_ctx, ctx_pos_2d, blk_pos_2d, self.h16)
 
         # 4. Final RMSNorm on draft slots 1..blk_len-1 + logits
         h_draft = rms_norm(h[:, 1:, :], self.norm, self.cfg.rms_norm_eps)
@@ -724,6 +805,46 @@ def compute_streak_weighted_ce(
     return loss, {"acc_early": acc_early, "acc_all": acc_all, "e_streak": exp_streak}
 
 
+def compute_soft_kl_topk_loss(
+    logits: torch.Tensor,                   # [B, M, V]
+    teacher_ids: torch.Tensor,              # [B, M, K] int64
+    teacher_logits: torch.Tensor,           # [B, M, K] fp16/bf16/fp32
+    targets: Optional[torch.Tensor] = None, # [B, M] int64 (-100 ignored)
+    kl_temp: float = 1.0,
+    decay_gamma: float = 0.85,
+    early_positions: int = 4,
+    early_boost: float = 1.75,
+) -> torch.Tensor:
+    """Memory-efficient exact Top-K forward Soft-KL loss using exact full-vocab student logsumexp.
+
+    Computes `KL(P_teacher_topK || P_student_full)` weighted by streak position weights.
+    Non-negative (up to fp32 eps) and pushes down all non-top-K vocab logits via exact `logsumexp`.
+    """
+    bsz, m_pos, vocab = logits.shape
+    t_val = float(kl_temp)
+    if t_val <= 0.0:
+        raise ValueError(f"kl_temp must be > 0, got {kl_temp}")
+    scaled = logits.float() if t_val == 1.0 else (logits.float() / t_val)
+    lse = torch.logsumexp(scaled, dim=-1, keepdim=True)  # [B, M, 1]
+    s_top = torch.gather(scaled, -1, teacher_ids.to(torch.int64).clamp(0, vocab - 1))  # [B, M, K]
+    log_p_s_top = s_top - lse
+
+    t_scaled = teacher_logits.float() if t_val == 1.0 else (teacher_logits.float() / t_val)
+    log_p_t = F.log_softmax(t_scaled, dim=-1)
+    p_t = F.softmax(t_scaled, dim=-1)
+    kl_pos = (p_t * (log_p_t - log_p_s_top)).sum(dim=-1) * (t_val * t_val)  # [B, M]
+
+    pos_w = compute_streak_position_weights(
+        m_pos, decay_gamma=decay_gamma, early_positions=early_positions, early_boost=early_boost, device=logits.device
+    )
+    if targets is not None:
+        valid = (targets >= 0).float()
+    else:
+        valid = torch.ones((bsz, m_pos), dtype=torch.float32, device=logits.device)
+    w_eff = valid * pos_w[None, :]
+    return (kl_pos * w_eff).sum() / w_eff.sum().clamp_min(1.0)
+
+
 # ============================================================================
 # 5. 2-Stage Parameter Freezing & Cosine LR Helpers (Blackfrost Fast Adapter)
 # ============================================================================
@@ -770,15 +891,18 @@ def cosine_lr_multiplier(step: int, total_steps: int, warmup_steps: int = 0, min
 
 
 # ============================================================================
-# 6. On-Policy Trace Cache Loader (CHDF0005 memmap, .pt, or JSONL) & Training Loops
+# 6. On-Policy Trace Cache Loader (CHDF0005/CHDF0006 memmap, .pt, or JSONL) & Training Loops
 # ============================================================================
 CHDF_MAGIC = b"CHDF0005"
+CHDF_MAGIC_V5 = b"CHDF0005"
+CHDF_MAGIC_V6 = b"CHDF0006"
 CHDF_HDR_FMT = "<8sIIIIIII28s"
 CHDF_HDR_SIZE = struct.calcsize(CHDF_HDR_FMT)
 
 
 class Chdf5TapDataset:
-    """Zero-RAM-bloat multi-shard streaming memmap reader for `spark-cu --dump-dflash2-5tap` (`CHDF0005`)."""
+    """Zero-RAM-bloat multi-shard streaming memmap reader for `spark-cu --dump-dflash2-5tap`
+    supporting both `CHDF0005` (5-tap hidden states) and `CHDF0006` (5-tap + exact Top-K FP16 teacher logits)."""
 
     def __init__(
         self,
@@ -799,23 +923,56 @@ class Chdf5TapDataset:
         self.block_size = int(block_size)
         self.assistant_only = bool(assistant_only)
         self.einst_token_id = int(einst_token_id)
-        self._shards: List[Tuple[int, np.memmap, int, int, int]] = []
+        # Each shard tuple: (n_seqs, mm, seq_len, tok_bytes, tap_bytes, topk_ids_bytes, rec_stride)
+        self._shards: List[Tuple[int, np.memmap, int, int, int, int, int]] = []
         self.n_seqs = 0
         self.seq_len = 0
         self.hidden_dim = 0
         self.n_taps = 0
         self.vocab_size = 0
-        for p in path_list:
+        self.has_topk = False
+        self.topk = 0
+        self._printed_topk_sanity = False
+
+        for idx, p in enumerate(path_list):
             with open(p, "rb") as fp:
                 hdr = fp.read(CHDF_HDR_SIZE)
-            magic, n_seqs, seq_len, hidden_dim, n_taps, _topk, vocab_size, _dtype, _res = struct.unpack(CHDF_HDR_FMT, hdr)
-            if magic != CHDF_MAGIC:
-                raise ValueError(f"Expected CHDF0005 magic in {p}, got {magic!r}")
+            if len(hdr) != CHDF_HDR_SIZE:
+                raise ValueError(f"Truncated CHDF header in {p}")
+            magic, n_seqs, seq_len, hidden_dim, n_taps, hdr_topk, vocab_size, _dtype, _res = struct.unpack(CHDF_HDR_FMT, hdr)
+            if magic == CHDF_MAGIC_V5:
+                shard_has_topk = False
+                shard_topk = 0
+            elif magic == CHDF_MAGIC_V6:
+                shard_has_topk = True
+                shard_topk = int(hdr_topk)
+                if shard_topk <= 0:
+                    raise ValueError(f"CHDF0006 file {p} has invalid topk={shard_topk}")
+            else:
+                raise ValueError(f"Expected CHDF0005 or CHDF0006 magic in {p}, got {magic!r}")
+
+            if idx == 0:
+                self.has_topk = shard_has_topk
+                self.topk = shard_topk
+            else:
+                if shard_has_topk != self.has_topk or shard_topk != self.topk:
+                    raise ValueError(
+                        f"Mixed CHDF format across shards: {p} has (has_topk={shard_has_topk}, topk={shard_topk}) "
+                        f"vs first shard (has_topk={self.has_topk}, topk={self.topk})"
+                    )
+
             rec_tok_bytes = int(seq_len) * 4
-            rec_tap_elems = int(seq_len) * int(n_taps) * int(hidden_dim)
-            rec_stride = rec_tok_bytes + rec_tap_elems * 2
+            rec_tap_bytes = int(seq_len) * int(n_taps) * int(hidden_dim) * 2
+            rec_topk_ids_bytes = (int(seq_len) * shard_topk * 4) if shard_has_topk else 0
+            rec_topk_logits_bytes = (int(seq_len) * shard_topk * 2) if shard_has_topk else 0
+            rec_stride = rec_tok_bytes + rec_tap_bytes + rec_topk_ids_bytes + rec_topk_logits_bytes
+            expected_bytes = CHDF_HDR_SIZE + int(n_seqs) * rec_stride
+            actual_bytes = p.stat().st_size
+            if actual_bytes < expected_bytes:
+                raise ValueError(f"Truncated CHDF file {p}: got {actual_bytes} B, expected >= {expected_bytes} B")
+
             mm = np.memmap(p, dtype=np.uint8, mode="r", offset=CHDF_HDR_SIZE)
-            self._shards.append((int(n_seqs), mm, int(seq_len), rec_tok_bytes, rec_stride))
+            self._shards.append((int(n_seqs), mm, int(seq_len), rec_tok_bytes, rec_tap_bytes, rec_topk_ids_bytes, rec_stride))
             self.n_seqs += int(n_seqs)
             self.seq_len = int(seq_len)
             self.hidden_dim = int(hidden_dim)
@@ -824,47 +981,143 @@ class Chdf5TapDataset:
         self.ctx_len = int(min(ctx_len, max(16, self.seq_len - self.block_size - 1)))
         self.rng = np.random.default_rng(seed)
 
-    def _get_seq(self, g_idx: int) -> Tuple[np.ndarray, np.ndarray, int]:
+    def _get_seq(
+        self, g_idx: int
+    ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], int]:
         rem = g_idx
-        for n_s, mm, sl, rtb, rs in self._shards:
+        for n_s, mm, sl, rtb, rtapb, rtidb, rs in self._shards:
             if rem < n_s:
                 base = rem * rs
                 toks = np.frombuffer(mm[base : base + rtb], dtype="<i4")
-                taps_u16 = np.frombuffer(mm[base + rtb : base + rs], dtype="<u2").reshape(sl, self.n_taps * self.hidden_dim)
-                return toks, taps_u16, sl
+                tap_off = base + rtb
+                taps_u16 = np.frombuffer(mm[tap_off : tap_off + rtapb], dtype="<u2").reshape(
+                    sl, self.n_taps * self.hidden_dim
+                )
+                if self.has_topk:
+                    tid_off = tap_off + rtapb
+                    tlog_off = tid_off + rtidb
+                    topk_ids = np.frombuffer(mm[tid_off : tlog_off], dtype="<i4").reshape(sl, self.topk)
+                    topk_logits = np.frombuffer(mm[tlog_off : base + rs], dtype="<f2").reshape(sl, self.topk)
+                else:
+                    topk_ids = None
+                    topk_logits = None
+                return toks, taps_u16, topk_ids, topk_logits, sl
             rem -= n_s
         raise IndexError(g_idx)
 
-    def sample_batch(self, batch_size: int, device: torch.device, dtype: torch.dtype = torch.bfloat16) -> Dict[str, torch.Tensor]:
+    def _anchor_bounds(self, toks: np.ndarray, sl: int, l_ctx: int, m_pos: int) -> Tuple[int, int]:
+        lo = l_ctx
+        hi = max(l_ctx + 1, sl - m_pos)
+        if self.assistant_only:
+            # Sample strictly inside assistant completion after last [/INST] (token 4 in Tekken v15)
+            hits = np.flatnonzero(toks == self.einst_token_id)
+            if len(hits) > 0:
+                a_start = int(hits[-1]) + 1
+                if a_start < hi:
+                    lo = max(l_ctx, a_start)
+        return lo, hi
+
+    def _maybe_print_topk_sanity(self, target_ids: torch.Tensor, teacher_ids: torch.Tensor) -> None:
+        if self._printed_topk_sanity:
+            return
+        self._printed_topk_sanity = True
+        in_topk = (teacher_ids == target_ids.unsqueeze(-1)).any(dim=-1).float().mean().item()
+        top1_acc = (teacher_ids[..., 0] == target_ids).float().mean().item()
+        print(
+            f"[Chdf5TapDataset CHDF0006 sanity] first-batch mean(target in teacher_top{self.topk})="
+            f"{in_topk * 100.0:.2f}% | teacher_top1==target={top1_acc * 100.0:.2f}%",
+            flush=True,
+        )
+
+    def sample_batch(
+        self,
+        batch_size: int,
+        device: torch.device,
+        dtype: torch.dtype = torch.bfloat16,
+        anchors_per_seq: int = 1,
+    ) -> Dict[str, Any]:
         B = int(batch_size)
-        K = self.block_size - 1
+        A = max(1, int(anchors_per_seq))
+        M = self.block_size - 1
         L = self.ctx_len
-        taps_out = torch.empty((B, L, self.n_taps * self.hidden_dim), dtype=dtype)
-        anc_out = torch.empty((B,), dtype=torch.int64)
-        tgt_out = torch.empty((B, K), dtype=torch.int64)
+
+        if A == 1:
+            taps_out = torch.empty((B, L, self.n_taps * self.hidden_dim), dtype=dtype)
+            anc_out = torch.empty((B,), dtype=torch.int64)
+            tgt_out = torch.empty((B, M), dtype=torch.int64)
+            t_ids_out = torch.empty((B, M, self.topk), dtype=torch.int64) if self.has_topk else None
+            t_log_out = torch.empty((B, M, self.topk), dtype=torch.float16) if self.has_topk else None
+            for b in range(B):
+                s = int(self.rng.integers(0, self.n_seqs))
+                toks, taps_u16, topk_ids, topk_logits, sl = self._get_seq(s)
+                lo, hi = self._anchor_bounds(toks, sl, L, M)
+                anc_pos = int(self.rng.integers(lo, max(lo + 1, hi)))
+                ctx_slice = taps_u16[anc_pos - L : anc_pos].copy()
+                taps_bf16 = torch.from_numpy(ctx_slice).view(torch.bfloat16)
+                taps_out[b] = taps_bf16.to(dtype)
+                anc_out[b] = int(toks[anc_pos])
+                tgt_out[b] = torch.from_numpy(toks[anc_pos + 1 : anc_pos + 1 + M].astype(np.int64))
+                if self.has_topk and topk_ids is not None and topk_logits is not None:
+                    # Position `anc_pos + m` predicts `toks[anc_pos + 1 + m]` == `target_ids[m]`
+                    t_ids_out[b] = torch.from_numpy(topk_ids[anc_pos : anc_pos + M].astype(np.int64))
+                    t_log_out[b] = torch.from_numpy(topk_logits[anc_pos : anc_pos + M].copy())
+            batch: Dict[str, Any] = {
+                "ctx_taps": taps_out.to(device, non_blocking=True),
+                "anchor_ids": anc_out.to(device, non_blocking=True),
+                "target_ids": tgt_out.to(device, non_blocking=True),
+            }
+            if self.has_topk and t_ids_out is not None and t_log_out is not None:
+                self._maybe_print_topk_sanity(tgt_out, t_ids_out)
+                batch["teacher_ids"] = t_ids_out.to(device, non_blocking=True)
+                batch["teacher_logits"] = t_log_out.to(device, non_blocking=True)
+            return batch
+
+        # Multi-anchor sequence reuse (A > 1): load full prefix taps once per sequence and sample A anchors
+        seqs_data = []
+        anc_pos_arr = np.empty((B, A), dtype=np.int64)
         for b in range(B):
             s = int(self.rng.integers(0, self.n_seqs))
-            toks, taps_u16, sl = self._get_seq(s)
-            lo = L
-            hi = max(L + 1, sl - K)
-            if self.assistant_only:
-                # Sample strictly inside assistant completion after last [/INST] (token 4 in Tekken v15)
-                hits = np.flatnonzero(toks == self.einst_token_id)
-                if len(hits) > 0:
-                    a_start = int(hits[-1]) + 1
-                    if a_start < hi:
-                        lo = max(L, a_start)
-            anc_pos = int(self.rng.integers(lo, max(lo + 1, hi)))
-            ctx_slice = taps_u16[anc_pos - L : anc_pos].copy()
-            taps_bf16 = torch.from_numpy(ctx_slice).view(torch.bfloat16)
-            taps_out[b] = taps_bf16.to(dtype)
-            anc_out[b] = int(toks[anc_pos])
-            tgt_out[b] = torch.from_numpy(toks[anc_pos + 1 : anc_pos + 1 + K].astype(np.int64))
-        return {
-            "ctx_taps": taps_out.to(device, non_blocking=True),
+            toks, taps_u16, topk_ids, topk_logits, sl = self._get_seq(s)
+            lo, hi = self._anchor_bounds(toks, sl, L, M)
+            span = max(1, hi - lo)
+            if span >= A:
+                chosen = np.sort(self.rng.choice(np.arange(lo, hi, dtype=np.int64), size=A, replace=False))
+            else:
+                chosen = np.sort(self.rng.integers(lo, max(lo + 1, hi), size=A, dtype=np.int64))
+            anc_pos_arr[b] = chosen
+            seqs_data.append((toks, taps_u16, topk_ids, topk_logits, sl))
+
+        l_full = int(max(L, int(anc_pos_arr.max())))
+        seq_taps_out = torch.empty((B, l_full, self.n_taps * self.hidden_dim), dtype=dtype)
+        anc_out = torch.empty((B * A,), dtype=torch.int64)
+        tgt_out = torch.empty((B * A, M), dtype=torch.int64)
+        t_ids_out = torch.empty((B * A, M, self.topk), dtype=torch.int64) if self.has_topk else None
+        t_log_out = torch.empty((B * A, M, self.topk), dtype=torch.float16) if self.has_topk else None
+
+        for b, (toks, taps_u16, topk_ids, topk_logits, _sl) in enumerate(seqs_data):
+            seq_slice = taps_u16[:l_full].copy()
+            seq_taps_out[b] = torch.from_numpy(seq_slice).view(torch.bfloat16).to(dtype)
+            for a in range(A):
+                ba = b * A + a
+                p = int(anc_pos_arr[b, a])
+                anc_out[ba] = int(toks[p])
+                tgt_out[ba] = torch.from_numpy(toks[p + 1 : p + 1 + M].astype(np.int64))
+                if self.has_topk and topk_ids is not None and topk_logits is not None:
+                    t_ids_out[ba] = torch.from_numpy(topk_ids[p : p + M].astype(np.int64))
+                    t_log_out[ba] = torch.from_numpy(topk_logits[p : p + M].copy())
+
+        batch = {
+            "seq_taps": seq_taps_out.to(device, non_blocking=True),
+            "anchor_positions": torch.from_numpy(anc_pos_arr).to(device, non_blocking=True),
+            "ctx_len": L,
             "anchor_ids": anc_out.to(device, non_blocking=True),
             "target_ids": tgt_out.to(device, non_blocking=True),
         }
+        if self.has_topk and t_ids_out is not None and t_log_out is not None:
+            self._maybe_print_topk_sanity(tgt_out, t_ids_out)
+            batch["teacher_ids"] = t_ids_out.to(device, non_blocking=True)
+            batch["teacher_logits"] = t_log_out.to(device, non_blocking=True)
+        return batch
 
 
 def compute_selector_bilinear_loss(
@@ -980,34 +1233,65 @@ def load_dflash2_trace_batches(
     raise ValueError(f"Unsupported trace format: {p} (expected .bin CHDF0005, .pt, or .jsonl)")
 
 
-def _get_batch(batches: Any, step: int, batch_size: int, device: torch.device, dtype: torch.dtype) -> Dict[str, torch.Tensor]:
+def _get_batch(
+    batches: Any,
+    step: int,
+    batch_size: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    anchors_per_seq: int = 1,
+) -> Dict[str, Any]:
     if isinstance(batches, Chdf5TapDataset):
-        return batches.sample_batch(batch_size, device=device, dtype=dtype)
+        return batches.sample_batch(batch_size, device=device, dtype=dtype, anchors_per_seq=anchors_per_seq)
     return batches[step % len(batches)]
+
+
+def _forward_batch(model: DFlash2DraftModel, batch: Dict[str, Any]) -> Tuple[torch.Tensor, torch.Tensor]:
+    blk_size = int(batch["target_ids"].shape[1]) + 1
+    if "seq_taps" in batch and "anchor_positions" in batch:
+        return model.forward_multi_anchor(
+            batch["seq_taps"],
+            batch["anchor_positions"],
+            batch["anchor_ids"],
+            ctx_len=int(batch["ctx_len"]),
+            block_size=blk_size,
+        )
+    return model(batch["ctx_taps"], batch["anchor_ids"], block_size=blk_size)
 
 
 def evaluate_val_batches(
     model: DFlash2DraftModel,
-    val_batches: Sequence[Dict[str, torch.Tensor]],
+    val_batches: Sequence[Dict[str, Any]],
     decay_gamma: float = 0.85,
     early_positions: int = 4,
     early_boost: float = 1.75,
+    kl_temp: float = 1.0,
 ) -> Dict[str, float]:
     was_train = model.training
     model.eval()
     device = next(model.parameters()).device
     use_bf16 = device.type == "cuda"
     tot_loss = 0.0
+    tot_kl = 0.0
+    has_kl = False
     tot_sel_loss = 0.0
     tot_e_raw = 0.0
     tot_e_sel = 0.0
     n = max(1, len(val_batches))
     with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
         for b in val_batches:
-            logits, h_draft = model(b["ctx_taps"], b["anchor_ids"], block_size=b["target_ids"].shape[1] + 1)
+            logits, h_draft = _forward_batch(model, b)
             l_u, m = compute_streak_weighted_ce(
                 logits.float(), b["target_ids"], decay_gamma=decay_gamma, early_positions=early_positions, early_boost=early_boost
             )
+            if "teacher_ids" in b and "teacher_logits" in b:
+                l_kl = compute_soft_kl_topk_loss(
+                    logits, b["teacher_ids"], b["teacher_logits"],
+                    targets=b["target_ids"], kl_temp=kl_temp,
+                    decay_gamma=decay_gamma, early_positions=early_positions, early_boost=early_boost,
+                )
+                tot_kl += float(l_kl.item())
+                has_kl = True
             l_s, e_s = compute_selector_bilinear_loss(
                 model, logits, h_draft, b["anchor_ids"], b["target_ids"],
                 decay_gamma=decay_gamma, early_positions=early_positions, early_boost=early_boost,
@@ -1018,12 +1302,15 @@ def evaluate_val_batches(
             tot_e_sel += float(e_s)
     if was_train:
         model.train()
-    return {
+    out = {
         "val_loss": tot_loss / n,
         "val_sel_loss": tot_sel_loss / n,
         "val_e_raw": tot_e_raw / n,
         "val_e_sel": tot_e_sel / n,
     }
+    if has_kl:
+        out["val_kl"] = tot_kl / n
+    return out
 
 
 def _build_dflash2_param_groups(model: DFlash2DraftModel, lr: float, weight_decay: float, cb_lr_scale: float = 0.25):
@@ -1055,11 +1342,14 @@ def train_stock_v2(
     grad_accum: int = 1,
     log_every: int = 25,
     selector_weight: float = 0.35,
-    val_batches: Optional[Sequence[Dict[str, torch.Tensor]]] = None,
+    kl_weight: float = 0.0,
+    kl_temp: float = 1.0,
+    anchors_per_seq: int = 1,
+    val_batches: Optional[Sequence[Dict[str, Any]]] = None,
     eval_every: int = 500,
     out_dir: Optional[str | Path] = None,
 ) -> List[Dict[str, float]]:
-    """Train DFlash2-v2 (`all_sliding=True`, optional WHT16-NVFP4 QAT, joint selector bilinear + streak-weighted CE)."""
+    """Train DFlash2-v2/v3 (`all_sliding=True`, WHT16-NVFP4 QAT, optional Soft-KL Top-K + Multi-Anchor, joint selector CE)."""
     model.cfg.set_all_sliding(True)
     for p in model.parameters():
         p.requires_grad_(True)
@@ -1079,9 +1369,10 @@ def train_stock_v2(
     t0 = time.time()
     best_e_sel = -1.0
     if val_batches:
-        v0 = evaluate_val_batches(model, val_batches, decay_gamma, early_positions, early_boost)
+        v0 = evaluate_val_batches(model, val_batches, decay_gamma, early_positions, early_boost, kl_temp=kl_temp)
         best_e_sel = v0["val_e_sel"]
-        print(f"  [stock-v2 VAL step    0] val_loss={v0['val_loss']:.4f} | sel_loss={v0['val_sel_loss']:.4f} | E[L]_raw={v0['val_e_raw']:.3f} | E[L]_sel={v0['val_e_sel']:.3f}", flush=True)
+        kl_s = f" | val_kl={v0['val_kl']:.4f}" if "val_kl" in v0 else ""
+        print(f"  [stock-v2 VAL step    0] val_loss={v0['val_loss']:.4f}{kl_s} | sel_loss={v0['val_sel_loss']:.4f} | E[L]_raw={v0['val_e_raw']:.3f} | E[L]_sel={v0['val_e_sel']:.3f}", flush=True)
     for step in range(steps):
         mult = cosine_lr_multiplier(step, steps, warmup_steps=warmup)
         for pg in opt.param_groups:
@@ -1089,45 +1380,69 @@ def train_stock_v2(
 
         opt.zero_grad(set_to_none=True)
         loss_acc = 0.0
+        ce_acc = 0.0
+        kl_acc = 0.0
+        used_kl = False
         esel_acc = 0.0
         metrics: Dict[str, float] = {}
-        for g in range(max(1, grad_accum)):
-            batch = _get_batch(batches, step * max(1, grad_accum) + g, batch_size, device, in_dtype)
+        n_accum = max(1, grad_accum)
+        for g in range(n_accum):
+            batch = _get_batch(
+                batches, step * n_accum + g, batch_size, device, in_dtype, anchors_per_seq=anchors_per_seq
+            )
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                logits, h_draft = model(batch["ctx_taps"], batch["anchor_ids"], block_size=batch["target_ids"].shape[1] + 1)
-                loss_u, m = compute_streak_weighted_ce(
+                logits, h_draft = _forward_batch(model, batch)
+                loss_ce, m = compute_streak_weighted_ce(
                     logits.float(), batch["target_ids"], decay_gamma=decay_gamma, early_positions=early_positions, early_boost=early_boost
                 )
+                if kl_weight > 0.0 and "teacher_ids" in batch and "teacher_logits" in batch:
+                    loss_kl = compute_soft_kl_topk_loss(
+                        logits, batch["teacher_ids"], batch["teacher_logits"],
+                        targets=batch["target_ids"], kl_temp=kl_temp,
+                        decay_gamma=decay_gamma, early_positions=early_positions, early_boost=early_boost,
+                    )
+                    main_loss = (1.0 - float(kl_weight)) * loss_ce + float(kl_weight) * loss_kl
+                    kl_acc += float(loss_kl.item()) / float(n_accum)
+                    used_kl = True
+                else:
+                    main_loss = loss_ce
+
                 if selector_weight > 0.0:
                     loss_s, e_s = compute_selector_bilinear_loss(
                         model, logits, h_draft, batch["anchor_ids"], batch["target_ids"],
                         decay_gamma=decay_gamma, early_positions=early_positions, early_boost=early_boost,
                     )
-                    loss = loss_u + float(selector_weight) * loss_s
+                    loss = main_loss + float(selector_weight) * loss_s
                 else:
-                    loss = loss_u
+                    loss = main_loss
                     e_s = float(m["e_streak"])
-            (loss / float(max(1, grad_accum))).backward()
-            loss_acc += float(loss.item()) / float(max(1, grad_accum))
-            esel_acc += float(e_s) / float(max(1, grad_accum))
+            (loss / float(n_accum)).backward()
+            loss_acc += float(loss.item()) / float(n_accum)
+            ce_acc += float(loss_ce.item()) / float(n_accum)
+            esel_acc += float(e_s) / float(n_accum)
             metrics = m
         torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
         opt.step()
         metrics["loss"] = loss_acc
+        metrics["ce_loss"] = ce_acc
+        if used_kl:
+            metrics["kl_loss"] = kl_acc
         metrics["e_sel"] = esel_acc
         metrics["lr"] = float(lr * mult)
         history.append(metrics)
         if log_every > 0 and (step == 0 or (step + 1) % log_every == 0 or step + 1 == steps):
-            print(f"  [stock-v2] step {step+1:4d}/{steps} | loss={loss_acc:.4f} | E[L]_raw={metrics['e_streak']:.2f} | E[L]_sel={esel_acc:.2f} | lr={lr*mult:.2e} | {time.time()-t0:.1f}s", flush=True)
+            kl_str = f" | ce={ce_acc:.4f} kl={kl_acc:.4f}" if used_kl else ""
+            print(f"  [stock-v2] step {step+1:4d}/{steps} | loss={loss_acc:.4f}{kl_str} | E[L]_raw={metrics['e_streak']:.2f} | E[L]_sel={esel_acc:.2f} | lr={lr*mult:.2e} | {time.time()-t0:.1f}s", flush=True)
         if val_batches and eval_every > 0 and ((step + 1) % eval_every == 0 or step + 1 == steps):
-            vm = evaluate_val_batches(model, val_batches, decay_gamma, early_positions, early_boost)
+            vm = evaluate_val_batches(model, val_batches, decay_gamma, early_positions, early_boost, kl_temp=kl_temp)
             tag = ""
             if vm["val_e_sel"] > best_e_sel:
                 best_e_sel = vm["val_e_sel"]
                 tag = " *BEST*"
                 if out_dir is not None:
                     model.save_pretrained(out_dir, extra_meta={"mode": "stock-v2", "best_step": str(step + 1), "val_e_sel": f"{best_e_sel:.4f}"})
-            print(f"  [stock-v2 VAL step {step+1:4d}] val_loss={vm['val_loss']:.4f} | sel_loss={vm['val_sel_loss']:.4f} | E[L]_raw={vm['val_e_raw']:.3f} | E[L]_sel={vm['val_e_sel']:.3f}{tag}", flush=True)
+            kl_s = f" | val_kl={vm['val_kl']:.4f}" if "val_kl" in vm else ""
+            print(f"  [stock-v2 VAL step {step+1:4d}] val_loss={vm['val_loss']:.4f}{kl_s} | sel_loss={vm['val_sel_loss']:.4f} | E[L]_raw={vm['val_e_raw']:.3f} | E[L]_sel={vm['val_e_sel']:.3f}{tag}", flush=True)
     return history
 
 
@@ -1145,13 +1460,30 @@ def train_blackfrost_adapter(
     batch_size: int = 4,
     grad_accum: int = 1,
     log_every: int = 25,
+    kl_weight: float = 0.0,
+    kl_temp: float = 1.0,
+    anchors_per_seq: int = 1,
 ) -> Tuple[List[Dict[str, float]], List[Dict[str, float]]]:
-    """2-stage fast alignment for Uncensored Blackfrost."""
+    """2-stage fast alignment for Uncensored Blackfrost (supports Soft-KL Top-K & Multi-Anchor)."""
     model.train()
     device = next(model.parameters()).device
     use_bf16 = device.type == "cuda"
     in_dtype = torch.bfloat16 if use_bf16 else torch.float32
     t0 = time.time()
+    n_accum = max(1, grad_accum)
+
+    def _compute_main(logits: torch.Tensor, batch: Dict[str, Any]) -> Tuple[torch.Tensor, Dict[str, float], Optional[float]]:
+        loss_ce, m = compute_streak_weighted_ce(
+            logits.float(), batch["target_ids"], decay_gamma=decay_gamma, early_positions=early_positions, early_boost=early_boost
+        )
+        if kl_weight > 0.0 and "teacher_ids" in batch and "teacher_logits" in batch:
+            loss_kl = compute_soft_kl_topk_loss(
+                logits, batch["teacher_ids"], batch["teacher_logits"],
+                targets=batch["target_ids"], kl_temp=kl_temp,
+                decay_gamma=decay_gamma, early_positions=early_positions, early_boost=early_boost,
+            )
+            return (1.0 - float(kl_weight)) * loss_ce + float(kl_weight) * loss_kl, m, float(loss_kl.item())
+        return loss_ce, m, None
 
     # Stage 1: Freeze all 5 transformer layers; train fc + norms + output projection
     set_blackfrost_stage(model, stage=1)
@@ -1165,23 +1497,29 @@ def train_blackfrost_adapter(
     for step in range(stage1_steps):
         opt1.zero_grad(set_to_none=True)
         loss_acc = 0.0
+        kl_acc = 0.0
+        used_kl = False
         metrics: Dict[str, float] = {}
-        for g in range(max(1, grad_accum)):
-            batch = _get_batch(batches, step * max(1, grad_accum) + g, batch_size, device, in_dtype)
+        for g in range(n_accum):
+            batch = _get_batch(batches, step * n_accum + g, batch_size, device, in_dtype, anchors_per_seq=anchors_per_seq)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                logits, _ = model(batch["ctx_taps"], batch["anchor_ids"], block_size=batch["target_ids"].shape[1] + 1)
-                loss, m = compute_streak_weighted_ce(
-                    logits.float(), batch["target_ids"], decay_gamma=decay_gamma, early_positions=early_positions, early_boost=early_boost
-                )
-            (loss / float(max(1, grad_accum))).backward()
-            loss_acc += float(loss.item()) / float(max(1, grad_accum))
+                logits, _ = _forward_batch(model, batch)
+                loss, m, kl_v = _compute_main(logits, batch)
+            (loss / float(n_accum)).backward()
+            loss_acc += float(loss.item()) / float(n_accum)
+            if kl_v is not None:
+                kl_acc += kl_v / float(n_accum)
+                used_kl = True
             metrics = m
         torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
         opt1.step()
         metrics["loss"] = loss_acc
+        if used_kl:
+            metrics["kl_loss"] = kl_acc
         hist1.append(metrics)
         if log_every > 0 and (step == 0 or (step + 1) % log_every == 0 or step + 1 == stage1_steps):
-            print(f"  [bf-S1] step {step+1:4d}/{stage1_steps} | loss={loss_acc:.4f} | E[L]={metrics['e_streak']:.2f} | {time.time()-t0:.1f}s", flush=True)
+            kl_str = f" | kl={kl_acc:.4f}" if used_kl else ""
+            print(f"  [bf-S1] step {step+1:4d}/{stage1_steps} | loss={loss_acc:.4f}{kl_str} | E[L]={metrics['e_streak']:.2f} | {time.time()-t0:.1f}s", flush=True)
 
     # Stage 2: Low-LR full unfreeze with cosine schedule
     set_blackfrost_stage(model, stage=2)
@@ -1199,33 +1537,93 @@ def train_blackfrost_adapter(
             pg["lr"] = stage2_lr * mult
         opt2.zero_grad(set_to_none=True)
         loss_acc = 0.0
+        kl_acc = 0.0
+        used_kl = False
         metrics = {}
-        for g in range(max(1, grad_accum)):
-            batch = _get_batch(batches, (stage1_steps + step) * max(1, grad_accum) + g, batch_size, device, in_dtype)
+        for g in range(n_accum):
+            batch = _get_batch(batches, (stage1_steps + step) * n_accum + g, batch_size, device, in_dtype, anchors_per_seq=anchors_per_seq)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                logits, _ = model(batch["ctx_taps"], batch["anchor_ids"], block_size=batch["target_ids"].shape[1] + 1)
-                loss, m = compute_streak_weighted_ce(
-                    logits.float(), batch["target_ids"], decay_gamma=decay_gamma, early_positions=early_positions, early_boost=early_boost
-                )
-            (loss / float(max(1, grad_accum))).backward()
-            loss_acc += float(loss.item()) / float(max(1, grad_accum))
+                logits, _ = _forward_batch(model, batch)
+                loss, m, kl_v = _compute_main(logits, batch)
+            (loss / float(n_accum)).backward()
+            loss_acc += float(loss.item()) / float(n_accum)
+            if kl_v is not None:
+                kl_acc += kl_v / float(n_accum)
+                used_kl = True
             metrics = m
         torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
         opt2.step()
         metrics["loss"] = loss_acc
+        if used_kl:
+            metrics["kl_loss"] = kl_acc
         metrics["lr"] = float(stage2_lr * mult)
         hist2.append(metrics)
         if log_every > 0 and (step == 0 or (step + 1) % log_every == 0 or step + 1 == stage2_steps):
-            print(f"  [bf-S2] step {step+1:4d}/{stage2_steps} | loss={loss_acc:.4f} | E[L]={metrics['e_streak']:.2f} | lr={stage2_lr*mult:.2e} | {time.time()-t0:.1f}s", flush=True)
+            kl_str = f" | kl={kl_acc:.4f}" if used_kl else ""
+            print(f"  [bf-S2] step {step+1:4d}/{stage2_steps} | loss={loss_acc:.4f}{kl_str} | E[L]={metrics['e_streak']:.2f} | lr={stage2_lr*mult:.2e} | {time.time()-t0:.1f}s", flush=True)
 
     return hist1, hist2
 
 
 # ============================================================================
-# 7. Comprehensive `--self-test` (Both Modes + WHT16-NVFP4 QAT + Sliding + Export)
+# 7. Comprehensive `--self-test` (CHDF0005/0006 + Soft-KL + Multi-Anchor + Both Modes)
 # ============================================================================
+def _write_synthetic_chdf_file(
+    path: Path,
+    n_seqs: int,
+    seq_len: int,
+    hidden_dim: int,
+    n_taps: int,
+    vocab_size: int,
+    topk: int = 0,
+    seed: int = 7,
+) -> Dict[str, np.ndarray]:
+    """Write a synthetic CHDF0005 (topk=0) or CHDF0006 (topk>0) binary file matching spark-cu layout."""
+    rng = np.random.default_rng(seed)
+    want_topk = topk > 0
+    magic = CHDF_MAGIC_V6 if want_topk else CHDF_MAGIC_V5
+    hidden_dtype = 1 if want_topk else 0
+    hdr = struct.pack(
+        CHDF_HDR_FMT, magic, n_seqs, seq_len, hidden_dim, n_taps, topk, vocab_size, hidden_dtype, b"\x00" * 28
+    )
+    toks_all = rng.integers(5, vocab_size, size=(n_seqs, seq_len), dtype=np.int32)
+    # Put [/INST] (token 4) at index 10 so assistant_only=True always has a clean assistant region
+    toks_all[:, 10] = 4
+    taps_f32 = rng.standard_normal((n_seqs, seq_len, n_taps * hidden_dim)).astype(np.float32) * 0.25
+    taps_u16 = torch.from_numpy(taps_f32).to(torch.bfloat16).view(torch.uint16).numpy()
+
+    topk_ids_all = None
+    topk_logits_all = None
+    if want_topk:
+        topk_ids_all = np.zeros((n_seqs, seq_len, topk), dtype=np.int32)
+        topk_logits_all = np.zeros((n_seqs, seq_len, topk), dtype=np.float16)
+        for s in range(n_seqs):
+            for t in range(seq_len):
+                # Position t predicts toks[t+1] (matching d_final_hidden_[t] -> logits for toks[t+1])
+                gt_next = int(toks_all[s, t + 1]) if (t + 1 < seq_len) else int(toks_all[s, t])
+                alts = [int((gt_next + k) % vocab_size) for k in range(topk)]
+                topk_ids_all[s, t] = np.array(alts, dtype=np.int32)
+                vals = np.linspace(6.0, 1.0, topk, dtype=np.float32)
+                topk_logits_all[s, t] = vals.astype(np.float16)
+
+    with open(path, "wb") as fp:
+        fp.write(hdr)
+        for s in range(n_seqs):
+            fp.write(toks_all[s].astype("<i4").tobytes())
+            fp.write(taps_u16[s].astype("<u2").tobytes())
+            if want_topk and topk_ids_all is not None and topk_logits_all is not None:
+                fp.write(topk_ids_all[s].astype("<i4").tobytes())
+                fp.write(topk_logits_all[s].astype("<f2").tobytes())
+    return {
+        "tokens": toks_all,
+        "taps_u16": taps_u16,
+        "topk_ids": topk_ids_all,
+        "topk_logits": topk_logits_all,
+    }
+
+
 def run_self_test() -> None:
-    print("[train_dflash2_v11 --self-test] Starting end-to-end verification of stock-v2 & blackfrost-adapter...")
+    print("[train_dflash2_v11 --self-test] Starting end-to-end verification (CHDF0005/0006, Soft-KL, Multi-Anchor, stock-v2 & blackfrost-adapter)...")
     torch.manual_seed(123)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -1260,7 +1658,7 @@ def run_self_test() -> None:
     x_t = torch.randn(4, 320, device=device)
     F.linear(x_t, w_fc_q).square().mean().backward()
     assert w_fc.grad is not None and torch.isfinite(w_fc.grad).all() and w_fc.grad.abs().max().item() > 0.0
-    print(f"  [1/5] PASS: WHT16-NVFP4 QAT on fc (H16 orth_err={orth_err:.2e}, grad_norm={w_fc.grad.norm().item():.4f})")
+    print(f"  [1/8] PASS: WHT16-NVFP4 QAT on fc (H16 orth_err={orth_err:.2e}, grad_norm={w_fc.grad.norm().item():.4f})")
 
     # 2. Verify `all_sliding=true` strict sliding-window isolation (1M context safe!)
     m_sl = DFlash2DraftModel(tiny_cfg, qat_fc=True, use_grad_checkpoint=False).to(device)
@@ -1268,7 +1666,6 @@ def run_self_test() -> None:
     l_ctx = 20  # > sliding_window=8
     taps_a = torch.randn(1, l_ctx, 5 * tiny_cfg.hidden_size, device=device)
     taps_b = taps_a.clone()
-    # Perturb context token 0 (distance = 20 - 0 >= 8 for ALL block queries at pos 20..27!)
     taps_b[:, 0, :] += 50.0
     anchor = torch.tensor([11], dtype=torch.int64, device=device)
     with torch.no_grad():
@@ -1276,41 +1673,129 @@ def run_self_test() -> None:
         logits_b, _ = m_sl(taps_b, anchor)
     sl_diff = (logits_a - logits_b).abs().max().item()
     assert sl_diff < 1e-6, f"all_sliding window leak detected! diff={sl_diff}"
-    print(f"  [2/5] PASS: all_sliding=true strict sliding-window isolation (far-ctx perturbation diff={sl_diff:.2e})")
+    print(f"  [2/8] PASS: all_sliding=true strict sliding-window isolation (far-ctx perturbation diff={sl_diff:.2e})")
 
     # 3. Verify Streak-Weighted CE weights prioritize pos=0..3 > pos=4..6
     sw = compute_streak_position_weights(7, decay_gamma=0.85, early_positions=4, early_boost=1.75)
     assert sw[0] > sw[3] > sw[4] > sw[6] and abs(sw.mean().item() - 1.0) < 1e-5
-    print(f"  [3/5] PASS: Streak-Weighted CE weights {[round(x, 3) for x in sw.tolist()]}")
+    print(f"  [3/8] PASS: Streak-Weighted CE weights {[round(x, 3) for x in sw.tolist()]}")
 
-    # Build synthetic on-policy trace batch
-    syn_batch = {
-        "ctx_taps": torch.randn(2, 16, 5 * tiny_cfg.hidden_size, device=device) * 0.25,
-        "anchor_ids": torch.randint(0, tiny_cfg.vocab_size, (2,), device=device),
-        "target_ids": torch.randint(0, tiny_cfg.vocab_size, (2, tiny_cfg.block_size - 1), device=device),
-    }
+    # 4. Verify forward_multi_anchor exact bit-near parity vs single-anchor forward (FP32 < 1e-5, BF16 < 1e-2)
+    m_ma = DFlash2DraftModel(tiny_cfg, qat_fc=True, use_grad_checkpoint=False).to(device)
+    m_ma.eval()
+    bsz_ma, n_anc, l_full_ma, l_ctx_ma = 2, 4, 40, 16
+    seq_taps_f32 = torch.randn(bsz_ma, l_full_ma, 5 * tiny_cfg.hidden_size, device=device, dtype=torch.float32) * 0.25
+    anc_pos_ma = torch.tensor([[16, 21, 27, 32], [18, 22, 29, 31]], dtype=torch.int64, device=device)
+    anc_ids_ma = torch.randint(0, tiny_cfg.vocab_size, (bsz_ma, n_anc), dtype=torch.int64, device=device)
+    with torch.no_grad():
+        logits_ma_f32, h_ma_f32 = m_ma.forward_multi_anchor(
+            seq_taps_f32, anc_pos_ma, anc_ids_ma, ctx_len=l_ctx_ma, block_size=tiny_cfg.block_size
+        )
+        ref_logits_list, ref_h_list = [], []
+        for b in range(bsz_ma):
+            for a in range(n_anc):
+                p = int(anc_pos_ma[b, a].item())
+                ctx_sl = seq_taps_f32[b : b + 1, p - l_ctx_ma : p, :]
+                lg_1, h_1 = m_ma(ctx_sl, anc_ids_ma[b, a : a + 1], block_size=tiny_cfg.block_size)
+                ref_logits_list.append(lg_1)
+                ref_h_list.append(h_1)
+        ref_logits_f32 = torch.cat(ref_logits_list, dim=0)
+        ref_h_f32 = torch.cat(ref_h_list, dim=0)
+    err_f32 = (logits_ma_f32 - ref_logits_f32).abs().max().item()
+    h_err_f32 = (h_ma_f32 - ref_h_f32).abs().max().item()
+    assert err_f32 < 1e-5 and h_err_f32 < 1e-5, f"FP32 forward_multi_anchor parity failed: logit={err_f32}, h={h_err_f32}"
+
+    # BF16 parity check
+    m_ma_bf16 = DFlash2DraftModel(tiny_cfg, qat_fc=True, use_grad_checkpoint=False).to(device=device, dtype=torch.bfloat16)
+    m_ma_bf16.eval()
+    seq_taps_bf16 = seq_taps_f32.to(torch.bfloat16)
+    with torch.no_grad():
+        logits_ma_bf16, _ = m_ma_bf16.forward_multi_anchor(
+            seq_taps_bf16, anc_pos_ma, anc_ids_ma, ctx_len=l_ctx_ma, block_size=tiny_cfg.block_size
+        )
+        ref_bf16_list = []
+        for b in range(bsz_ma):
+            for a in range(n_anc):
+                p = int(anc_pos_ma[b, a].item())
+                ctx_sl = seq_taps_bf16[b : b + 1, p - l_ctx_ma : p, :]
+                lg_1, _ = m_ma_bf16(ctx_sl, anc_ids_ma[b, a : a + 1], block_size=tiny_cfg.block_size)
+                ref_bf16_list.append(lg_1)
+        ref_logits_bf16 = torch.cat(ref_bf16_list, dim=0)
+    err_bf16 = (logits_ma_bf16.float() - ref_logits_bf16.float()).abs().max().item()
+    assert err_bf16 < 1e-2, f"BF16 forward_multi_anchor parity failed: {err_bf16}"
+    print(f"  [4/8] PASS: forward_multi_anchor exact parity (fp32 max_abs_err={err_f32:.2e} < 1e-5, bf16={err_bf16:.2e} < 1e-2)")
+
+    # 5. Verify Top-16 Soft-KL loss non-negativity, exact-match convergence, and gradient flow
+    s_logits = torch.randn(3, 7, tiny_cfg.vocab_size, device=device, requires_grad=True)
+    t_ids = torch.argsort(torch.randn(3, 7, tiny_cfg.vocab_size, device=device), dim=-1)[..., :16]
+    t_vals = torch.linspace(5.0, 0.5, 16, device=device).view(1, 1, 16).expand(3, 7, 16).to(torch.float16)
+    kl_rand = compute_soft_kl_topk_loss(s_logits, t_ids, t_vals, kl_temp=1.0)
+    assert torch.isfinite(kl_rand) and kl_rand.item() >= -1e-5, f"Soft-KL invalid: {kl_rand.item()}"
+    kl_rand.backward()
+    assert s_logits.grad is not None and torch.isfinite(s_logits.grad).all() and s_logits.grad.abs().max().item() > 0.0
+    # When student logits match teacher exactly on top-K and are -100 elsewhere, KL -> 0!
+    with torch.no_grad():
+        perfect = torch.full((3, 7, tiny_cfg.vocab_size), -100.0, device=device)
+        perfect.scatter_(-1, t_ids, t_vals.float())
+        kl_zero = compute_soft_kl_topk_loss(perfect, t_ids, t_vals, kl_temp=1.5)
+    assert abs(kl_zero.item()) < 1e-4, f"Soft-KL exact match should be ~0, got {kl_zero.item()}"
+    print(f"  [5/8] PASS: Top-16 Soft-KL loss (rand_kl={kl_rand.item():.4f} >= 0, exact_match_kl={kl_zero.item():.2e}, grad_norm={s_logits.grad.norm().item():.4f})")
 
     with tempfile.TemporaryDirectory(prefix="dflash2_v11_test_") as tmp:
-        init_dir = Path(tmp) / "init_dflash2"
-        out_v2 = Path(tmp) / "out_stock_v2"
-        out_bf = Path(tmp) / "out_blackfrost"
+        tmp_p = Path(tmp)
+        chdf5_path = tmp_p / "syn_v5.bin"
+        chdf6_path = tmp_p / "syn_v6.bin"
+        init_dir = tmp_p / "init_dflash2"
+        out_v2 = tmp_p / "out_stock_v2"
+        out_bf = tmp_p / "out_blackfrost"
 
-        # Save synthetic pretrained DFlash2 checkpoint to warm-start from (simulating tlwu/NemoChonk-DFlash2)
+        # 6. CHDF0005 & CHDF0006 binary round-trip + alignment verification
+        _write_synthetic_chdf_file(
+            chdf5_path, n_seqs=4, seq_len=48, hidden_dim=tiny_cfg.hidden_size, n_taps=5,
+            vocab_size=tiny_cfg.vocab_size, topk=0, seed=11,
+        )
+        _write_synthetic_chdf_file(
+            chdf6_path, n_seqs=4, seq_len=48, hidden_dim=tiny_cfg.hidden_size, n_taps=5,
+            vocab_size=tiny_cfg.vocab_size, topk=16, seed=17,
+        )
+        ds5 = Chdf5TapDataset(chdf5_path, block_size=tiny_cfg.block_size, ctx_len=16, assistant_only=True, seed=1)
+        assert not ds5.has_topk and ds5.topk == 0
+        b5 = ds5.sample_batch(2, device=device, dtype=torch.float32, anchors_per_seq=1)
+        assert "ctx_taps" in b5 and "teacher_ids" not in b5 and b5["ctx_taps"].shape == (2, 16, 5 * tiny_cfg.hidden_size)
+
+        ds6 = Chdf5TapDataset(chdf6_path, block_size=tiny_cfg.block_size, ctx_len=16, assistant_only=True, seed=2)
+        assert ds6.has_topk and ds6.topk == 16
+        b6_1 = ds6.sample_batch(2, device=device, dtype=torch.float32, anchors_per_seq=1)
+        assert b6_1["teacher_ids"].shape == (2, tiny_cfg.block_size - 1, 16)
+        assert b6_1["teacher_logits"].shape == (2, tiny_cfg.block_size - 1, 16)
+        assert (b6_1["teacher_ids"][..., 0] == b6_1["target_ids"]).all(), "CHDF0006 single-anchor alignment mismatch!"
+
+        b6_ma = ds6.sample_batch(2, device=device, dtype=torch.float32, anchors_per_seq=3)
+        assert b6_ma["seq_taps"].ndim == 3 and b6_ma["anchor_positions"].shape == (2, 3)
+        assert b6_ma["target_ids"].shape == (6, tiny_cfg.block_size - 1)
+        assert b6_ma["teacher_ids"].shape == (6, tiny_cfg.block_size - 1, 16)
+        assert (b6_ma["teacher_ids"][..., 0] == b6_ma["target_ids"]).all(), "CHDF0006 multi-anchor alignment mismatch!"
+        print("  [6/8] PASS: CHDF0005 & CHDF0006 round-trip + exact teacher_ids[anc+m] == target_ids[m] alignment (A=1 & A=3)")
+
+        # Save synthetic pretrained DFlash2 checkpoint to warm-start from
         base_cfg = DFlash2Config(**{**tiny_cfg.__dict__})
-        base_cfg.set_all_sliding(False)  # original stock has full_attention on layer 4!
+        base_cfg.set_all_sliding(False)
         base_model = DFlash2DraftModel(base_cfg, qat_fc=False).to(device)
         base_model.save_pretrained(init_dir)
 
-        # 4. Mode 1: `--mode stock-v2` (warm-start -> all_sliding=true + WHT16-NVFP4 QAT on fc + grad-ckpt + export)
+        # 7. Mode 1: `--mode stock-v2` with CHDF0006 Soft-KL (kl_weight=0.70) + Multi-Anchor (A=3) + grad-ckpt
         cfg_v2, sd_v2 = load_dflash2_weights_from_dir(init_dir)
         cfg_v2.set_all_sliding(True)
         model_v2 = DFlash2DraftModel(cfg_v2, qat_fc=True, use_grad_checkpoint=True).to(device)
         model_v2.load_dflash2_state_dict(sd_v2)
         fc_before = model_v2.fc.weight.detach().clone()
-        hist_v2 = train_stock_v2(model_v2, [syn_batch], steps=4, lr=3e-3)
+        hist_v2 = train_stock_v2(
+            model_v2, [b6_ma], steps=5, lr=4e-3,
+            kl_weight=0.70, kl_temp=1.0, anchors_per_seq=3, log_every=0,
+        )
         fc_delta = (model_v2.fc.weight.detach() - fc_before).abs().max().item()
-        assert fc_delta > 1e-4, "stock-v2 fc.weight did not update under WHT16-NVFP4 QAT!"
-        assert hist_v2[-1]["loss"] < hist_v2[0]["loss"], f"stock-v2 loss did not drop: {hist_v2}"
+        assert fc_delta > 1e-4, "stock-v2 fc.weight did not update under Soft-KL + Multi-Anchor!"
+        assert "kl_loss" in hist_v2[-1] and hist_v2[-1]["loss"] < hist_v2[0]["loss"], f"stock-v2 Soft-KL loss did not drop: {hist_v2}"
 
         exp_v2 = model_v2.save_pretrained(out_v2, extra_meta={"mode": "stock-v2"})
         cfg_v2_rb, sd_v2_rb = load_dflash2_weights_from_dir(out_v2)
@@ -1335,11 +1820,11 @@ def run_self_test() -> None:
         missing = required_keys - set(sd_v2_rb.keys())
         assert not missing, f"Missing spark.cu DFlash2 keys: {missing}"
         print(
-            f"  [4/5] PASS: --mode stock-v2 (loss {hist_v2[0]['loss']:.4f} -> {hist_v2[-1]['loss']:.4f}, "
-            f"fc_delta={fc_delta:.4f}, all_sliding=True, {exp_v2['num_tensors']} tensors verified)"
+            f"  [7/8] PASS: --mode stock-v2 CHDF0006 Soft-KL + Multi-Anchor (loss {hist_v2[0]['loss']:.4f} -> "
+            f"{hist_v2[-1]['loss']:.4f}, kl={hist_v2[-1]['kl_loss']:.4f}, fc_delta={fc_delta:.4f}, {exp_v2['num_tensors']} tensors)"
         )
 
-        # 5. Mode 2: `--mode blackfrost-adapter` (Stage 1 freeze 5 layers -> Stage 2 unfreeze cosine -> export)
+        # 8. Mode 2: `--mode blackfrost-adapter` (Stage 1 freeze 5 layers -> Stage 2 unfreeze cosine -> export)
         cfg_bf, sd_bf = load_dflash2_weights_from_dir(init_dir)
         cfg_bf.set_all_sliding(True)
         model_bf = DFlash2DraftModel(cfg_bf, qat_fc=True, use_grad_checkpoint=True, trainable_output_proj=True).to(device)
@@ -1349,11 +1834,10 @@ def run_self_test() -> None:
         fc_before_s1 = model_bf.fc.weight.detach().clone()
         lm_before_s1 = model_bf.lm_head.weight.detach().clone()
 
-        # Run Stage 1 explicitly to assert 0.0 drift on frozen 5 layers!
         hist_s1, _ = train_blackfrost_adapter(
-            model_bf, [syn_batch], stage1_steps=3, stage2_steps=0, stage1_lr=5e-3, stage2_lr=1e-3
+            model_bf, [b6_1], stage1_steps=3, stage2_steps=0, stage1_lr=5e-3, stage2_lr=1e-3,
+            kl_weight=0.70, kl_temp=1.0, log_every=0,
         )
-        # Note: train_blackfrost_adapter unfreezes for stage2 after stage1, so check weights before stage2!
         l0_after_s1 = model_bf.layers[0].q_proj.weight.detach().clone()
         fc_after_s1 = model_bf.fc.weight.detach().clone()
         lm_after_s1 = model_bf.lm_head.weight.detach().clone()
@@ -1361,9 +1845,9 @@ def run_self_test() -> None:
         assert (fc_after_s1 - fc_before_s1).abs().max().item() > 1e-4, "Stage 1 did not update fc!"
         assert (lm_after_s1 - lm_before_s1).abs().max().item() > 1e-4, "Stage 1 did not update output projection!"
 
-        # Now run Stage 2 (unfrozen low-LR cosine)
         _, hist_s2 = train_blackfrost_adapter(
-            model_bf, [syn_batch], stage1_steps=0, stage2_steps=3, stage1_lr=5e-3, stage2_lr=2e-3
+            model_bf, [b6_1], stage1_steps=0, stage2_steps=3, stage1_lr=5e-3, stage2_lr=2e-3,
+            kl_weight=0.70, kl_temp=1.0, log_every=0,
         )
         l0_delta_s2 = (model_bf.layers[0].q_proj.weight.detach() - l0_after_s1).abs().max().item()
         assert l0_delta_s2 > 1e-4, "Stage 2 did not unfreeze and update transformer layers!"
@@ -1373,12 +1857,12 @@ def run_self_test() -> None:
         cfg_bf_rb, sd_bf_rb = load_dflash2_weights_from_dir(out_bf)
         assert not (required_keys - set(sd_bf_rb.keys())), "Blackfrost export missing required DFlash2 keys!"
         print(
-            f"  [5/5] PASS: --mode blackfrost-adapter (S1 loss {hist_s1[0]['loss']:.4f} -> {hist_s1[-1]['loss']:.4f} "
+            f"  [8/8] PASS: --mode blackfrost-adapter (S1 loss {hist_s1[0]['loss']:.4f} -> {hist_s1[-1]['loss']:.4f} "
             f"[5L frozen=0.0], S2 loss -> {hist_s2[-1]['loss']:.4f} [L0 delta={l0_delta_s2:.4f}], "
             f"{exp_bf['num_tensors']} tensors verified)"
         )
 
-    print("[train_dflash2_v11 --self-test] ALL 5 CHECKS PASSED!")
+    print("[train_dflash2_v11 --self-test] ALL 8 CHECKS PASSED!")
 
 
 # ============================================================================
@@ -1386,20 +1870,23 @@ def run_self_test() -> None:
 # ============================================================================
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="DFlash2-v2 (1M Sliding + WHT16-NVFP4 QAT) & DFlash2-Blackfrost 2-Stage Trainer"
+        description="DFlash2-v2/v3 (1M Sliding + Soft-KL Top-16 + Multi-Anchor + WHT16-NVFP4 QAT) & Blackfrost Trainer"
     )
-    ap.add_argument("--self-test", action="store_true", help="Run full self-test for both modes and exit 0")
+    ap.add_argument("--self-test", action="store_true", help="Run full self-test for CHDF0005/0006, Soft-KL, Multi-Anchor & both modes")
     ap.add_argument("--mode", choices=["stock-v2", "blackfrost-adapter"], default="stock-v2")
     ap.add_argument("--init-dir", type=str, default="", help="Warm-start DFlash2 directory (e.g. tlwu/NemoChonk-Nano-95B-A7B-DFlash2)")
     ap.add_argument("--base-model-dir", type=str, default="", help="Target base model directory to load frozen embed_tokens & lm_head")
-    ap.add_argument("--data-path", type=str, default="", help="On-policy trace dump (CHDF0005 .bin or comma-separated shards, .pt, or .jsonl)")
-    ap.add_argument("--val-path", type=str, default="", help="Optional held-out CHDF0005 .bin validation file for periodic E[L]_sel eval & best-checkpoint saving")
+    ap.add_argument("--data-path", type=str, default="", help="On-policy trace dump (CHDF0005/CHDF0006 .bin or comma-separated shards, .pt, or .jsonl)")
+    ap.add_argument("--val-path", type=str, default="", help="Optional held-out CHDF0005/CHDF0006 .bin validation file for periodic E[L]_sel eval & best-checkpoint saving")
     ap.add_argument("--eval-every", type=int, default=500, help="Evaluate on --val-path every N steps")
     ap.add_argument("--out-dir", type=str, default="", help="Output directory for spark.cu --dflash compatible checkpoint")
-    ap.add_argument("--batch-size", type=int, default=4, help="Micro-batch size for CHDF0005 streaming")
+    ap.add_argument("--batch-size", type=int, default=4, help="Micro-batch sequences for CHDF0005/CHDF0006 streaming")
     ap.add_argument("--grad-accum", type=int, default=4, help="Gradient accumulation steps")
-    ap.add_argument("--ctx-len", type=int, default=160, help="Context tap window length sampled per CHDF0005 block")
-    ap.add_argument("--assistant-only", action="store_true", default=True, help="Sample CHDF0005 anchor strictly inside assistant completions (after [/INST])")
+    ap.add_argument("--ctx-len", type=int, default=160, help="Context tap window length sampled per CHDF block")
+    ap.add_argument("--anchors-per-seq", type=int, default=1, help="Number of distinct anchor blocks per sequence (1..6, reuses fc + ctx K/V!)")
+    ap.add_argument("--kl-weight", type=float, default=None, help="Soft-KL Top-K weight (default: 0.70 when CHDF0006 has_topk else 0.0)")
+    ap.add_argument("--kl-temp", type=float, default=1.0, help="Soft-KL distillation temperature (default: 1.0)")
+    ap.add_argument("--assistant-only", action="store_true", default=True, help="Sample CHDF anchor strictly inside assistant completions (after [/INST])")
     ap.add_argument("--no-assistant-only", dest="assistant_only", action="store_false")
     ap.add_argument("--selector-weight", type=float, default=0.35, help="Weight of joint CandidateSelector bilinear pair-scoring CE loss")
     ap.add_argument("--all-sliding", action="store_true", default=True, help="Force all_sliding=true (1M context safe)")
@@ -1430,6 +1917,9 @@ def main() -> int:
     if not args.data_path or not args.out_dir:
         print("Error: Provide --data-path and --out-dir (or run --self-test).", file=sys.stderr)
         return 2
+    if args.anchors_per_seq < 1:
+        print(f"Error: --anchors-per-seq must be >= 1, got {args.anchors_per_seq}", file=sys.stderr)
+        return 2
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     t0 = time.time()
@@ -1453,20 +1943,32 @@ def main() -> int:
     if args.base_model_dir:
         load_base_embed_and_lm_head(args.base_model_dir, model, device=device)
 
+    has_topk = False
     if args.data_path.endswith(".bin") or "," in args.data_path:
         batches: Any = Chdf5TapDataset(
             args.data_path, block_size=cfg.block_size, ctx_len=args.ctx_len, assistant_only=args.assistant_only
         )
-        n_batches_desc = f"CHDF0005(n_seqs={batches.n_seqs}, seq_len={batches.seq_len}, ctx={batches.ctx_len}, asst_only={args.assistant_only})"
+        has_topk = bool(batches.has_topk)
+        fmt_tag = f"CHDF0006(topk={batches.topk})" if batches.has_topk else "CHDF0005"
+        n_batches_desc = f"{fmt_tag}(n_seqs={batches.n_seqs}, seq_len={batches.seq_len}, ctx={batches.ctx_len}, asst_only={args.assistant_only})"
     else:
         dp = Path(args.data_path)
         batches = load_dflash2_trace_batches(dp, device=device)
         if not batches:
             print(f"Error: No valid trace batches loaded from {args.data_path}", file=sys.stderr)
             return 2
+        has_topk = ("teacher_ids" in batches[0] and "teacher_logits" in batches[0])
         n_batches_desc = str(len(batches))
 
-    val_batches_list: Optional[List[Dict[str, torch.Tensor]]] = None
+    if args.kl_weight is None:
+        eff_kl_weight = 0.70 if has_topk else 0.0
+    else:
+        eff_kl_weight = float(args.kl_weight)
+        if eff_kl_weight > 0.0 and not has_topk:
+            print("[train_dflash2_v11] Warning: --kl-weight > 0 requested but dataset has no teacher top-K logits; disabling Soft-KL.", file=sys.stderr)
+            eff_kl_weight = 0.0
+
+    val_batches_list: Optional[List[Dict[str, Any]]] = None
     if args.val_path:
         vds = Chdf5TapDataset(
             args.val_path, block_size=cfg.block_size, ctx_len=args.ctx_len,
@@ -1478,6 +1980,7 @@ def main() -> int:
     print(
         f"[train_dflash2_v11] mode={args.mode} | layers={cfg.num_hidden_layers} | "
         f"all_sliding={cfg.all_sliding} | qat_fc={args.qat_fc} | qat_all={args.qat_all_layers} | "
+        f"kl_w={eff_kl_weight:.2f} (T={args.kl_temp}) | anchors/seq={args.anchors_per_seq} | "
         f"sel_w={args.selector_weight} | data={n_batches_desc} | device={device}"
     )
 
@@ -1486,14 +1989,15 @@ def main() -> int:
             model, batches, steps=args.steps, lr=args.lr, weight_decay=args.weight_decay,
             decay_gamma=args.streak_gamma, early_positions=args.early_positions, early_boost=args.early_boost,
             batch_size=args.batch_size, grad_accum=args.grad_accum,
-            selector_weight=args.selector_weight, val_batches=val_batches_list,
+            selector_weight=args.selector_weight, kl_weight=eff_kl_weight, kl_temp=args.kl_temp,
+            anchors_per_seq=args.anchors_per_seq, val_batches=val_batches_list,
             eval_every=args.eval_every, out_dir=args.out_dir if val_batches_list else None,
         )
         print(
             f"  [stock-v2] Done {len(hist)} steps in {time.time() - t0:.1f}s | "
             f"loss {hist[0]['loss']:.4f} -> {hist[-1]['loss']:.4f} | E[L]_raw={hist[-1]['e_streak']:.2f} | E[L]_sel={hist[-1]['e_sel']:.2f}"
         )
-        if val_batches_list:
+        if val_batches_list and (Path(args.out_dir) / "model.safetensors").exists():
             print(f"[train_dflash2_v11] Best validation checkpoint saved to {args.out_dir}!")
             return 0
     else:
@@ -1503,6 +2007,7 @@ def main() -> int:
             stage1_lr=args.stage1_lr, stage2_lr=args.stage2_lr, weight_decay=args.weight_decay,
             decay_gamma=args.streak_gamma, early_positions=args.early_positions, early_boost=args.early_boost,
             batch_size=args.batch_size, grad_accum=args.grad_accum,
+            kl_weight=eff_kl_weight, kl_temp=args.kl_temp, anchors_per_seq=args.anchors_per_seq,
         )
         print(
             f"  [blackfrost-adapter] Done S1={len(h1)} + S2={len(h2)} steps in {time.time() - t0:.1f}s | "

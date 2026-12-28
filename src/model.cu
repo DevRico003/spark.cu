@@ -21229,18 +21229,36 @@ void NemoChonkEngine::dump_teacher_3tap(
 }
 
 // ============================================================================
-// V11 5-Tap DFlash2 Teacher Dataset Dumper (`--dump-dflash2-5tap`, CHDF0005)
-//   Captures exact live `d_dflash_taps_` [seq_len, 5, 3072] BF16 matching `--dflash` config.
-//   Header (64B, <8sIIIIIII28s): magic="CHDF0005", n_seqs, seq_len, hidden_dim, n_taps=5,
-//   topk=0, vocab_size, hidden_dtype=0(BF16), reserved[28].
-//   Record: tokens[seq_len] int32 + taps[seq_len, 5, 3072] uint16 (BF16).
+// V11 5-Tap DFlash2 Teacher Dataset Dumper (`--dump-dflash2-5tap`, CHDF0005 / CHDF0006)
+//   Captures exact live `d_dflash_taps_` [seq_len, 5, 3072] BF16 matching `--dflash` config,
+//   and when `--dump-dflash2-topk K` (1 <= K <= 32, e.g. 16) is set, also dumps exact
+//   full-vocab trunk LM-head Top-K teacher logits (`CHDF0006`) for Soft-KL DFlash2-v3!
+//   Header (64B, <8sIIIIIII28s):
+//     CHDF0005 (topk==0): magic="CHDF0005", n_seqs, seq_len, hidden_dim, n_taps=5,
+//                         topk=0, vocab_size, hidden_dtype=0(BF16), reserved[28].
+//     CHDF0006 (topk>0):  magic="CHDF0006", n_seqs, seq_len, hidden_dim, n_taps=5,
+//                         topk=K, vocab_size, hidden_dtype=1(BF16 taps + FP16 topk_logits), reserved[28].
+//   Record:
+//     tokens      [seq_len]          int32
+//     taps        [seq_len, 5, 3072] uint16 (BF16)
+//     topk_ids    [seq_len, K]       int32  (CHDF0006 only, exact descending trunk LM-head top-K)
+//     topk_logits [seq_len, K]       uint16 (CHDF0006 only, IEEE FP16 __half bit pattern)
 // ============================================================================
 void NemoChonkEngine::dump_dflash2_5tap(
     const std::string& tokens_bin_path,
-    const std::string& out_5tap_path) {
+    const std::string& out_5tap_path,
+    int topk) {
 
     if (!dflash_w_.loaded || d_dflash_taps_ == nullptr) {
         throw std::runtime_error("dump_dflash2_5tap requires --dflash <dir> so exact 5-tap config is loaded");
+    }
+    if (topk < 0 || topk > 32) {
+        throw std::runtime_error("dump_dflash2_5tap: topk must be in [0, 32], got " + std::to_string(topk));
+    }
+    const bool want_topk = (topk > 0);
+    if (want_topk && (d_dflash_part_v_ == nullptr || d_dflash_part_i_ == nullptr ||
+                      d_dflash_top_v_ == nullptr || d_dflash_top_i_ == nullptr)) {
+        throw std::runtime_error("dump_dflash2_5tap: DFlash2 top-K scratch buffers not allocated");
     }
     struct TokensHeader {
         char     magic[8];
@@ -21261,7 +21279,8 @@ void NemoChonkEngine::dump_dflash2_5tap(
         uint32_t hidden_dtype;
         uint8_t  reserved[28];
     };
-    static_assert(sizeof(DFlash5TapHeader) == 64, "CHDF0005 header must be 64 bytes");
+    static_assert(sizeof(DFlash5TapHeader) == 64, "CHDF0005/CHDF0006 header must be 64 bytes");
+    static_assert(kMaxBatchSlots >= 16, "d_logits_ must accommodate at least 16 rows");
 
     std::ifstream ifs(tokens_bin_path, std::ios::binary);
     if (!ifs) throw std::runtime_error("dump_dflash2_5tap: cannot open " + tokens_bin_path);
@@ -21279,6 +21298,8 @@ void NemoChonkEngine::dump_dflash2_5tap(
     const uint32_t D = static_cast<uint32_t>(cfg_.dim);
     const uint32_t V = static_cast<uint32_t>(cfg_.vocab_size);
     constexpr uint32_t kNTaps = 5;
+    const uint32_t k_out = want_topk ? static_cast<uint32_t>(topk) : 0u;
+    const char* magic_str = want_topk ? "CHDF0006" : "CHDF0005";
 
     std::vector<int32_t> all_tokens(static_cast<size_t>(n_seqs) * seq_len);
     ifs.read(reinterpret_cast<char*>(all_tokens.data()),
@@ -21289,33 +21310,48 @@ void NemoChonkEngine::dump_dflash2_5tap(
     std::ofstream ofs(out_5tap_path, std::ios::binary | std::ios::trunc);
     if (!ofs) throw std::runtime_error("dump_dflash2_5tap: cannot open output " + out_5tap_path);
     DFlash5TapHeader oh{};
-    std::memcpy(oh.magic, "CHDF0005", 8);
+    std::memcpy(oh.magic, magic_str, 8);
     oh.n_seqs = n_seqs;
     oh.seq_len = seq_len;
     oh.hidden_dim = D;
     oh.n_taps = kNTaps;
-    oh.topk = 0;
+    oh.topk = k_out;
     oh.vocab_size = V;
-    oh.hidden_dtype = 0;
+    oh.hidden_dtype = want_topk ? 1u : 0u;
     std::memset(oh.reserved, 0, sizeof(oh.reserved));
     ofs.write(reinterpret_cast<const char*>(&oh), sizeof(oh));
 
     const size_t taps_elems = static_cast<size_t>(seq_len) * kNTaps * D;
-    const size_t rec_stride = static_cast<size_t>(seq_len) * sizeof(int32_t) + taps_elems * sizeof(uint16_t);
-    std::printf("\n=== spark.cu v11 --dump-dflash2-5tap (CHDF0005) ===\n"
+    const size_t topk_elems = static_cast<size_t>(seq_len) * k_out;
+    const size_t rec_stride = static_cast<size_t>(seq_len) * sizeof(int32_t) +
+                              taps_elems * sizeof(uint16_t) +
+                              (want_topk ? topk_elems * (sizeof(int32_t) + sizeof(uint16_t)) : 0ULL);
+    std::printf("\n=== spark.cu v11 --dump-dflash2-5tap (%s) ===\n"
                 "  Input : %s (n_seqs=%u, seq_len=%u, total=%zu tok)\n"
-                "  Output: %s (taps={%d,%d,%d,%d,%d} ckpt=%d, stride=%zu B -> %.2f GiB)\n",
+                "  Output: %s (taps={%d,%d,%d,%d,%d} ckpt=%d, topk=%u, stride=%zu B -> %.2f GiB)\n",
+                magic_str,
                 tokens_bin_path.c_str(), n_seqs, seq_len, static_cast<size_t>(n_seqs) * seq_len,
                 out_5tap_path.c_str(),
                 dflash_w_.tap_layers[0], dflash_w_.tap_layers[1], dflash_w_.tap_layers[2],
                 dflash_w_.tap_layers[3], dflash_w_.tap_layers[4], dflash_w_.tap_by_ckpt_idx ? 1 : 0,
-                rec_stride,
+                k_out, rec_stride,
                 static_cast<double>(sizeof(oh) + static_cast<size_t>(n_seqs) * rec_stride) / (1024.0 * 1024.0 * 1024.0));
     std::fflush(stdout);
 
+    constexpr uint32_t kLmChunk = 16;
     ensure_hidden_capacity(static_cast<int>(seq_len));
-    ensure_scratch(static_cast<int>(seq_len));
+    ensure_scratch(std::max<int>(static_cast<int>(seq_len), static_cast<int>(kLmChunk)));
+    if (want_topk && d_logits_ == nullptr) {
+        throw std::runtime_error("dump_dflash2_5tap: d_logits_ not allocated");
+    }
+
     std::vector<uint16_t> h_taps(taps_elems);
+    std::vector<int32_t>  h_topk_ids(topk_elems);
+    std::vector<uint16_t> h_topk_logits(topk_elems);
+    std::vector<int32_t>  h_chunk_top32_i(want_topk ? static_cast<size_t>(kLmChunk) * 32 : 0ULL);
+    std::vector<float>    h_chunk_top32_v(want_topk ? static_cast<size_t>(kLmChunk) * 32 : 0ULL);
+
+    const bool use_cublas_bf16_lm = (w_lm_head_.dtype == WeightDType::BF16 && cublas_handle_ != nullptr);
     const bool prev_cap = dflash_capture_taps_;
     const int prev_row_start = dflash_tap_row_start_;
     dflash_tap_row_start_ = 0;
@@ -21330,16 +21366,104 @@ void NemoChonkEngine::dump_dflash2_5tap(
             CHONK_CUDA_CHECK(cudaMemcpyAsync(
                 h_taps.data(), d_dflash_taps_, taps_elems * sizeof(uint16_t),
                 cudaMemcpyDeviceToHost, stream_));
-            CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+            if (want_topk) {
+                // Chunked exact full-vocab trunk LM head + exact 2-pass Top-32 extraction sliced to Top-K.
+                // `d_final_hidden_[t]` holds the final RMSNormed hidden state for `seq_toks[t]`,
+                // so its logits predict `seq_toks[t + 1]`.
+                for (uint32_t off = 0; off < seq_len; off += kLmChunk) {
+                    const int chunk = static_cast<int>(std::min<uint32_t>(kLmChunk, seq_len - off));
+                    const __nv_bfloat16* h_sub = d_final_hidden_ + static_cast<size_t>(off) * D;
+                    if (use_cublas_bf16_lm) {
+                        const float alpha = 1.0f, beta = 0.0f;
+                        CHONK_CUBLAS_CHECK(cublasGemmEx(
+                            static_cast<cublasHandle_t>(cublas_handle_),
+                            CUBLAS_OP_T, CUBLAS_OP_N,
+                            static_cast<int>(V), chunk, static_cast<int>(D),
+                            &alpha,
+                            w_lm_head_.w_bf16, CUDA_R_16BF, static_cast<int>(D),
+                            h_sub, CUDA_R_16BF, static_cast<int>(D),
+                            &beta,
+                            d_logits_, CUDA_R_32F, static_cast<int>(V),
+                            CUBLAS_COMPUTE_32F,
+                            CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                    } else {
+                        run_linear_f32(w_lm_head_, h_sub, d_logits_, chunk);
+                    }
+                    dflash_topk32_pass1_kernel<<<dim3(32, chunk), 256, 0, stream_>>>(
+                        d_logits_, d_dflash_part_v_, d_dflash_part_i_, chunk, static_cast<int>(V));
+                    dflash_topk32_pass2_kernel<<<chunk, 256, 0, stream_>>>(
+                        d_dflash_part_v_, d_dflash_part_i_, nullptr, d_dflash_top_v_, d_dflash_top_i_, chunk);
+                    CHONK_CUDA_CHECK(cudaMemcpyAsync(
+                        h_chunk_top32_i.data(), d_dflash_top_i_,
+                        static_cast<size_t>(chunk) * 32 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+                    CHONK_CUDA_CHECK(cudaMemcpyAsync(
+                        h_chunk_top32_v.data(), d_dflash_top_v_,
+                        static_cast<size_t>(chunk) * 32 * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+                    CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+                    for (int r = 0; r < chunk; ++r) {
+                        const size_t dst_row = static_cast<size_t>(off + static_cast<uint32_t>(r)) * k_out;
+                        const size_t src_row = static_cast<size_t>(r) * 32;
+                        for (uint32_t k = 0; k < k_out; ++k) {
+                            h_topk_ids[dst_row + k] = h_chunk_top32_i[src_row + k];
+                            const __half hv = __float2half(h_chunk_top32_v[src_row + k]);
+                            uint16_t hbits = 0;
+                            std::memcpy(&hbits, &hv, sizeof(hbits));
+                            h_topk_logits[dst_row + k] = hbits;
+                        }
+                    }
+                }
+            } else {
+                CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            }
+
+            if (s == 0 && want_topk && seq_len > 1) {
+                uint32_t all_n = seq_len - 1, all_top1 = 0, all_topk = 0;
+                int last_einst = -1;
+                for (uint32_t t = 0; t + 1 < seq_len; ++t) {
+                    if (seq_toks[t] == 4) last_einst = static_cast<int>(t);
+                    const int32_t next_tok = seq_toks[t + 1];
+                    const int32_t* row_ids = h_topk_ids.data() + static_cast<size_t>(t) * k_out;
+                    if (row_ids[0] == next_tok) ++all_top1;
+                    for (uint32_t k = 0; k < k_out; ++k) {
+                        if (row_ids[k] == next_tok) { ++all_topk; break; }
+                    }
+                }
+                if (last_einst >= 0 && static_cast<uint32_t>(last_einst + 1) < seq_len - 1) {
+                    uint32_t asst_n = 0, asst_top1 = 0, asst_topk = 0;
+                    for (uint32_t t = static_cast<uint32_t>(last_einst + 1); t + 1 < seq_len; ++t) {
+                        ++asst_n;
+                        const int32_t next_tok = seq_toks[t + 1];
+                        const int32_t* row_ids = h_topk_ids.data() + static_cast<size_t>(t) * k_out;
+                        if (row_ids[0] == next_tok) ++asst_top1;
+                        for (uint32_t k = 0; k < k_out; ++k) {
+                            if (row_ids[k] == next_tok) { ++asst_topk; break; }
+                        }
+                    }
+                    std::printf("  [CHDF0006 sanity seq 0] overall(N=%u): top1=%.1f%% top%u=%.1f%% | "
+                                "assistant(N=%u): top1=%.1f%% top%u=%.1f%%\n",
+                                all_n, 100.0 * all_top1 / all_n, k_out, 100.0 * all_topk / all_n,
+                                asst_n, 100.0 * asst_top1 / asst_n, k_out, 100.0 * asst_topk / asst_n);
+                } else {
+                    std::printf("  [CHDF0006 sanity seq 0] overall(N=%u): top1=%.1f%% top%u=%.1f%%\n",
+                                all_n, 100.0 * all_top1 / all_n, k_out, 100.0 * all_topk / all_n);
+                }
+                std::fflush(stdout);
+            }
+
             ofs.write(reinterpret_cast<const char*>(seq_toks), static_cast<std::streamsize>(seq_len * sizeof(int32_t)));
             ofs.write(reinterpret_cast<const char*>(h_taps.data()), static_cast<std::streamsize>(taps_elems * sizeof(uint16_t)));
+            if (want_topk) {
+                ofs.write(reinterpret_cast<const char*>(h_topk_ids.data()), static_cast<std::streamsize>(topk_elems * sizeof(int32_t)));
+                ofs.write(reinterpret_cast<const char*>(h_topk_logits.data()), static_cast<std::streamsize>(topk_elems * sizeof(uint16_t)));
+            }
             if (!ofs) throw std::runtime_error("dump_dflash2_5tap: disk write error at seq " + std::to_string(s));
             if (s == 0 || ((s + 1) % 50 == 0) || (s + 1 == n_seqs)) {
                 double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                 double tps = (elapsed > 1e-6) ? (static_cast<double>(s + 1) * seq_len / elapsed) : 0.0;
                 double eta = (tps > 1e-6) ? (static_cast<double>(n_seqs - (s + 1)) * seq_len / tps) : 0.0;
-                std::printf("  [CHDF0005] seq %4u/%u (%5.1f%%) | %.0f tok/s | elapsed=%.1fs | ETA=%.1fs\n",
-                            s + 1, n_seqs, 100.0 * static_cast<double>(s + 1) / n_seqs, tps, elapsed, eta);
+                std::printf("  [%s] seq %4u/%u (%5.1f%%) | %.0f tok/s | elapsed=%.1fs | ETA=%.1fs\n",
+                            magic_str, s + 1, n_seqs, 100.0 * static_cast<double>(s + 1) / n_seqs, tps, elapsed, eta);
                 std::fflush(stdout);
             }
         }

@@ -3735,6 +3735,7 @@ int main(int argc, char** argv) {
     std::string dump_teacher_3tap_out;
     std::string dump_dflash2_5tap_tokens;
     std::string dump_dflash2_5tap_out;
+    int dump_dflash2_topk = 0;
     std::string prompt_text;
     std::vector<int32_t> prompt_ids;
     int max_tokens = 64;
@@ -4073,6 +4074,7 @@ int main(int argc, char** argv) {
         else if (a == "--eagle3-mtp" && i + 1 < argc) { opts.eagle3_mtp_patch = argv[++i]; set_eagle3_mtp = true; val_eagle3_mtp = opts.eagle3_mtp_patch; }
         else if (a == "--dump-teacher-3tap" && i + 2 < argc) { dump_teacher_3tap_tokens = argv[++i]; dump_teacher_3tap_out = argv[++i]; }
         else if (a == "--dump-dflash2-5tap" && i + 2 < argc) { dump_dflash2_5tap_tokens = argv[++i]; dump_dflash2_5tap_out = argv[++i]; }
+        else if (a == "--dump-dflash2-topk" && i + 1 < argc) { dump_dflash2_topk = std::stoi(argv[++i]); }
         else if (a == "--dflash" && i + 1 < argc) { opts.dflash_dir = argv[++i]; set_dflash_dir = true; val_dflash_dir = opts.dflash_dir; }
         else if (a == "--dflash-block" && i + 1 < argc) { opts.dflash_block_size = std::stoi(argv[++i]); set_dflash_block = true; val_dflash_block = opts.dflash_block_size; }
         else if (a == "--quant-dflash" && i + 1 < argc) { opts.quant_dflash = parse_weight_dtype(argv[++i]); set_quant_dflash = true; val_quant_dflash = opts.quant_dflash; }
@@ -4170,6 +4172,7 @@ int main(int argc, char** argv) {
                 "       [--moe-k-min 6..10] [--moe-k-schedule 0..5] [--moe-mass 0..1] [--moe-tail-thresh 0.09] [--dual-stream-moe|--no-dual-stream-moe] [--mxfp4-s2|--no-mxfp4-s2]\n"
                 "       [--quant-mtp bf16|fp8|int4|nvfp4|q3nl|q2nl] [--mtp-moe-quant mxfp4|q3nl|q2nl] [--mtp-moe-k 1..10] [--mtp-fp8-kv|--no-mtp-fp8-kv]\n"
                 "       [--eagle3-mtp <patch.safetensors>] [--dump-teacher-3tap <tokens.bin> <out_3tap.bin>]\n"
+                "       [--dump-dflash2-5tap <tokens.bin> <out_5tap.bin>] [--dump-dflash2-topk 0..32]\n"
                 "       [--quant-{gdp,dsa,shared,dense,latent,lm-head} bf16|fp8|mxfp4|int4|nvfp4|w3|q3nl|q2nl] [--sym-int4|--no-sym-int4]\n"
                 "       [--quant-moe mxfp4|q3nl|q2nl] [--moe-wht64-file <path>] [--free-mxfp4-prefill]\n"
                 "       [--dflash <dir>] [--dflash-block 4..16] [--quant-dflash bf16|fp8|int4|q3nl]\n"
@@ -4242,6 +4245,9 @@ int main(int argc, char** argv) {
         }
 
         if (!dump_dflash2_5tap_tokens.empty()) {
+            if (dump_dflash2_topk < 0 || dump_dflash2_topk > 32) {
+                throw std::runtime_error("--dump-dflash2-topk must be in [0, 32], got " + std::to_string(dump_dflash2_topk));
+            }
             std::ifstream tifs(dump_dflash2_5tap_tokens, std::ios::binary);
             if (!tifs) throw std::runtime_error("Cannot open --dump-dflash2-5tap tokens file: " + dump_dflash2_5tap_tokens);
             char magic[8] = {};
@@ -4269,7 +4275,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (!dump_dflash2_5tap_tokens.empty()) {
-            eng.dump_dflash2_5tap(dump_dflash2_5tap_tokens, dump_dflash2_5tap_out);
+            eng.dump_dflash2_5tap(dump_dflash2_5tap_tokens, dump_dflash2_5tap_out, dump_dflash2_topk);
             return 0;
         }
 
