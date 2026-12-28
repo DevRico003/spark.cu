@@ -565,7 +565,7 @@ struct EngineOptions {
             o.cert_lm_head = false;
             o.v11_pf_wht16_shadows = false;
             o.dflash_block_size = 16;
-            o.relu2_tau = 0.05f;
+            o.relu2_tau = 0.0f;  // Preserve 12/12 Quality (statement-redact) on top of FITQ NonMoE + adaptive k=6
             o.fitq_nonmoe = true;
             o.fitq_w1 = false;
             o.fitq_w2 = false;

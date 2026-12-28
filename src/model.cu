@@ -5217,39 +5217,21 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
             const int v = std::atoi(e);
             if (v >= 0) pf_prealloc = std::min(pf_prealloc, v);
         }
-        if (cur_free_vram < (6ULL << 30)) {
+        if (cur_free_vram < (14ULL << 30)) {
             pf_prealloc = 0;
-        } else if (cur_free_vram < (18ULL << 30)) {
+        } else if (cur_free_vram < (24ULL << 30)) {
             pf_prealloc = std::min(pf_prealloc, 8192);
+        } else if (cur_free_vram < (36ULL << 30)) {
+            pf_prealloc = std::min(pf_prealloc, 16384);
         }
         if (pf_prealloc > chonk::kDecodeScratchCap) {
             ensure_scratch(pf_prealloc);
             ensure_hidden_capacity(pf_prealloc);
-            // Touch every prefill scratch & hidden buffer once at startup so GB10 UMA backs all physical pages!
-            const size_t pf_B = static_cast<size_t>(scratch_ctrl_.prefill_cap);
-            const size_t num_experts = static_cast<size_t>(cfg_.moe.num_experts);
-            size_t idx = 0;
-            for_each_growable_scratch([&](void**, const chonk::GrowScratchSpec& spec, bool) {
-                if (idx < prefill_scratch_ptrs_.size() && prefill_scratch_ptrs_[idx] != nullptr) {
-                    const size_t bytes = spec.bytes_for(pf_B, num_experts);
-                    if (bytes > 0) {
-                        CHONK_CUDA_CHECK(cudaMemsetAsync(prefill_scratch_ptrs_[idx], 0, bytes, stream_));
-                    }
-                }
-                ++idx;
-            });
-            if (prefill_hidden_.final_hidden != nullptr && scratch_ctrl_.prefill_hidden_cap > 0) {
-                const size_t h_bytes = static_cast<size_t>(scratch_ctrl_.prefill_hidden_cap) * cfg_.dim * sizeof(__nv_bfloat16);
-                CHONK_CUDA_CHECK(cudaMemsetAsync(prefill_hidden_.final_hidden, 0, h_bytes, stream_));
-            }
-            if (prefill_hidden_.eagle3_taps != nullptr && scratch_ctrl_.prefill_hidden_cap > 0) {
-                const size_t t_bytes = static_cast<size_t>(scratch_ctrl_.prefill_hidden_cap) * 3ULL * cfg_.dim * sizeof(__nv_bfloat16);
-                CHONK_CUDA_CHECK(cudaMemsetAsync(prefill_hidden_.eagle3_taps, 0, t_bytes, stream_));
-            }
-            if (prefill_hidden_.mtp_h_out != nullptr && scratch_ctrl_.prefill_mtp_out_cap > 0) {
-                const size_t m_bytes = static_cast<size_t>(scratch_ctrl_.prefill_mtp_out_cap) * cfg_.dim * sizeof(__nv_bfloat16);
-                CHONK_CUDA_CHECK(cudaMemsetAsync(prefill_hidden_.mtp_h_out, 0, m_bytes, stream_));
-            }
+            // Do NOT blindly cudaMemsetAsync(0) all 66 growable buffers: on 128 GiB UMA (GB10),
+            // physically backing ~5-6 GiB of unused prefill buffers (d_mtp_*, d_x_wht_bf16_,
+            // d_fp8_x_h_, eagle3_taps) can exhaust host UMA during 1M-context + vision probes.
+            // Reserve the virtual pool here (prefill_reallocs=0) and let the T=2304 warmup pass
+            // touch only the actively-used prefill buffers.
             ensure_scratch(64);
             ensure_hidden_capacity(64);
             scratch_ctrl_.prefill_realloc_count = 0;
