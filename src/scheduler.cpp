@@ -1364,11 +1364,12 @@ void ContinuousBatchScheduler::scheduler_loop() {
 
             // Coalesce all n_emit tokens + MTP telemetry into ONE mutex lock and ONE cv.notify_one()!
             const bool has_mtp_stats = (out_ptr->mtp_proposed > 0 || out_ptr->mtp_accepted > 0);
-            if (n_batch > 0 || has_mtp_stats || out_ptr->tool_key_resamples) {
+            if (n_batch > 0 || has_mtp_stats || out_ptr->tool_key_resamples || out_ptr->tool_envelope_changes) {
                 {
                     std::lock_guard<std::mutex> lk(slot.state->mu);
                     slot.state->stats.tool_key_resamples += out_ptr->tool_key_resamples;
                     slot.state->stats.tool_full_scans += out_ptr->tool_full_scans;
+                    slot.state->stats.tool_envelope_changes += out_ptr->tool_envelope_changes;
                     if (has_mtp_stats) {
                         slot.state->stats.mtp_proposed += out_ptr->mtp_proposed;
                         slot.state->stats.mtp_accepted += out_ptr->mtp_accepted;

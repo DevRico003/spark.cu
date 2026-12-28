@@ -5,6 +5,7 @@
 #include "http_server.hpp"
 #include "scheduler.hpp"
 #include "tool_key_filter.hpp"
+#include "tool_envelope.hpp"
 #include <limits>
 #include "suffix_automaton.hpp"
 #include "batched_suffix.hpp"
@@ -1357,6 +1358,8 @@ public:
                 first_tok = sample_from_probs(probs, ss.rng);
             }
 
+            ss.envelope.start(first_tok, tok_.special(), sampling.tool_prefix,
+                              !prompt_ids.empty() && prompt_ids.back() == tok_.special().think);
             bool prompt_ascii = prompt_allows_shortlist(tok_, prompt_ids);
             ss.allow_shortlist = prompt_ascii;
             ss.dflash_pending_ingest = 0;
@@ -1613,6 +1616,8 @@ public:
                                            cvals.data() + static_cast<size_t>(c) * 512, sp, probs);
                         first_tok = sample_from_probs(probs, ss.rng);
                     }
+                    ss.envelope.start(first_tok, tok_.special(), sp.tool_prefix,
+                                      !pids.empty() && pids.back() == tok_.special().think);
                     bool prompt_ascii = prompt_allows_shortlist(tok_, pids);
                     ss.allow_shortlist = prompt_ascii;
                     ss.dflash_pending_ingest = 0;
@@ -1824,6 +1829,8 @@ public:
             }
 
             // Track whether prompt is Band-0 eligible (no non-Latin UTF-8 or \uXXXX escapes -> fast MTP/DFlash shortlist; trunk always 262K!)
+            ss.envelope.start(first_tok, tok_.special(), sampling.tool_prefix,
+                              !eff_ids.empty() && eff_ids.back() == tok_.special().think);
             bool prompt_ascii = prompt_allows_shortlist(tok_, eff_ids);
             ss.allow_shortlist = prompt_ascii;
             ss.dflash_pending_ingest = 0;
@@ -1953,7 +1960,7 @@ public:
             auto& ss = slots_[sd.slot_id];
             if (sd.sampling.tool_keys && !ss.key_filter) {
                 ss.key_filter = std::make_unique<sparkcu::ToolKeyFilter>(
-                    tok_.special(), sd.sampling.tool_keys, sd.sampling.key_schema);
+                    tok_.special(), sd.sampling.tool_keys, sd.sampling.key_schema, bool(sd.sampling.tool_prefix));
                 ss.key_filter->accept(tok_, sd.last_token);
             }
         }
@@ -3050,6 +3057,8 @@ public:
                     build_top512_probs(cand_ids + b * 512, cand_vals + b * 512, sd.sampling, probs);
                     chosen = sample_from_probs(probs, ss.rng);
                 }
+                if (ss.key_filter)
+                    ss.envelope.apply(chosen, tok_.special(), ss.key_filter->can_finish(), bo.tool_envelope_changes);
                 if (ss.key_filter && !guard_tool_token(*ss.key_filter, tok_, chosen,
                         cand_ids + b * 512, cand_vals + b * 512, sd.sampling, ss.rng, bo,
                         eng_, sd.slot_id, 0)) {
@@ -3265,12 +3274,14 @@ public:
             bo.slot_id = sd.slot_id;
             if (ss.key_filter) {
                 for (int i = 0; i < n_emit; ++i) {
+                    const bool replaced = ss.envelope.apply(emitted[i], tok_.special(),
+                            ss.key_filter->can_finish(), bo.tool_envelope_changes);
                     if (!guard_tool_token(*ss.key_filter, tok_, emitted[i], cand_ids[b] + i * 512,
                             cand_vals[b] + i * 512, sd.sampling, ss.rng, bo,
                             eng_, sd.slot_id, i)) {
                         bo.tool_key_failed = true;
                     }
-                    if (bo.tool_key_failed || bo.tool_key_resamples) {
+                    if (bo.tool_key_failed || bo.tool_key_resamples || replaced) {
                         // Later rows depend on the vetoed token. Keep only the verified input prefix.
                         n_emit = i + 1;
                         n_acc = i;
@@ -3491,6 +3502,7 @@ private:
 
     struct SlotRunState {
         std::unique_ptr<sparkcu::ToolKeyFilter> key_filter;
+        sparkcu::ToolEnvelope envelope;
         bool active = false;
         bool use_mtp = false;
         bool allow_shortlist = true;
@@ -3521,6 +3533,7 @@ private:
 
         void reset_fields() {
             key_filter.reset();
+            envelope = {};
             active = false;
             use_mtp = false;
             allow_shortlist = true;

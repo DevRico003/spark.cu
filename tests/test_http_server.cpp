@@ -305,6 +305,8 @@ int main(int argc, char** argv) {
             R"("tools":[{"type":"function","function":{"name":"get_weather","parameters":)"
             R"({"type":"object","properties":{"city":{"type":"string"}},"additionalProperties":false}}}],)";
         const std::string schema_options = R"("unique_tool_keys":true,"tool_key_schema":true,)";
+        const std::string named = R"("tool_choice":{"type":"function","function":{"name":"get_weather"}},)";
+        const std::string single = schema_options + R"("single_tool_call":true,)";
         CHECK(chat(port, enabled).find("400 Bad Request") != std::string::npos);
 
         struct TestScheduler final : IRequestScheduler {
@@ -313,10 +315,16 @@ int main(int argc, char** argv) {
             std::atomic<bool> closed_keys{false};
             std::atomic<bool> has_schema{false};
             std::atomic<bool> city_only{false};
+            std::vector<int32_t> expected_prefix;
+            std::atomic<bool> prefix_matches{false};
+            std::atomic<bool> prefix_enabled{false};
             uint64_t waiting_count() const override { return 0; }
             void submit_and_stream_request(const GenerationRequest& req, const TokenEmitFn&,
                                            GenerationStats& stats) override {
                 ++calls;
+                const auto& prefix = req.sampling.tool_prefix;
+                prefix_enabled = static_cast<bool>(prefix);
+                prefix_matches = prefix && *prefix == expected_prefix;
                 const auto& keys = req.sampling.tool_keys;
                 const auto& schema = req.sampling.key_schema;
                 has_schema = static_cast<bool>(schema);
@@ -326,8 +334,12 @@ int main(int argc, char** argv) {
                 closed_keys = keys && *keys == std::set<std::string>{"city", "unit", "🚀"};
                 stats.tool_key_resamples = 3;
                 stats.tool_full_scans = 1;
+                stats.tool_envelope_changes = 2;
             }
         } scheduler;
+        scheduler.expected_prefix = {tok.special().tool_calls};
+        tok.encode_into("get_weather", scheduler.expected_prefix);
+        scheduler.expected_prefix.push_back(tok.special().args);
         HttpServer guarded(cfg, tok, scheduler);
         int target = guarded.start(&err);
         CHECK(target > 0);
@@ -343,6 +355,18 @@ int main(int argc, char** argv) {
                  schema_tool + R"("unique_tool_keys":false,"tool_key_schema":true,)",
                  schema_tool + R"("unique_tool_keys":true,"tool_key_schema":"true",)",
                  schema_tool + R"("tool_key_schema":null,)",
+                 schema_tool + named + schema_options + R"("single_tool_call":1,)",
+                 schema_tool + named + R"("unique_tool_keys":true,"single_tool_call":true,)",
+                 schema_tool + single,
+                 schema_tool + single + R"("tool_choice":"auto",)",
+                 schema_tool + single + R"("tool_choice":"required",)",
+                 schema_tool + single + R"("tool_choice":"other",)",
+                 schema_tool + single + named + R"("ignore_eos":true,)",
+                 schema_tool + single + named + R"("ignore_eos":"false",)",
+                 schema_tool + single + named + R"("sampling_params":{"ignore_eos":true},)",
+                 single + named + R"("tools":[{"function":{"name":"get_weather","parameters":{}}}],)",
+                 single + named + R"("tools":[{"function":{"name":"get_weather","parameters":{"type":"array"}}}],)",
+                 single + R"("tool_choice":"bad name","tools":[{"function":{"name":"bad name","parameters":{"type":"object"}}}],)",
                  tools + schema_options,
                  schema_options + R"("tools":[{"function":{"name":"get_weather","parameters":[]}}],)",
                  schema_options + R"("tools":[{"function":{"parameters":{}}}],)",
@@ -369,6 +393,7 @@ int main(int argc, char** argv) {
         auto chunk = json::parse(stream.substr(start + 6, end - start - 6));
         CHECK(chunk.at("usage").at("tool_key_resamples").as_int() == 3);
         CHECK(chunk.at("usage").at("tool_full_scans").as_int() == 1);
+        CHECK(!chunk.at("usage").has("tool_envelope_changes"));
         CHECK(chunk.at("choices").as_array().empty());
         CHECK(chat(target, enabled + R"("stream":true,"stream_options":{"include_usage":false},)")
               .find("tool_key_resamples") == std::string::npos);
@@ -377,11 +402,29 @@ int main(int argc, char** argv) {
         CHECK(chat(target, schema_tool + schema_options +
                    R"("tool_key_vocabulary":["city","unit","\ud83d\ude80"],)").find("200 OK") != std::string::npos);
         CHECK(scheduler.city_only && scheduler.closed_keys);
+        CHECK(!scheduler.prefix_enabled);
+        const auto guarded_call = schema_tool + single + named;
+        auto result = json::parse(http_body(chat(target, guarded_call)));
+        CHECK(scheduler.prefix_matches);
+        CHECK(result.at("usage").at("tool_envelope_changes").as_int() == 2);
+        CHECK(result.at("usage").at("tool_full_scans").as_int() == 1);
+        auto events = chat(target, guarded_call + R"("stream":true,)");
+        CHECK(scheduler.prefix_matches);
+        start = events.find("data: {", events.find("\"finish_reason\":\"stop\""));
+        CHECK(start != std::string::npos);
+        end = events.find("\n\ndata: [DONE]", start);
+        CHECK(end != std::string::npos);
+        auto usage = json::parse(events.substr(start + 6, end - start - 6)).at("usage");
+        CHECK(usage.at("tool_envelope_changes").as_int() == 2);
+        CHECK(usage.at("tool_full_scans").as_int() == 1);
+        auto disabled = chat(target, schema_tool + schema_options + named + R"("single_tool_call":false,)");
+        CHECK(!json::parse(http_body(disabled)).at("usage").has("tool_envelope_changes"));
+        CHECK(!scheduler.prefix_enabled);
         CHECK(chat(target, tools + R"("unique_tool_keys":false,"tool_key_schema":false,)")
               .find("tool_key_resamples") == std::string::npos);
         CHECK(!scheduler.has_schema);
         CHECK(!scheduler.unique_only && !scheduler.closed_keys);
-        CHECK(scheduler.calls == 6);
+        CHECK(scheduler.calls == 9);
         guarded.stop();
         std::printf("[PASS] Tool key validation and opt-in usage statistics\n");
     }

@@ -20,15 +20,15 @@ class ToolKeyFilter {
     std::shared_ptr<const ToolKeySchema> schema_;
     UniqueKeys keys_;
     JsonPrefix syntax_;
-    bool started_ = false;
+    bool started_ = false, object_only_ = false, opened_ = false;
     int32_t tool_calls_, eos_;
 
 public:
     ToolKeyFilter(const chonk::SpecialTokenIds& ids,
                   std::shared_ptr<const std::set<std::string>> names,
-                  std::shared_ptr<const ToolKeySchema> schema = {})
+                  std::shared_ptr<const ToolKeySchema> schema = {}, bool object_only = false)
         : parser_(ids), names_(std::move(names)), schema_(std::move(schema)),
-          tool_calls_(ids.tool_calls), eos_(ids.eos) {
+          object_only_(object_only), tool_calls_(ids.tool_calls), eos_(ids.eos) {
         keys_.restrict_schema(schema_.get());
         if (names_ && !names_->empty()) keys_.restrict_names(names_.get());
     }
@@ -43,12 +43,18 @@ public:
         if (special) utf8.flush(piece);
         else utf8.push(bytes, piece);
         bool ok = true;
-        bool start = false;
+        bool start = false, opened = opened_;
         auto syntax = syntax_;
         parser.on_token(id, piece, [&](const chonk::StreamEvent& event) {
             if (event.kind == chonk::StreamEventKind::ToolCallStart) start = true;
-            if (event.kind == chonk::StreamEventKind::ToolCallArgsDelta)
-                ok = (!schema_ || syntax.append(event.text)) && keys_.append(event.text);
+            if (event.kind == chonk::StreamEventKind::ToolCallArgsDelta) {
+                if (object_only_ && !opened) {
+                    const auto first = event.text.find_first_not_of(" \t\r\n");
+                    opened = first != std::string_view::npos;
+                    if (opened && event.text[first] != '{') ok = false;
+                }
+                ok = ok && (!schema_ || syntax.append(event.text)) && keys_.append(event.text);
+            }
         });
         // Legacy buffered arrays would discard duplicate keys during conversion.
         if (!ok || parser.legacy_tool_array()) return false;
@@ -57,6 +63,7 @@ public:
             syntax.reset();
             started_ = false;
         }
+        opened_ = id != tool_calls_ && opened;
         if (start) started_ = true;
         syntax_ = std::move(syntax);
         parser_ = std::move(parser);

@@ -2,14 +2,15 @@
 
 ## Optional unique keys for function arguments
 
-This fork adds three request fields to the scheduled OpenAI
+This fork adds four request fields to the scheduled OpenAI
 `POST /v1/chat/completions` endpoint. The feature defaults to off.
-Add these fields to a request with enabled function tools.
+This example requires a single named function in `tool_choice` with an object parameter schema.
 
 ```json
 {
   "unique_tool_keys": true,
   "tool_key_schema": true,
+  "single_tool_call": true,
   "tool_key_vocabulary": ["items", "name", "count"],
   "stream": true,
   "stream_options": {"include_usage": true}
@@ -33,6 +34,13 @@ direct local references into `$defs` and nullable `anyOf` pairs.
 An open or unsupported node uses the optional vocabulary or accepts
 arbitrary unique names. Omit the vocabulary if any path needs open keys.
 
+Set `single_tool_call` only with an explicitly named function and
+`tool_key_schema`. An initial reasoning block can still run. The server
+then constrains the response to the selected tool's token sequence
+and ends it after one complete argument object. This option requires
+EOS handling. The usage field `tool_envelope_changes` counts changes to
+the call prefix and end marker separately from argument replacements.
+
 The scheduler checks the proposed tokens before emitting them. On a
 veto the sampler masks invalid continuations in the same 512 target
 candidates, then draws a replacement. Greedy mode takes the best allowed
@@ -54,7 +62,7 @@ does not enforce types, required properties or the meaning of a field. An open m
 Validate arguments and values in the client. A guarded request
 uses the common batch path even when alone. This can affect speed and
 sampling, including greedy candidate selection for a mixed batch.
-To disable filtering, omit all three fields on subsequent requests.
+To disable filtering, omit all four fields on subsequent requests.
 Upstream benchmarks below describe the upstream version.
 
 Build and run the checks with the model's tokenizer file.

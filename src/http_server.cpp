@@ -77,6 +77,45 @@ const char* parse_tool_keys(const json::Value& root, bool has_scheduler, Generat
     return nullptr;
 }
 
+const char* parse_single_tool_call(const json::Value& root, const std::string& name,
+                                   const TekkenTokenizer& tokenizer, GenerationRequest& req) {
+    const auto* single = root.get("single_tool_call");
+    if (!single) return nullptr;
+    if (!single->is_bool()) return "single_tool_call must be a boolean";
+    if (!single->b_val) return nullptr;
+    if (!req.sampling.key_schema) return "single_tool_call requires tool_key_schema=true";
+    const auto* ignore_eos = root.get("ignore_eos");
+    if (!ignore_eos && root.has("sampling_params")) ignore_eos = root.at("sampling_params").get("ignore_eos");
+    if (req.sampling.ignore_eos || (ignore_eos && !ignore_eos->is_bool())) {
+        return "single_tool_call requires ignore_eos=false";
+    }
+
+    // The schema check guarantees one function definition. The choice must name it explicitly.
+    const auto* choice = root.get("tool_choice");
+    const auto* fn = choice ? choice->get("function") : nullptr;
+    const auto* selected = fn ? fn->get("name") : choice;
+    if (name.empty() || !selected || !selected->is_string() || selected->s_val != name) {
+        return "single_tool_call requires a named tool_choice";
+    }
+    if (name.size() > 64 || name.find_first_not_of(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos) {
+        return "single_tool_call requires a function name of up to 64 ASCII letters, digits, underscores or hyphens";
+    }
+    const auto& parameters = root.at("tools").a_val.front().at("function").at("parameters");
+    const auto* type = parameters.get("type");
+    if (!type || type->as_string_or("") != "object") {
+        return "single_tool_call requires function.parameters.type to be object";
+    }
+    auto prefix = std::make_shared<std::vector<int32_t>>(tokenizer.encode_single_thread(name));
+    if (prefix->empty() || tokenizer.decode(*prefix) != name) {
+        return "The tokenizer cannot encode the selected function name";
+    }
+    prefix->insert(prefix->begin(), tokenizer.special().tool_calls);
+    prefix->push_back(tokenizer.special().args);
+    req.sampling.tool_prefix = std::move(prefix);
+    return nullptr;
+}
+
 // OpenAI `tool_choice: "required"` / Anthropic `"any"` or a named function
 // cannot be expressed by the Mistral v15 chat template alone; steer the final
 // turn without altering the cached system/tools prefix.
@@ -1536,6 +1575,10 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         send_json_error(fd, 400, "Bad Request", "invalid_request_error", error);
         return;
     }
+    if (const char* error = parse_single_tool_call(root, tool_choice_name, tokenizer_, req)) {
+        send_json_error(fd, 400, "Bad Request", "invalid_request_error", error);
+        return;
+    }
     if (const auto* rf = root.get("response_format"); rf && rf->is_object()) {
         if (const auto* js = rf->get("json_schema"); js && js->is_object()) {
             if (const auto* sch = js->get("schema"); sch && sch->is_object()) {
@@ -1679,6 +1722,9 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
             resp += ",\"tool_key_resamples\":" + std::to_string(stats.tool_key_resamples);
             resp += ",\"tool_full_scans\":" + std::to_string(stats.tool_full_scans);
         }
+        if (req.sampling.tool_prefix) {
+            resp += ",\"tool_envelope_changes\":" + std::to_string(stats.tool_envelope_changes);
+        }
         resp += ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(std::max(0, stats.cached_prefix_tokens)) + "}";
         resp += "}}";
         send_http_response(fd, 200, "OK", "application/json", resp);
@@ -1751,6 +1797,8 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
                 ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
                 (req.sampling.tool_keys ? ",\"tool_key_resamples\":" + std::to_string(stats.tool_key_resamples) +
                  ",\"tool_full_scans\":" + std::to_string(stats.tool_full_scans) : "") +
+                (req.sampling.tool_prefix ? ",\"tool_envelope_changes\":" +
+                 std::to_string(stats.tool_envelope_changes) : "") +
                 ",\"prompt_tokens_details\":{\"cached_tokens\":" +
                 std::to_string(std::max(0, stats.cached_prefix_tokens)) + "}}}";
             client_ok = send_sse_data(fd, usage_chunk);

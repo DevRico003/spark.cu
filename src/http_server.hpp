@@ -38,6 +38,7 @@ struct SamplingParams {
     // Null disables validation. An empty set imposes no global vocabulary.
     std::shared_ptr<const std::set<std::string>> tool_keys;
     std::shared_ptr<const sparkcu::ToolKeySchema> key_schema;
+    std::shared_ptr<const std::vector<int32_t>> tool_prefix;
 };
 
 struct GenerationRequest {
@@ -69,6 +70,7 @@ struct GenerationStats {
     bool rep_guard_stopped       = false;
     int32_t tool_key_resamples = 0;
     int32_t tool_full_scans = 0;
+    int32_t tool_envelope_changes = 0;
 };
 
 // Callback invoked by engine for each generated token ID.

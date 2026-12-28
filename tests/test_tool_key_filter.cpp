@@ -1,4 +1,5 @@
 #include "../src/tool_key_filter.hpp"
+#include "../src/tool_envelope.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -100,10 +101,11 @@ static void schema_syntax() {
     chonk::SpecialTokenIds ids;
     auto schema = std::make_shared<sparkcu::ToolKeySchema>(chonk::json::parse(
         R"({"type":"object","additionalProperties":false,"properties":{"rows":{}}})"));
-    sparkcu::ToolKeyFilter filter(ids, std::make_shared<const Names>(), schema);
+    sparkcu::ToolKeyFilter filter(ids, std::make_shared<const Names>(), schema, true);
     CHECK(filter.accept(ids.tool_calls, true, {}));
     CHECK(filter.accept(1024, false, "show"));
     CHECK(filter.accept(ids.args, true, {}));
+    CHECK(!filter.accept(1024, false, "   [1]"));
     CHECK(!filter.accept(1024, false, R"({"bad")"));
     CHECK(filter.accept(1024, false, R"({"rows":[{"a":1})"));
     CHECK(!filter.accept(1024, false, "}, "));
@@ -116,7 +118,41 @@ static void schema_syntax() {
     CHECK(filter.accept(ids.eos, true, {}));
 }
 
+static void single_call() {
+    chonk::SpecialTokenIds ids;
+    auto prefix = std::make_shared<const std::vector<int32_t>>(
+        std::vector<int32_t>{ids.tool_calls, 3002, ids.args});
+    sparkcu::ToolEnvelope envelope;
+    int32_t token = ids.think, changes = 0;
+    envelope.start(token, ids, prefix, false);
+    CHECK(token == ids.think);
+    token = 3123;
+    CHECK(!envelope.apply(token, ids, false, changes) && token == 3123);
+    token = ids.think_end;
+    CHECK(!envelope.apply(token, ids, false, changes) && token == ids.think_end);
+    token = 3005;
+    CHECK(envelope.apply(token, ids, false, changes) && token == ids.tool_calls);
+    token = 3002;
+    CHECK(!envelope.apply(token, ids, false, changes) && token == 3002);
+    token = ids.args;
+    CHECK(!envelope.apply(token, ids, false, changes));
+    token = 3123;
+    CHECK(!envelope.apply(token, ids, false, changes) && token == 3123);
+    token = ids.tool_calls;
+    CHECK(envelope.apply(token, ids, true, changes) && token == ids.eos && changes == 2);
+    token = 3123;
+    envelope.start(token, ids, prefix, false);
+    CHECK(token == ids.tool_calls);
+    token = 3002;
+    CHECK(!envelope.apply(token, ids, false, changes) && changes == 3);
+    token = 3123;
+    envelope.start(token, ids, {}, false);
+    CHECK(token == 3123);
+    CHECK(!envelope.apply(token, ids, true, changes) && token == 3123);
+}
+
 int main() {
+    single_call();
     schema_syntax();
     tool_boundaries();
     closed_names();
