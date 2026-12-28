@@ -1480,7 +1480,7 @@ static inline int v11_pf_router_tile() {
         if (!e) return 4096;
         int v = std::atoi(e);
         if (v < 256) v = 256;
-        if (v > 8192) v = 8192;
+        if (v > chonk::kRouterTile) v = chonk::kRouterTile;
         return (v + 127) & ~127;
     }();
     return tile;
@@ -1783,7 +1783,12 @@ void NemoChonkEngine::free_scratch() {
     f(d_dosa_pf_blk_ord_); f(d_dosa_pf_blk_seed_); f(d_dosa_pf_blk_tau_); dosa_pf_max_blocks_ = 0;
     f(d_dyn_morph_p_cum_);
     f(d_slot_oov_toks_);
+    f(d_mtp_h_in_);
     f(d_mtp_h_alt_);
+    f(d_idx_scores_); idx_scores_cap_bytes_ = 0;
+    f(d_idx_blockmax_); idx_blockmax_cap_rows_ = 0;
+    f(d_idx_pilot_); f(d_idx_tau_ord_); f(d_idx_repair_); f(d_idx_cand_); f(d_idx_cand_cnt_);
+    idx_stream_cap_rows_ = 0;
     f(d_moe_h_mid_); f(d_moe_h_mid_h_);
     f(d_moe_num_unique_); f(d_moe_unique_exp_); f(d_moe_unique_mask_); f(d_moe_unique_slot_); f(d_moe_unique_rw_);
     f(d_moe_u_cnt_); f(d_moe_u_toks_); f(d_moe_u_slots_); f(d_moe_u_rws_);
@@ -5451,7 +5456,6 @@ void NemoChonkEngine::for_each_growable_scratch(Visitor&& visit) {
     reg(d_token_ids_, sizeof(int32_t));
     reg(d_fp8_x_h_, H * sizeof(__half));
     reg(d_int4_gsum_, (H / 32ULL) * sizeof(float));
-    reg(d_mtp_h_in_, D * sizeof(__nv_bfloat16));
     reg(d_streams_, 3ULL * D * sizeof(__nv_bfloat16));
     reg(d_normed_, D * sizeof(__nv_bfloat16));
     reg(d_sc_normed_, D * sizeof(__nv_bfloat16));
@@ -5476,17 +5480,10 @@ void NemoChonkEngine::for_each_growable_scratch(Visitor&& visit) {
     reg(d_idx_w_, 4ULL * sizeof(__nv_bfloat16));
     reg(d_idx_q_fp8_, 512ULL * sizeof(uint8_t));
     reg(d_idx_w_tilde_, 4ULL * sizeof(float));
-    reg(d_idx_scores_, static_cast<size_t>(opts_.max_seq_len) * sizeof(float), kIdxScoreTile);
-    reg(d_idx_blockmax_, static_cast<size_t>((opts_.max_seq_len + 4095) >> 12) * sizeof(float), kIdxScoreTile);
-    reg(d_idx_pilot_, static_cast<size_t>(kIdxPilotStride) * sizeof(float), kIdxStreamTile);
-    reg(d_idx_tau_ord_, sizeof(uint32_t), kIdxStreamTile);
-    reg(d_idx_repair_, sizeof(unsigned char), kIdxStreamTile);
-    reg(d_idx_cand_, static_cast<size_t>(kIdxCandCap) * sizeof(uint64_t), kIdxStreamTile);
-    reg(d_idx_cand_cnt_, sizeof(unsigned int), kIdxStreamTile);
     reg(d_idx_topk_, 2048ULL * sizeof(int32_t));
     reg(d_idx_topk_len_, sizeof(int32_t));
 
-    reg(d_router_logits_, 512ULL * 3ULL * sizeof(float));
+    reg(d_router_logits_, std::max<size_t>(512ULL, static_cast<size_t>(cfg_.moe.num_experts)) * sizeof(float), chonk::kRouterTile);
     reg(d_topk_ids_, 16ULL * sizeof(int32_t));
     reg(d_topk_w_, 16ULL * sizeof(float));
     reg(d_lat_in_bf16_, 768ULL * sizeof(__nv_bfloat16));
@@ -5510,14 +5507,14 @@ void NemoChonkEngine::for_each_growable_scratch(Visitor&& visit) {
     reg(d_sc_e4m3_, D * sizeof(uint8_t));
     reg(d_sc_sf_swiz_, 2ULL * (((D / 32ULL) + 3ULL) & ~3ULL) * sizeof(uint8_t));
     reg(d_qmma_x_sf_T_, (H / 128ULL) * sizeof(uint32_t));
-    reg(d_x_wht_bf16_, H * sizeof(__nv_bfloat16));
+    reg(d_x_wht_bf16_, chonk::wr_nv4_row_bytes(cfg_.dim));
 
-    reg(d_mtp_emb_, D * sizeof(__nv_bfloat16));
-    reg(d_mtp_fused_, 2ULL * D * sizeof(__nv_bfloat16));
-    reg(d_mtp_res_, D * sizeof(__nv_bfloat16));
+    reg(d_mtp_emb_, D * sizeof(__nv_bfloat16), chonk::kMtpPrefillChunk);
+    reg(d_mtp_fused_, 2ULL * D * sizeof(__nv_bfloat16), chonk::kMtpPrefillChunk);
+    reg(d_mtp_res_, D * sizeof(__nv_bfloat16), chonk::kMtpPrefillChunk);
     if (mtp_w_.has_3tap) {
-        reg(d_mtp_3tap_cat_, 3ULL * D * sizeof(__nv_bfloat16));
-        reg(d_mtp_3tap_out_, D * sizeof(__nv_bfloat16));
+        reg(d_mtp_3tap_cat_, 3ULL * D * sizeof(__nv_bfloat16), chonk::kMtpPrefillChunk);
+        reg(d_mtp_3tap_out_, D * sizeof(__nv_bfloat16), chonk::kMtpPrefillChunk);
     }
 }
 
@@ -5580,7 +5577,13 @@ void NemoChonkEngine::ensure_fixed_scratch() {
         slot_band1_cnt_[s] = 0;
         slot_use_band1_tier_[s] = false;
     }
+    alloc_t(d_mtp_h_in_, static_cast<size_t>(kMaxBatchSlots) * D);
     alloc_t(d_mtp_h_alt_, D);
+    const size_t idx_scores_bytes = chonk::idx_scores_fixed_bytes(opts_.max_seq_len, kMaxBatchSlots);
+    if (idx_scores_bytes > 0) {
+        CHONK_CUDA_CHECK(cudaMalloc(&d_idx_scores_, idx_scores_bytes));
+    }
+    idx_scores_cap_bytes_ = idx_scores_bytes;
     alloc_t(d_moe_h_mid_, 16ULL * 16 * 4096); // FP32 fallback only used for T<=16 (supports k_max=16)!
     alloc_t(d_moe_h_mid_h_, 64ULL * 16 * 4096); // FP16 used for T<=64 v8 sparse decode (supports k_max=16)!
     alloc_t(d_moe_num_unique_, 1);
@@ -5687,6 +5690,58 @@ void NemoChonkEngine::ensure_fixed_scratch() {
     alloc_t(d_cs_best_, kMaxBatchSlots);
 }
 
+void NemoChonkEngine::ensure_idx_stream_scratch(int rows) {
+    const int need = std::max(rows, 1);
+    if (need <= idx_stream_cap_rows_ &&
+        d_idx_pilot_ != nullptr && d_idx_tau_ord_ != nullptr &&
+        d_idx_repair_ != nullptr && d_idx_cand_ != nullptr &&
+        d_idx_cand_cnt_ != nullptr) {
+        return;
+    }
+
+    if (idx_stream_cap_rows_ > 0) {
+        if (stream_) CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        if (gdp_stream_) CHONK_CUDA_CHECK(cudaStreamSynchronize(gdp_stream_));
+    }
+    auto free_ptr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    idx_stream_cap_rows_ = 0;
+    free_ptr(d_idx_pilot_);
+    free_ptr(d_idx_tau_ord_);
+    free_ptr(d_idx_repair_);
+    free_ptr(d_idx_cand_);
+    free_ptr(d_idx_cand_cnt_);
+
+    struct ScopedVoidPtr {
+        void* ptr = nullptr;
+        ~ScopedVoidPtr() { if (ptr) cudaFree(ptr); }
+        void* release() { void* p = ptr; ptr = nullptr; return p; }
+    };
+    const size_t R = static_cast<size_t>(need);
+    ScopedVoidPtr pilot, tau_ord, repair, cand, cand_cnt;
+    CHONK_CUDA_CHECK(cudaMalloc(&pilot.ptr, R * static_cast<size_t>(kIdxPilotStride) * sizeof(float)));
+    CHONK_CUDA_CHECK(cudaMalloc(&tau_ord.ptr, R * sizeof(uint32_t)));
+    CHONK_CUDA_CHECK(cudaMalloc(&repair.ptr, R * sizeof(unsigned char)));
+    CHONK_CUDA_CHECK(cudaMalloc(&cand.ptr, R * static_cast<size_t>(kIdxCandCap) * sizeof(uint64_t)));
+    CHONK_CUDA_CHECK(cudaMalloc(&cand_cnt.ptr, R * sizeof(unsigned int)));
+
+    d_idx_pilot_ = static_cast<float*>(pilot.release());
+    d_idx_tau_ord_ = static_cast<uint32_t*>(tau_ord.release());
+    d_idx_repair_ = static_cast<unsigned char*>(repair.release());
+    d_idx_cand_ = static_cast<uint64_t*>(cand.release());
+    d_idx_cand_cnt_ = static_cast<unsigned int*>(cand_cnt.release());
+    idx_stream_cap_rows_ = need;
+}
+
+void NemoChonkEngine::ensure_idx_blockmax_scratch() {
+    if (d_idx_blockmax_ != nullptr && idx_blockmax_cap_rows_ >= kIdxScoreTile) return;
+    const size_t bm_cols = static_cast<size_t>((opts_.max_seq_len + 4095) >> 12);
+    if (bm_cols == 0) return;
+    float* tmp = nullptr;
+    CHONK_CUDA_CHECK(cudaMalloc(&tmp, static_cast<size_t>(kIdxScoreTile) * bm_cols * sizeof(float)));
+    d_idx_blockmax_ = tmp;
+    idx_blockmax_cap_rows_ = kIdxScoreTile;
+}
+
 void NemoChonkEngine::ensure_scratch(int T) {
     const int eff_chunk = effective_prefill_chunk();
     const chonk::ScratchPlan plan = scratch_ctrl_.plan_scratch(T, eff_chunk);
@@ -5706,7 +5761,7 @@ void NemoChonkEngine::ensure_scratch(int T) {
 
     auto alloc_new_pool = [&](int cap) -> std::vector<void*> {
         ScopedScratchPool tmp;
-        tmp.ptrs.reserve(63);
+        tmp.ptrs.reserve(54);
         const size_t B = static_cast<size_t>(cap);
         const size_t num_experts = static_cast<size_t>(cfg_.moe.num_experts);
         for_each_growable_scratch([&](void**, const chonk::GrowScratchSpec& spec, bool zero_init) {
@@ -5715,7 +5770,11 @@ void NemoChonkEngine::ensure_scratch(int T) {
             CHONK_CUDA_CHECK(cudaMalloc(&ptr, bytes));
             tmp.ptrs.push_back(ptr);
             if (zero_init) {
-                CHONK_CUDA_CHECK(cudaMemset(ptr, 0, bytes));
+                if (stream_ != nullptr) {
+                    CHONK_CUDA_CHECK(cudaMemsetAsync(ptr, 0, bytes, stream_));
+                } else {
+                    CHONK_CUDA_CHECK(cudaMemset(ptr, 0, bytes));
+                }
             }
         });
         std::vector<void*> out;
@@ -8410,17 +8469,27 @@ void NemoChonkEngine::launch_dsa_indexer_tile(
     }
 
     static const int v107_dsa_idx = []() { const char* e = std::getenv("SPARK_V107_DSA_IDX"); return e ? std::atoi(e) : 1; }();
+    const int fp32_score_rows = chonk::fp32_idx_score_rows_for_cap(idx_scores_cap_bytes_, score_stride, kIdxScoreTile);
     if (T >= 16 && g_stream_idx && cur_end > 16384) {
         if (v107_dsa_idx != 0) {
+            const bool use_u8_v107 = (spark_v107_dsa_u8_idx_enabled() != 0 &&
+                                      score_stride >= cur_end && score_stride >= 16 &&
+                                      topk > 0 && topk <= kIdxTopkMax);
+            if (!use_u8_v107 && cur_end > 32768) {
+                ensure_idx_stream_scratch(std::min(T, 512));
+            }
+            const IdxStreamSelBufs bufs = use_u8_v107
+                ? IdxStreamSelBufs{nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, nullptr, kIdxScoreTile}
+                : IdxStreamSelBufs{d_idx_pilot_, kIdxPilotStride, d_idx_tau_ord_, d_idx_repair_,
+                                   d_idx_cand_, kIdxCandCap, d_idx_cand_cnt_, nullptr, fp32_score_rows};
             launch_dsa_indexer_streaming_v107(
                 q_fp8, w_tilde, st.idx_k_fp8, st.idx_k_scale,
                 d_idx_scores_, score_stride, pos_start, T, topk,
-                pt_gpu,
-                IdxStreamSelBufs{d_idx_pilot_, kIdxPilotStride, d_idx_tau_ord_, d_idx_repair_,
-                                 d_idx_cand_, kIdxCandCap, d_idx_cand_cnt_, nullptr, kIdxScoreTile},
+                pt_gpu, bufs,
                 topk_out, topk_len, 0, s, opts_.dosa_v10 ? st.dosa_page_minmax : nullptr);
             return;
         }
+        ensure_idx_stream_scratch(T);
         static const int v106_dosa_pf = []() { const char* e = std::getenv("SPARK_V106_DOSA_PF"); return e ? std::atoi(e) : 1; }();
         const __half2* dosa_bounds = (opts_.dosa_v10 && v106_dosa_pf != 0) ? st.dosa_page_minmax : nullptr;
         launch_indexer_streaming_select(
@@ -8428,13 +8497,20 @@ void NemoChonkEngine::launch_dsa_indexer_tile(
             d_idx_scores_, score_stride, pos_start, T, topk,
             pt_gpu,
             IdxStreamSelBufs{d_idx_pilot_, kIdxPilotStride, d_idx_tau_ord_, d_idx_repair_,
-                             d_idx_cand_, kIdxCandCap, d_idx_cand_cnt_, nullptr, kIdxScoreTile},
+                             d_idx_cand_, kIdxCandCap, d_idx_cand_cnt_, nullptr, fp32_score_rows},
             topk_out, topk_len, 0, s, dosa_bounds);
         return;
     }
 
-    for (int sub0 = 0; sub0 < T; sub0 += kIdxScoreTile) {
-        const int sub_T = std::min(kIdxScoreTile, T - sub0);
+    if (g_use_shortlist) {
+        ensure_idx_blockmax_scratch();
+    }
+    const bool loop_uses_u8 = (v107_dsa_idx != 0 && spark_v107_dsa_u8_idx_enabled() != 0 &&
+                               !g_use_shortlist && score_stride >= cur_end && score_stride >= 16 &&
+                               topk > 0 && topk <= kIdxTopkMax);
+    const int sub_tile = loop_uses_u8 ? kIdxScoreTile : fp32_score_rows;
+    for (int sub0 = 0; sub0 < T; sub0 += sub_tile) {
+        const int sub_T = std::min(sub_tile, T - sub0);
         const int sub_pos = pos_start + sub0;
         const int sub_end = sub_pos + sub_T;
         const int sub_stride = std::min(opts_.max_seq_len, (sub_end + 15) & ~15);
@@ -10064,7 +10140,7 @@ void NemoChonkEngine::run_moe(
         //   V11: When WideResid already emitted d_sc_e4m3_ + d_sc_sf_swiz_ (Y_out_a=nullptr),
         //   BOTH gate_pf AND down_proj run with reuse_x=true (ZERO BF16 write, ZERO quant kernel!).
         //   Otherwise: Quantize x_sub ONCE into MXFP8 (`gate_pf` -> FP32 logits) and reuse X_e4m3 for `down_proj`!
-        const int kRouterTile = v11_pf_router_tile();
+        const int router_tile = std::min(v11_pf_router_tile(), chonk::kRouterTile);
         auto* mxfp8_r = (opts_.use_prefill_v8 && w.gate_pf.dtype == WeightDType::FP8 &&
                          w.gate_pf.w_fp8 != nullptr && w.down_proj.dtype == WeightDType::FP8 &&
                          d_qmma_x_e4m3_ != nullptr)
@@ -10073,8 +10149,8 @@ void NemoChonkEngine::run_moe(
         const bool use_wr_sc = sc_mxfp8_ready && (mxfp8_r != nullptr) &&
                                (d_sc_e4m3_ != nullptr) && (d_sc_sf_swiz_ != nullptr);
         const size_t sc_sf_row_stride = mxfp8_pad4(cfg_.dim >> 5);
-        for (int off = 0; off < T; off += kRouterTile) {
-            const int sub_T = std::min(kRouterTile, T - off);
+        for (int off = 0; off < T; off += router_tile) {
+            const int sub_T = std::min(router_tile, T - off);
             const int sub_pad = ((sub_T + 15) & ~15);
             const __nv_bfloat16* x_sub = x_routed + static_cast<size_t>(off) * cfg_.dim;
             uint8_t* sc_x_sub          = use_wr_sc ? (d_sc_e4m3_ + static_cast<size_t>(off) * cfg_.dim) : d_qmma_x_e4m3_;
@@ -10121,6 +10197,27 @@ void NemoChonkEngine::run_moe(
         }
         topk_already_done = true;
         down_proj_done = true; // down_proj already completed in L2-tiled loop!
+    } else if (!topk_already_done && T > chonk::kRouterTile) {
+        // Bounds-safe fallback when called on a non-primary stream with T > kRouterTile.
+        for (int off = 0; off < T; off += chonk::kRouterTile) {
+            const int sub_T = std::min(chonk::kRouterTile, T - off);
+            const __nv_bfloat16* x_sub = x_routed + static_cast<size_t>(off) * cfg_.dim;
+            run_linear_f32_on_stream(w.gate, x_sub, d_router_logits_, sub_T, strm, x_h_buf, gsum_buf);
+            if (adaptive_moe) {
+                moe_router_topk10_sorted_kernel<<<sub_T, 256, 0, strm>>>(
+                    d_router_logits_, w.router_biases,
+                    d_topk_ids_ + static_cast<size_t>(off) * TOP_K,
+                    d_topk_w_ + static_cast<size_t>(off) * TOP_K,
+                    cfg_.moe.routed_scale, cfg_.moe.num_experts, TOP_K, sub_T);
+            } else {
+                moe_router_topk10_score_space_kernel<<<sub_T, 256, 0, strm>>>(
+                    d_router_logits_, w.router_biases,
+                    d_topk_ids_ + static_cast<size_t>(off) * TOP_K,
+                    d_topk_w_ + static_cast<size_t>(off) * TOP_K,
+                    cfg_.moe.routed_scale, cfg_.moe.num_experts, TOP_K, sub_T);
+            }
+        }
+        topk_already_done = true;
     } else {
         run_linear_f32_on_stream(w.gate, x_routed, d_router_logits_, T, strm, x_h_buf, gsum_buf);
     }
@@ -11238,7 +11335,7 @@ void NemoChonkEngine::run_trunk_body_on_stream(
     const size_t wr_nv4_data_bytes  = nvfp4_align256(nvfp4_data_bytes(T, cfg_.dim));
     const size_t wr_nv4_scale_bytes = nvfp4_align256(nvfp4_scale_bytes(T, cfg_.dim));
     const size_t wr_nv4_avail_bytes = static_cast<size_t>(max_batch_tokens_) *
-                                      static_cast<size_t>(cfg_.hidden_dim) * sizeof(__nv_bfloat16);
+                                      chonk::wr_nv4_row_bytes(cfg_.dim);
     uint8_t* const wr_nv4_scales = (wr_nv4_e2m1 != nullptr) ? (wr_nv4_e2m1 + wr_nv4_data_bytes) : nullptr;
     const bool can_wr_wht16_nv4 = v11_pf_wr_wht16_nv4() && use_i8_wr && opts_.use_nvfp4_prefill &&
                                   (T >= 256) && ((T % 128) == 0) && ((cfg_.dim & 127) == 0) &&
@@ -13915,7 +14012,7 @@ void NemoChonkEngine::forward_trunk(
 void NemoChonkEngine::run_mtp_body_on_stream(
     const __nv_bfloat16* d_h_prev, int T, int mtp_kv_pos, int seq_slot,
     const int32_t* d_pos_ptr, __nv_bfloat16* d_mtp_out,
-    bool use_3tap, const __nv_bfloat16* d_3tap_in) {
+    bool use_3tap, const __nv_bfloat16* d_3tap_in, bool kv_only_refresh) {
 
     const __nv_bfloat16* h_in = d_h_prev;
     if (mtp_w_.has_3tap && use_3tap && d_3tap_in != nullptr) {
@@ -13988,6 +14085,7 @@ void NemoChonkEngine::run_mtp_body_on_stream(
                 dsa_kv_write_bf16_kernel<<<T, 256, 0, stream_>>>(d_dsa_k_, d_dsa_v_, mtp_dsa_state_.k_bf16, mtp_dsa_state_.v_bf16, mtp_kv_pos, T, pt_gpu);
             }
         }
+        if (kv_only_refresh) return;
 
         // Run attention + wo + MoE + Shared ONLY on final row T-1!
         // Wave 5E: Dual-stream fork-join on mtp_layers.0 (routed MoE || DSA Split-K + Shared MLP!)
@@ -14284,7 +14382,8 @@ void NemoChonkEngine::forward_mtp_slot(
     if (slot < 0 || slot >= kMaxBatchSlots) throw std::runtime_error("Invalid sequence slot in forward_mtp_slot");
     ensure_slot_pages(slot, mtp_kv_pos, mtp_kv_pos + T);
     ensure_mtp_hidden_capacity(T);
-    ensure_scratch(T);
+    const int mtp_chunk = std::min(effective_prefill_chunk(), chonk::kMtpPrefillChunk);
+    ensure_scratch(std::min(T, mtp_chunk));
     const __nv_bfloat16* taps_base = nullptr;
     if (mtp_w_.has_3tap) {
         if (d_taps_opt != nullptr) {
@@ -14295,24 +14394,25 @@ void NemoChonkEngine::forward_mtp_slot(
             taps_base = d_slot_verify_taps_ + static_cast<size_t>(slot) * kMaxVerifySlots * 3 * cfg_.dim;
         }
     }
-    const int eff_chunk = effective_prefill_chunk();
-    for (int off = 0; off < T; off += eff_chunk) {
-        int chunk = std::min(eff_chunk, T - off);
+    for (int off = 0; off < T; off += mtp_chunk) {
+        int chunk = std::min(mtp_chunk, T - off);
         CHONK_CUDA_CHECK(cudaMemcpyAsync(d_token_ids_, h_token_ids + off,
                                          static_cast<size_t>(chunk) * sizeof(int32_t),
                                          cudaMemcpyHostToDevice, stream_));
         // V9 Wave A3 Smoking-Gun Fix: pass d_mtp_out = nullptr so use_mtp_kv_refresh runs KV-only refresh
         // on tokens 0..chunk-2 (30 ms -> 2 ms!), computing full MTP only on final token T-1 when needed!
         const bool is_last_chunk = (off + chunk >= T);
-        __nv_bfloat16* mtp_out_ptr = (opts_.use_mtp_kv_refresh && chunk > 1 && (!compute_last_logits || !is_last_chunk))
+        const bool kv_only_chunk = opts_.use_mtp_kv_refresh && chunk > 1 && !is_last_chunk;
+        __nv_bfloat16* mtp_out_ptr = (opts_.use_mtp_kv_refresh && chunk > 1)
             ? nullptr
-            : ((opts_.use_mtp_kv_refresh && chunk > 1 && is_last_chunk) ? nullptr : (d_mtp_h_out_ + static_cast<size_t>(off) * cfg_.dim));
+            : (d_mtp_h_out_ + static_cast<size_t>(off) * cfg_.dim);
         run_mtp_body_on_stream(d_h_prev + static_cast<size_t>(off) * cfg_.dim, chunk,
                                mtp_kv_pos + off, slot, nullptr,
                                mtp_out_ptr,
                                taps_base != nullptr,
-                               (taps_base != nullptr) ? (taps_base + static_cast<size_t>(off) * 3 * cfg_.dim) : nullptr);
-        if (mtp_out_ptr == nullptr && compute_last_logits && is_last_chunk && off > 0) {
+                               (taps_base != nullptr) ? (taps_base + static_cast<size_t>(off) * 3 * cfg_.dim) : nullptr,
+                               kv_only_chunk);
+        if (mtp_out_ptr == nullptr && is_last_chunk && off > 0) {
             CHONK_CUDA_CHECK(cudaMemcpyAsync(
                 d_mtp_h_out_ + static_cast<size_t>(T - 1) * cfg_.dim,
                 d_mtp_h_out_ + static_cast<size_t>(chunk - 1) * cfg_.dim,
@@ -21467,9 +21567,15 @@ void NemoChonkEngine::run_profile_prefill(int T) {
     auto prof_moe = [&](const ShortcutMoeWeights& mw, int moe_slot) {
         const int K_lat = cfg_.moe.expert_latent_dim, N_mid = cfg_.moe.expert_hidden_dim, TOP_K = cfg_.moe.num_experts_per_tok;
         t_moe_router_lat += measure([&]() {
-            run_linear_f32(mw.gate, d_sc_normed_, d_router_logits_, T);
-            moe_router_topk10_score_space_kernel<<<T, 256, 0, stream_>>>(
-                d_router_logits_, mw.router_biases, d_topk_ids_, d_topk_w_, cfg_.moe.routed_scale, cfg_.moe.num_experts, TOP_K, T);
+            for (int off = 0; off < T; off += chonk::kRouterTile) {
+                const int sub_T = std::min(chonk::kRouterTile, T - off);
+                run_linear_f32(mw.gate, d_sc_normed_ + static_cast<size_t>(off) * cfg_.dim, d_router_logits_, sub_T);
+                moe_router_topk10_score_space_kernel<<<sub_T, 256, 0, stream_>>>(
+                    d_router_logits_, mw.router_biases,
+                    d_topk_ids_ + static_cast<size_t>(off) * TOP_K,
+                    d_topk_w_ + static_cast<size_t>(off) * TOP_K,
+                    cfg_.moe.routed_scale, cfg_.moe.num_experts, TOP_K, sub_T);
+            }
             run_linear(mw.down_proj, d_sc_normed_, d_lat_in_bf16_, T);
         });
         bool pf_norm_done = false;
