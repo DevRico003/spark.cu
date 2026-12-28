@@ -4,6 +4,7 @@
 #include "draft_context.hpp"
 #include "safetensors.hpp"
 #include "scratch_policy.hpp"
+#include "scratch_vram_budget.hpp"
 #include "vmm_slab.hpp"
 
 #include <cuda_runtime.h>
@@ -1807,6 +1808,8 @@ private:
     HiddenPool prefill_hidden_;
     bool scratch_teardown_ = false;
     void ensure_fixed_scratch();
+    void ensure_idx_stream_scratch(int rows);
+    void ensure_idx_blockmax_scratch();
     void ensure_scratch(int T);
     void ensure_hidden_capacity_impl(int total_T, bool mtp_only_write);
     void ensure_hidden_capacity(int total_T) { ensure_hidden_capacity_impl(total_T, false); }
@@ -1856,7 +1859,7 @@ private:
     uint8_t* d_sc_sf_swiz_ = nullptr;           // [pad128(B) * pad4(3072/32)] V11 WideResid shortcut 128x4 swizzled UE8M0 (3.1 MB @ 32K)
     uint32_t* d_qmma_x_sf_T_ = nullptr;         // [(12288/128) * B] MXFP8 QMMA X_sf_T
     uint32_t* d_qmma_w_sf_T_ = nullptr;         // [(12288/128) * 18432] MXFP8 QMMA W_sf_T scratch
-    __nv_bfloat16* d_x_wht_bf16_ = nullptr;     // [B * 12288] WHT-16 rotated BF16 X for NVFP4 prefill
+    __nv_bfloat16* d_x_wht_bf16_ = nullptr;     // [B * wr_nv4_row_bytes(D)] V11 WideResid -> WHT16-NVFP4 emission slab (56 MiB @ 32K)
     float*   d_ffn_out_f32_ = nullptr;          // [64 * 3072] FP32 scratch for DenseW2ColFp8 sparse W2
     int32_t* d_dsa_seq_lens_ = nullptr;         // [kMaxBatchSlots] causal seq_lens for Grouped HMMA DSA indexer
     int32_t* d_dsa_row_slots_ = nullptr;        // [kMaxBatchSlots] per-row slot IDs for Split-K Paged FP8 MQA
@@ -1955,7 +1958,7 @@ private:
     int       dosa_pf_max_blocks_ = 0;
     void      ensure_dosa_pf_scratch(int n_blocks);
     void      ensure_cascade_scratch(int B, int L_common);
-    __nv_bfloat16* d_mtp_h_in_ = nullptr;      // [T * 3072] fixed input buffer for captured MTP graph
+    __nv_bfloat16* d_mtp_h_in_ = nullptr;      // [kMaxBatchSlots * 3072] fixed input buffer for captured MTP graph
     __nv_bfloat16* d_mtp_h_alt_ = nullptr;     // [3072] saved h_d0 for V4 Speculative Tree alt branch (b0->b1)
     __nv_bfloat16* d_streams_ = nullptr;       // [T, 3, 3072]
     __nv_bfloat16* d_normed_ = nullptr;        // [T, 3072]
@@ -1981,18 +1984,21 @@ private:
     __nv_bfloat16* d_idx_w_ = nullptr;         // [T, 4]
     uint8_t* d_idx_q_fp8_ = nullptr;           // [T, 512]
     float* d_idx_w_tilde_ = nullptr;           // [T, 4]
-    float* d_idx_scores_ = nullptr;            // [T, max_seq_len]
-    float* d_idx_blockmax_ = nullptr;          // [T, (max_seq_len+4095)/4096] per-block score maxima (top-k shortlist)
-    // Certified streaming top-2048 pipeline (no score row in the common path).
-    float* d_idx_pilot_ = nullptr;             // [T, kIdxPilotStride]
-    uint32_t* d_idx_tau_ord_ = nullptr;        // [T]
-    unsigned char* d_idx_repair_ = nullptr;    // [T]
-    uint64_t* d_idx_cand_ = nullptr;           // [T, kIdxCandCap]
-    unsigned int* d_idx_cand_cnt_ = nullptr;   // [T]
+    float* d_idx_scores_ = nullptr;            // Fixed [kMaxBatchSlots, align32(max_seq_len)] FP32 (aliases 256 u8 rows)
+    size_t idx_scores_cap_bytes_ = 0;
+    float* d_idx_blockmax_ = nullptr;          // Lazy [kIdxScoreTile, (max_seq_len+4095)/4096] (SPARK_SHORTLIST=1 only)
+    int idx_blockmax_cap_rows_ = 0;
+    // Lazy fallback streaming top-2048 buffers (only allocated when SPARK_V107_DSA_U8_IDX=0 >32K or SPARK_V107_DSA_IDX=0).
+    float* d_idx_pilot_ = nullptr;             // [idx_stream_cap_rows_, kIdxPilotStride]
+    uint32_t* d_idx_tau_ord_ = nullptr;        // [idx_stream_cap_rows_]
+    unsigned char* d_idx_repair_ = nullptr;    // [idx_stream_cap_rows_]
+    uint64_t* d_idx_cand_ = nullptr;           // [idx_stream_cap_rows_, kIdxCandCap]
+    unsigned int* d_idx_cand_cnt_ = nullptr;   // [idx_stream_cap_rows_]
+    int idx_stream_cap_rows_ = 0;
     int32_t* d_idx_topk_ = nullptr;            // [T, 2048]
     int32_t* d_idx_topk_len_ = nullptr;        // [T]
     // MoE scratch
-    float* d_router_logits_ = nullptr;         // [T, 512]
+    float* d_router_logits_ = nullptr;         // [min(T, kRouterTile), max(512, num_experts)]
     int32_t* d_topk_ids_ = nullptr;            // [T, 10]
     float* d_topk_w_ = nullptr;                // [T, 10]
     __nv_bfloat16* d_lat_in_bf16_ = nullptr;   // [T, 768]
@@ -2195,11 +2201,11 @@ private:
     __nv_bfloat16* d_eagle3_taps_ = nullptr;        // [hidden_cap_tokens_, 3, 3072]
     __nv_bfloat16* d_slot_verify_taps_ = nullptr;   // [kMaxBatchSlots, kMaxVerifySlots, 3, 3072]
     __nv_bfloat16* d_batch_sync_taps_in_ = nullptr; // [16, 3, 3072]
-    __nv_bfloat16* d_mtp_3tap_cat_ = nullptr;       // [max_batch_tokens_, 3 * 3072]
-    __nv_bfloat16* d_mtp_3tap_out_ = nullptr;       // [max_batch_tokens_, 3072]
-    __nv_bfloat16* d_mtp_emb_ = nullptr;       // [T, 3072]
-    __nv_bfloat16* d_mtp_fused_ = nullptr;     // [T, 6144]
-    __nv_bfloat16* d_mtp_res_ = nullptr;       // [T, 3072]
+    __nv_bfloat16* d_mtp_3tap_cat_ = nullptr;       // [min(max_batch_tokens_, kMtpPrefillChunk), 3 * 3072]
+    __nv_bfloat16* d_mtp_3tap_out_ = nullptr;       // [min(max_batch_tokens_, kMtpPrefillChunk), 3072]
+    __nv_bfloat16* d_mtp_emb_ = nullptr;       // [min(T, kMtpPrefillChunk), 3072]
+    __nv_bfloat16* d_mtp_fused_ = nullptr;     // [min(T, kMtpPrefillChunk), 6144]
+    __nv_bfloat16* d_mtp_res_ = nullptr;       // [min(T, kMtpPrefillChunk), 3072]
     __nv_bfloat16* d_mtp_h_out_ = nullptr;     // [T, 3072]
     float* d_logits_ = nullptr;                // [T_logits, 262144]
     float* d_h_seg_norms_ = nullptr;           // [5 * 16]
@@ -2350,7 +2356,8 @@ private:
     void run_trunk_body_batch_on_stream(int B, int T_per_seq, bool save_gdp_verify_ckpts);
     void run_mtp_body_on_stream(const __nv_bfloat16* d_h_prev, int T, int mtp_kv_pos, int seq_slot,
                                 const int32_t* d_pos_ptr, __nv_bfloat16* d_mtp_out = nullptr,
-                                bool use_3tap = false, const __nv_bfloat16* d_3tap_in = nullptr);
+                                bool use_3tap = false, const __nv_bfloat16* d_3tap_in = nullptr,
+                                bool kv_only_refresh = false);
     void run_mtp_body_batch_on_stream(const __nv_bfloat16* d_h_prev, int B, int T_per_seq,
                                       const int32_t* d_valid_lens = nullptr,
                                       bool use_3tap = false, const __nv_bfloat16* d_3tap_in = nullptr);

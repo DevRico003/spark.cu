@@ -32,6 +32,7 @@ jobs:
         run: |
           ./build/test_suffix_automaton
           ./build/test_scratch_policy
+          ./build/test_scratch_vram_budget
 
       - name: Verify Python benchmark/tool syntax
         run: |
