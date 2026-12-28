@@ -1,6 +1,7 @@
 #pragma once
 
 #include "tekken.hpp"
+#include "json_prefix.hpp"
 #include "unique_keys.hpp"
 
 #include <memory>
@@ -18,6 +19,8 @@ class ToolKeyFilter {
     std::shared_ptr<const std::set<std::string>> names_;
     std::shared_ptr<const ToolKeySchema> schema_;
     UniqueKeys keys_;
+    JsonPrefix syntax_;
+    bool started_ = false;
     int32_t tool_calls_, eos_;
 
 public:
@@ -31,6 +34,8 @@ public:
     }
 
     bool accept(int32_t id, bool special, std::string_view bytes) {
+        if (schema_ && started_ && (id == eos_ || id == tool_calls_) && !syntax_.complete())
+            return false;
         if (id == eos_ || (!parser_.in_tool_call() && id != tool_calls_)) return true;
         auto parser = parser_;
         auto utf8 = utf8_;
@@ -38,17 +43,28 @@ public:
         if (special) utf8.flush(piece);
         else utf8.push(bytes, piece);
         bool ok = true;
+        bool start = false;
+        auto syntax = syntax_;
         parser.on_token(id, piece, [&](const chonk::StreamEvent& event) {
+            if (event.kind == chonk::StreamEventKind::ToolCallStart) start = true;
             if (event.kind == chonk::StreamEventKind::ToolCallArgsDelta)
-                ok = keys_.append(event.text);
+                ok = (!schema_ || syntax.append(event.text)) && keys_.append(event.text);
         });
         // Legacy buffered arrays would discard duplicate keys during conversion.
         if (!ok || parser.legacy_tool_array()) return false;
-        if (id == tool_calls_) keys_.reset();
+        if (id == tool_calls_) {
+            keys_.reset();
+            syntax.reset();
+            started_ = false;
+        }
+        if (start) started_ = true;
+        syntax_ = std::move(syntax);
         parser_ = std::move(parser);
         utf8_ = utf8;
         return true;
     }
+
+    bool can_finish() const { return schema_ && started_ && syntax_.complete(); }
 
     int32_t forced_token(const chonk::TekkenTokenizer& tok) const {
         const char c = keys_.forced_byte();

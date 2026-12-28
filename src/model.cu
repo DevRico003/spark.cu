@@ -6061,6 +6061,14 @@ void NemoChonkEngine::mark_prefix_snapshot_mtp_valid(int slot) {
     }
 }
 
+// Fast decode may never materialize full logits. Reevaluate only the verified target head.
+void NemoChonkEngine::copy_verified_logits(int slot, int row, std::vector<float>& logits) {
+    const auto* hidden = slot_verify_hidden_row(slot, row);
+    if (!hidden) throw std::runtime_error("Missing verified target row");
+    run_linear_f32(w_lm_head_, hidden, d_logits_, 1);
+    copy_last_logits_to_host(logits);
+}
+
 void NemoChonkEngine::compute_logits_from_slot_last_hidden(int slot, int kv_pos_full) {
     if (slot < 0 || slot >= kMaxBatchSlots) throw std::runtime_error("Invalid sequence slot");
     ensure_scratch(4);

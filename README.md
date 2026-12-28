@@ -21,12 +21,14 @@ and each tool call. Names can recur in sibling objects. Text, reasoning
 and quoted values do not supply keys. A nonempty vocabulary lets the
 filter reject a prefix as soon as no unused name can complete it.
 Supply the union of **all** possible property names across the tools.
-Omit the vocabulary for open maps. With no vocabulary a duplicate
+Omit the vocabulary for open maps. Without either name constraint a duplicate
 becomes unambiguous only at its closing quote.
 
 Set `tool_key_schema` for one function with an object-valued
 `parameters` schema. The filter looks up the current object in this
-schema. It recognizes explicit closed objects, homogeneous arrays,
+schema and checks incremental JSON syntax, including matching
+delimiters, literals, escapes and numbers. It recognizes explicit
+closed objects, homogeneous arrays,
 direct local references into `$defs` and nullable `anyOf` pairs.
 An open or unsupported node uses the optional vocabulary or accepts
 arbitrary unique names. Omit the vocabulary if any path needs open keys.
@@ -38,17 +40,21 @@ candidate. Later speculative tokens depend on the vetoed token and are
 discarded. If the shortlist is exhausted, the filter can supply a
 required colon or the next ASCII byte shared by every matching name
 after a nonempty prefix. This includes the closing quote when the
-name has no other completion. It never supplies a value. If no legal
-continuation is available, only that request fails. Look for
-`usage.tool_key_resamples` in the response or final usage chunk.
+name has no other completion. It never supplies a value. Otherwise
+the engine recomputes the target output layer from the verified hidden
+row and filters the full vocabulary before sampling. The image and
+prompt stay in place. If no continuation is available, only that
+request fails. The response or final usage chunk counts replacements
+in `usage.tool_key_resamples` and full scans in `usage.tool_full_scans`.
 
 The filter supports native Mistral tool calls. It excludes continuation
 of partial assistant messages and the buffered legacy array format.
-The filter does not enforce types, required properties, a full JSON
-grammar or the meaning of a field. An open map permits novel names.
+A token or time limit can still truncate a valid prefix. The filter
+does not enforce types, required properties or the meaning of a field. An open map permits novel names.
 Validate arguments and values in the client. A guarded request
 uses the common batch path even when alone. This can affect speed and
 sampling, including greedy candidate selection for a mixed batch.
+To disable filtering, omit all three fields on subsequent requests.
 Upstream benchmarks below describe the upstream version.
 
 Build and run the checks with the model's tokenizer file.
@@ -56,6 +62,9 @@ Build and run the checks with the model's tokenizer file.
 ```sh
 make spark-cu
 make build/unique_keys build/test_tool_key_schema build/test_tool_key_filter build/test_http_server build/test_scheduler
+make build/test_json_prefix build/test_image_embed_cache
+./build/test_json_prefix
+./build/test_image_embed_cache
 ./build/unique_keys
 ./build/test_tool_key_schema
 ./build/test_tool_key_filter
@@ -63,9 +72,24 @@ make build/unique_keys build/test_tool_key_schema build/test_tool_key_filter bui
 ./build/test_scheduler "$MODEL_DIR/tekken.json"
 ```
 
+## Image reuse
+
+Set `SPARK_IMAGE_CACHE_MIB` to a positive integer before starting the
+server to cache image embeddings within a single vision backend. The
+default is zero. Set a limit that leaves room for active prompts and KV
+storage. Only identical data URIs match. Crops, rotations and changes
+in encoding create separate entries. The cache holds the input and
+embedding in memory until eviction or server exit. Use an isolated
+backend when users must not share a cache. Restart with the setting
+unset to clear it and disable reuse.
+
+The server logs cumulative hits, misses and accounted bytes for eligible
+lookups. Prompts served entirely from restored KV state skip the lookup.
+A single contiguous image range can use the original embedding buffer
+directly, even with the cache disabled.
+
 This branch also sizes the image position buffer to the configured
 sequence length. Image positions must fit in the current prefill.
-To disable filtering, omit all three fields on subsequent requests.
 
 ![spark.cu v10 — Bare-Metal CUDA 13 Inference Engine for NVIDIA DGX Spark](assets/benchmark_card.png)
 

@@ -10,6 +10,7 @@
 #include "batched_suffix.hpp"
 #include "mtp_adaptive.hpp"
 #include "vision.hpp"
+#include "image_embed_cache.hpp"
 #include "prefix_plan.hpp"
 #include "cpu_affinity.hpp"
 
@@ -160,23 +161,54 @@ static int32_t sample_from_probs(
 static bool guard_tool_token(
     sparkcu::ToolKeyFilter& filter, const chonk::TekkenTokenizer& tok,
     int32_t& chosen, const int32_t* ids, const float* vals, const chonk::SamplingParams& sp,
-    std::mt19937_64& rng, int32_t& resamples) {
+    std::mt19937_64& rng, chonk::BatchStepOutput& out, chonk::NemoChonkEngine& engine, int slot, int row) {
     if (filter.accept(tok, chosen)) return true;
+    auto allowed = [&](int32_t id) {
+        if (id < 0 || id >= tok.vocab_size()) return false;
+        if (tok.is_special(id)) return id == tok.special().eos && filter.can_finish();
+        if (tok.token_bytes(id, false).empty()) return false;
+        auto trial = filter;
+        return trial.accept(tok, id);
+    };
     float masked[512];
     int best = -1;
     for (int j = 0; j < 512; ++j) {
         masked[j] = -std::numeric_limits<float>::infinity();
-        if (!std::isfinite(vals[j]) || ids[j] < 0 || ids[j] >= tok.vocab_size() ||
-            tok.is_special(ids[j]) || tok.token_bytes(ids[j], false).empty()) continue;
-        auto trial = filter;
-        if (!trial.accept(tok, ids[j])) continue;
+        if (!std::isfinite(vals[j]) || !allowed(ids[j])) continue;
         masked[j] = vals[j];
         if (best < 0 || vals[j] > vals[best]) best = j;
     }
+    int32_t recovered[512] = {};
     if (best < 0) {
         chosen = filter.forced_token(tok);
-        if (chosen < 0) return false;
-    } else if (sp.temperature <= 0.0f) {
+        if (chosen >= 0) {
+            ++out.tool_key_resamples;
+            return filter.accept(tok, chosen);
+        }
+        // Filter before top-k on the rare path where the fast shortlist has no legal tokens.
+        std::vector<float> logits;
+        engine.copy_verified_logits(slot, row, logits);
+        ++out.tool_full_scans;
+        std::vector<int32_t> order;
+        for (int32_t i = 0; i < static_cast<int32_t>(logits.size()); ++i)
+            if (std::isfinite(logits[i])) order.push_back(i);
+        std::sort(order.begin(), order.end(), [&](int a, int b) {
+            return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
+        });
+        const int cap = sp.temperature <= 0.0f ? 1 :
+                        (sp.top_k > 0 && sp.top_k < 512 ? sp.top_k : 256);
+        int n = 0;
+        for (const int32_t id : order) {
+            if (!allowed(id)) continue;
+            recovered[n] = id;
+            masked[n++] = logits[id];
+            if (n == cap) break;
+        }
+        if (!n) return false;
+        ids = recovered;
+        best = 0;
+    }
+    if (sp.temperature <= 0.0f) {
         chosen = ids[best];
     } else {
         std::vector<std::pair<int32_t, float>> probs;
@@ -186,7 +218,7 @@ static bool guard_tool_token(
         if (probs.empty()) return false;
         chosen = sample_from_probs(probs, rng);
     }
-    ++resamples;
+    ++out.tool_key_resamples;
     return filter.accept(tok, chosen);
 }
 
@@ -3019,7 +3051,8 @@ public:
                     chosen = sample_from_probs(probs, ss.rng);
                 }
                 if (ss.key_filter && !guard_tool_token(*ss.key_filter, tok_, chosen,
-                        cand_ids + b * 512, cand_vals + b * 512, sd.sampling, ss.rng, bo.tool_key_resamples)) {
+                        cand_ids + b * 512, cand_vals + b * 512, sd.sampling, ss.rng, bo,
+                        eng_, sd.slot_id, 0)) {
                     bo.tool_key_failed = true;
                     results[b] = bo;
                     continue;
@@ -3233,7 +3266,8 @@ public:
             if (ss.key_filter) {
                 for (int i = 0; i < n_emit; ++i) {
                     if (!guard_tool_token(*ss.key_filter, tok_, emitted[i], cand_ids[b] + i * 512,
-                            cand_vals[b] + i * 512, sd.sampling, ss.rng, bo.tool_key_resamples)) {
+                            cand_vals[b] + i * 512, sd.sampling, ss.rng, bo,
+                            eng_, sd.slot_id, i)) {
                         bo.tool_key_failed = true;
                     }
                     if (bo.tool_key_failed || bo.tool_key_resamples) {
@@ -3314,32 +3348,50 @@ private:
     struct PromptImage {
         chonk::ImageDigest digest;
         std::vector<int32_t> positions; // indices of its [IMG] tokens in the expanded prompt
-        chonk::EncodedImage enc;        // empty while the encoder has not run
+        std::shared_ptr<const chonk::EncodedImage> enc;
     };
 
     struct DeviceEmbeds {
-        __nv_bfloat16* ptr = nullptr;
+        const __nv_bfloat16* ptr = nullptr;
+        __nv_bfloat16* owned = nullptr;
         DeviceEmbeds() = default;
         DeviceEmbeds(const DeviceEmbeds&) = delete;
         DeviceEmbeds& operator=(const DeviceEmbeds&) = delete;
-        ~DeviceEmbeds() { if (ptr) cudaFree(ptr); }
+        ~DeviceEmbeds() { if (owned) cudaFree(owned); }
     };
 
-    bool encode_image(const chonk::ImageAttachment& img, chonk::EncodedImage& enc, std::string& err) {
-        std::string verr;
-        bool ok = false;
+    sparkcu::ImageEmbedCache<chonk::EncodedImage> image_cache_{
+        sparkcu::image_cache_limit(std::getenv("SPARK_IMAGE_CACHE_MIB"))};
+
+    bool encode_image(const chonk::ImageAttachment& img,
+                      std::shared_ptr<const chonk::EncodedImage>& enc, std::string& err) {
+        std::string data;
         if (!img.data_base64.empty()) {
-            const std::string uri = "data:" + (img.media_type.empty() ? std::string("image/png") : img.media_type) +
-                                    ";base64," + img.data_base64;
-            ok = vision_->encode_data_uri(uri, enc, eng_.stream(), &verr);
-        } else if (!img.url.empty()) {
-            ok = vision_->encode_data_uri(img.url, enc, eng_.stream(), &verr);
+            data = "data:" + (img.media_type.empty() ? std::string("image/png") : img.media_type) +
+                   ";base64," + img.data_base64;
         }
-        if (!ok) err = "Vision encode failed: " + verr;
-        return ok;
+        const auto& uri = data.empty() ? img.url : data;
+        enc = image_cache_.find(uri);
+        if (!enc) {
+            std::string verr;
+            auto fresh = std::make_shared<chonk::EncodedImage>();
+            if (!vision_->encode_data_uri(uri, *fresh, eng_.stream(), &verr)) {
+                err = "Vision encode failed: " + verr;
+                return false;
+            }
+            enc = std::move(fresh);
+            const size_t buffers = static_cast<size_t>(enc->n_tokens) * enc->text_hidden_size * sizeof(__nv_bfloat16)
+                                 + enc->placeholder_tokens.capacity() * sizeof(int32_t);
+            image_cache_.insert(uri, enc, buffers);
+        }
+        if (image_cache_.eligible(uri)) {
+            std::fprintf(stderr, "[vision-cache] hits=%zu misses=%zu bytes=%zu\n",
+                         image_cache_.hits(), image_cache_.misses(), image_cache_.bytes());
+        }
+        return true;
     }
 
-    // Images seen before are expanded from their remembered layout, so a cached image is never encoded again.
+    // Layouts let us check for a KV prefix hit before requesting embeddings.
     bool expand_images(const std::vector<int32_t>& prompt_ids, const std::vector<chonk::ImageAttachment>& images,
                        std::vector<int32_t>& eff_ids, std::vector<int32_t>& key_ids,
                        std::vector<PromptImage>& out, std::string& err) {
@@ -3351,7 +3403,7 @@ private:
             auto it = image_layouts_.find(pi.digest);
             if (it == image_layouts_.end()) {
                 if (!encode_image(img, pi.enc, err)) return false;
-                it = image_layouts_.emplace(pi.digest, pi.enc.placeholder_tokens).first;
+                it = image_layouts_.emplace(pi.digest, pi.enc->placeholder_tokens).first;
             }
             layouts.push_back(&it->second);
             out.push_back(std::move(pi));
@@ -3399,8 +3451,9 @@ private:
             const size_t lo = std::lower_bound(p.begin(), p.end(), begin) - p.begin();
             const size_t hi = std::lower_bound(p.begin(), p.end(), end) - p.begin();
             if (lo == hi) continue;
-            if (imgs[i].enc.d_embeds == nullptr && !encode_image(images[i], imgs[i].enc, err)) return false;
-            if (static_cast<size_t>(imgs[i].enc.n_tokens) != p.size()) {
+            if (!imgs[i].enc && !encode_image(images[i], imgs[i].enc, err)) return false;
+            if (static_cast<size_t>(imgs[i].enc->n_tokens) != p.size() ||
+                imgs[i].enc->text_hidden_size != eng_.config().dim) {
                 err = "Vision encode failed: image layout mismatch";
                 return false;
             }
@@ -3409,16 +3462,26 @@ private:
         }
         if (positions.empty()) return true;
 
-        const size_t row = static_cast<size_t>(eng_.config().dim) * sizeof(__nv_bfloat16);
-        if (cudaMalloc(&out.ptr, positions.size() * row) != cudaSuccess) {
+        const size_t dim = static_cast<size_t>(eng_.config().dim);
+        if (ranges.size() == 1) {
+            // PromptImage owns this buffer through prefill on the encoder stream.
+            const auto& r = ranges.front();
+            out.ptr = imgs[r.img].enc->d_embeds + r.first * dim;
+            return true;
+        }
+        const size_t row = dim * sizeof(__nv_bfloat16);
+        if (cudaMalloc(&out.owned, positions.size() * row) != cudaSuccess) {
             err = "Out of GPU memory for image embeddings";
             return false;
         }
+        out.ptr = out.owned;
         size_t off = 0;
         for (const auto& r : ranges) {
-            cudaMemcpyAsync(reinterpret_cast<char*>(out.ptr) + off * row,
-                            reinterpret_cast<const char*>(imgs[r.img].enc.d_embeds) + r.first * row,
-                            r.count * row, cudaMemcpyDeviceToDevice, eng_.stream());
+            if (cudaMemcpyAsync(out.owned + off * dim, imgs[r.img].enc->d_embeds + r.first * dim,
+                                r.count * row, cudaMemcpyDeviceToDevice, eng_.stream()) != cudaSuccess) {
+                err = "Vision embedding copy failed";
+                return false;
+            }
             off += r.count;
         }
         return true;

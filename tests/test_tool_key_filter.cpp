@@ -96,7 +96,28 @@ static void implicit_args() {
     CHECK(s.text(R"("k":1})"));
 }
 
+static void schema_syntax() {
+    chonk::SpecialTokenIds ids;
+    auto schema = std::make_shared<sparkcu::ToolKeySchema>(chonk::json::parse(
+        R"({"type":"object","additionalProperties":false,"properties":{"rows":{}}})"));
+    sparkcu::ToolKeyFilter filter(ids, std::make_shared<const Names>(), schema);
+    CHECK(filter.accept(ids.tool_calls, true, {}));
+    CHECK(filter.accept(1024, false, "show"));
+    CHECK(filter.accept(ids.args, true, {}));
+    CHECK(!filter.accept(1024, false, R"({"bad")"));
+    CHECK(filter.accept(1024, false, R"({"rows":[{"a":1})"));
+    CHECK(!filter.accept(1024, false, "}, "));
+    CHECK(!filter.accept(ids.eos, true, {}));
+    CHECK(!filter.accept(ids.tool_calls, true, {}));
+    CHECK(!filter.accept(1024, false, R"(,{"x":0,"x":1})"));
+    CHECK(filter.accept(1024, false, R"(,{"x":0}]})"));
+    CHECK(filter.can_finish());
+    CHECK(!filter.accept(1024, false, "{}"));
+    CHECK(filter.accept(ids.eos, true, {}));
+}
+
 int main() {
+    schema_syntax();
     tool_boundaries();
     closed_names();
     utf8_rollback();

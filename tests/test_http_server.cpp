@@ -325,6 +325,7 @@ int main(int argc, char** argv) {
                 unique_only = keys && keys->empty();
                 closed_keys = keys && *keys == std::set<std::string>{"city", "unit", "🚀"};
                 stats.tool_key_resamples = 3;
+                stats.tool_full_scans = 1;
             }
         } scheduler;
         HttpServer guarded(cfg, tok, scheduler);
@@ -367,6 +368,7 @@ int main(int argc, char** argv) {
         CHECK(end != std::string::npos);
         auto chunk = json::parse(stream.substr(start + 6, end - start - 6));
         CHECK(chunk.at("usage").at("tool_key_resamples").as_int() == 3);
+        CHECK(chunk.at("usage").at("tool_full_scans").as_int() == 1);
         CHECK(chunk.at("choices").as_array().empty());
         CHECK(chat(target, enabled + R"("stream":true,"stream_options":{"include_usage":false},)")
               .find("tool_key_resamples") == std::string::npos);

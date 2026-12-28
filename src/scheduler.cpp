@@ -1368,6 +1368,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
                 {
                     std::lock_guard<std::mutex> lk(slot.state->mu);
                     slot.state->stats.tool_key_resamples += out_ptr->tool_key_resamples;
+                    slot.state->stats.tool_full_scans += out_ptr->tool_full_scans;
                     if (has_mtp_stats) {
                         slot.state->stats.mtp_proposed += out_ptr->mtp_proposed;
                         slot.state->stats.mtp_accepted += out_ptr->mtp_accepted;

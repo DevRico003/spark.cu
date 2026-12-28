@@ -1010,6 +1010,7 @@ public:
         if (slot_id >= kMaxMtpBatchSlots) return 1;
         return (slot_id < 4) ? kMaxVerifySlots : (opts_.gdp_state_fp16 ? 12 : 8);
     }
+    void copy_verified_logits(int slot, int row, std::vector<float>& logits);
     void compute_logits_from_slot_last_hidden(int slot, int kv_pos_full);
     // Returns true if the snapshot was saved (false = rejected: disabled, budget caps, missing pages).
     bool save_prefix_snapshot_from_slot(int slot, const std::vector<int32_t>& tokens,

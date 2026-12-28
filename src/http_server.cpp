@@ -1677,6 +1677,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         resp += ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens);
         if (req.sampling.tool_keys) {
             resp += ",\"tool_key_resamples\":" + std::to_string(stats.tool_key_resamples);
+            resp += ",\"tool_full_scans\":" + std::to_string(stats.tool_full_scans);
         }
         resp += ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(std::max(0, stats.cached_prefix_tokens)) + "}";
         resp += "}}";
@@ -1748,7 +1749,8 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
                 std::to_string(stats.prompt_tokens) +
                 ",\"completion_tokens\":" + std::to_string(stats.completion_tokens) +
                 ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
-                (req.sampling.tool_keys ? ",\"tool_key_resamples\":" + std::to_string(stats.tool_key_resamples) : "") +
+                (req.sampling.tool_keys ? ",\"tool_key_resamples\":" + std::to_string(stats.tool_key_resamples) +
+                 ",\"tool_full_scans\":" + std::to_string(stats.tool_full_scans) : "") +
                 ",\"prompt_tokens_details\":{\"cached_tokens\":" +
                 std::to_string(std::max(0, stats.cached_prefix_tokens)) + "}}}";
             client_ok = send_sse_data(fd, usage_chunk);

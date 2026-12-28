@@ -59,6 +59,7 @@ struct BatchStepOutput {
     int32_t num_extra_tokens = 0;
     bool tool_key_failed = false;
     int32_t tool_key_resamples = 0;
+    int32_t tool_full_scans = 0;
 };
 
 struct BatchPrefillItem {
