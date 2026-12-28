@@ -29,6 +29,16 @@
 
 namespace chonk::kernels {
 
+__device__ __forceinline__ float moe_ld_coh_f32(const float* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    float v;
+    asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(ptr));
+    return v;
+#else
+    return *ptr;
+#endif
+}
+
 // Shared device helper: exact NemoChonk score-space top-10 selection (256 threads/CTA, 1 CTA/token)
 // Matches `moe_router_topk10_score_space_kernel` bit-for-bit!
 __device__ __forceinline__ void moe_select_topk10_score_space_block(
@@ -44,9 +54,10 @@ __device__ __forceinline__ void moe_select_topk10_score_space_block(
 
     const int tid = threadIdx.x; // 256 threads
     for (int e = tid; e < num_experts; e += blockDim.x) {
-        float r = row[e];
+        float r = moe_ld_coh_f32(row + e);
         float s = 1.0f / (1.0f + expf(-r));
-        float key = s + router_biases[e];
+        float bias = (router_biases != nullptr) ? router_biases[e] : 0.0f;
+        float key = s + bias;
         if (isnan(key)) key = INFINITY;
         uint32_t bits = __float_as_uint(key);
         uint32_t ordered = (bits & 0x80000000u) ? (~bits) : (bits ^ 0x80000000u);
@@ -715,6 +726,220 @@ __host__ inline float compute_schedule_avg_k_min(
         sum += compute_layer_k_min(l, base_k_min, mode, num_moe_layers);
     }
     return static_cast<float>(sum) / static_cast<float>(num_moe_layers);
+}
+
+// ============================================================================
+// 6. V11 Entropy-Routed Dynamic Expert Compute `k in [4..16]` (`SPARK_V11_MOE_ENTROPY_K16=1`)
+//    - Computes exact full-expert softmax normalized Shannon entropy:
+//        H = (-sum_{e=0}^{E-1} p_e * log(p_e)) / log(E)  in [0, 1]
+//      using numerically stable shifted log-sum-exp identity:
+//        H_raw = log(Z) - (sum_e (r_e - r_max) * exp(r_e - r_max)) / Z
+//      (0 NaNs, exact for any E in [1..512], fast warp/block reductions!)
+//    - Selects top-`k_max` experts via exact NemoChonk score-space rule
+//      (`s_e = sigmoid(r_e)`, `key_e = s_e + bias_e`, smaller-ID tie-break).
+//    - Maps H linearly on [h_lo, h_hi] to k_t in [k_min, k_max] (with optional
+//      early/late edge-layer floor via `compute_entropy_layer_k_min`).
+//    - Renormalizes active k_t weights to exact `routed_scale` (`3.16f`) sum-norm:
+//        w_i = (s_i / sum_{j < k_t} s_j) * routed_scale
+//      and writes sentinel `(id = -1, w = 0.0f)` for `i in [k_t .. k_stride - 1]`.
+//    - When `k_min == k_max == 10`: 0-ULP bit-exact parity with standard `top_k=10`!
+// ============================================================================
+
+__host__ __device__ __forceinline__ int compute_entropy_k(
+    float H_norm,
+    int k_min,
+    int k_max,
+    float h_lo,
+    float h_hi) {
+    const int km = (k_min < 1) ? 1 : ((k_min > 16) ? 16 : k_min);
+    const int kx = (k_max < km) ? km : ((k_max > 16) ? 16 : k_max);
+    if (km >= kx) return km;
+    if (h_hi <= h_lo) return (H_norm >= h_hi) ? kx : km;
+    if (H_norm <= h_lo) return km;
+    if (H_norm >= h_hi) return kx;
+    const float frac = (H_norm - h_lo) / (h_hi - h_lo);
+    const int delta = static_cast<int>(floorf(frac * static_cast<float>(kx - km) + 0.5f));
+    int kt = km + delta;
+    if (kt < km) kt = km;
+    if (kt > kx) kt = kx;
+    return kt;
+}
+
+__host__ __device__ __forceinline__ int compute_entropy_layer_k_min(
+    int moe_slot,
+    int base_k_min,
+    int k_max,
+    int edge_k_min = 6,
+    int num_moe_layers = 28) {
+    const int km = (base_k_min < 1) ? 1 : ((base_k_min > 16) ? 16 : base_k_min);
+    const int kx = (k_max < km) ? km : ((k_max > 16) ? 16 : k_max);
+    if (edge_k_min <= 0 || moe_slot < 0 || num_moe_layers < 8) return km;
+    const bool is_edge = (moe_slot < 4) || (moe_slot >= num_moe_layers - 4);
+    if (!is_edge) return km;
+    int eff = (edge_k_min > km) ? edge_k_min : km;
+    if (eff > kx) eff = kx;
+    return eff;
+}
+
+// Grid = (T), Block = 256 threads
+__global__ void moe_route_entropy_k16_kernel(
+    const float* __restrict__ logits,        // [T, num_experts] FP32
+    const float* __restrict__ router_biases, // [num_experts] FP32 (nullable)
+    int32_t* __restrict__ topk_ids,          // [T, k_stride]
+    float* __restrict__ topk_weights,        // [T, k_stride]
+    float routed_scale,                      // 3.16f
+    int num_experts,                         // <= 512 (e.g. 128 or 512)
+    int k_stride,                            // output stride per token (1..16, e.g. 16)
+    int T,
+    int k_min = 4,
+    int k_max = 16,
+    float h_lo = 0.28f,
+    float h_hi = 0.62f,
+    int32_t* __restrict__ out_k_active = nullptr, // optional [T] telemetry
+    float* __restrict__ out_entropy = nullptr) {  // optional [T] telemetry
+
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= T) return;
+    const int tid = static_cast<int>(threadIdx.x); // 256 threads
+    const int lane = tid & 31;
+    const int wid = tid >> 5; // 0..7
+
+    const int E = (num_experts < 1) ? 1 : ((num_experts > 512) ? 512 : num_experts);
+    const int stride = (k_stride < 1) ? 1 : ((k_stride > 16) ? 16 : k_stride);
+    const int k_max_lim = (stride < E) ? stride : E;
+    const int km = (k_min < 1) ? 1 : ((k_min > k_max_lim) ? k_max_lim : k_min);
+    const int kx = (k_max < km) ? km : ((k_max > k_max_lim) ? k_max_lim : k_max);
+
+    __shared__ float s_scores[512];
+    __shared__ uint64_t s_packed[512];
+    __shared__ uint64_t red_val[256];
+    __shared__ int chosen_ids[16];
+    __shared__ float chosen_s[16];
+    __shared__ float s_warp_max[8];
+    __shared__ float s_warp_z[8];
+    __shared__ float s_warp_s[8];
+    __shared__ float s_rmax;
+    __shared__ float s_H_norm;
+
+    const float* row = logits + static_cast<size_t>(t) * num_experts;
+
+    // Pass 1: Max logit across all E experts (in registers + warp/block reduce)
+    float local_max = -3.402823466e+38f;
+    for (int e = tid; e < E; e += blockDim.x) {
+        float r = moe_ld_coh_f32(row + e);
+        if (r > local_max) local_max = r;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float o = __shfl_down_sync(0xFFFFFFFFu, local_max, off);
+        if (o > local_max) local_max = o;
+    }
+    if (lane == 0) s_warp_max[wid] = local_max;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? s_warp_max[lane] : -3.402823466e+38f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            float o = __shfl_down_sync(0xFFFFFFFFu, v, off);
+            if (o > v) v = o;
+        }
+        if (lane == 0) s_rmax = v;
+    }
+    __syncthreads();
+
+    // Pass 2: Full-expert softmax Z = sum exp(u_e), S = sum u_e * exp(u_e)
+    const float rmax = s_rmax;
+    float local_z = 0.0f;
+    float local_s = 0.0f;
+    for (int e = tid; e < E; e += blockDim.x) {
+        float u = moe_ld_coh_f32(row + e) - rmax;
+        float ev = expf(u);
+        local_z += ev;
+        if (ev > 0.0f) local_s += u * ev;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_z += __shfl_down_sync(0xFFFFFFFFu, local_z, off);
+        local_s += __shfl_down_sync(0xFFFFFFFFu, local_s, off);
+    }
+    if (lane == 0) {
+        s_warp_z[wid] = local_z;
+        s_warp_s[wid] = local_s;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float vz = (lane < 8) ? s_warp_z[lane] : 0.0f;
+        float vs = (lane < 8) ? s_warp_s[lane] : 0.0f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            vz += __shfl_down_sync(0xFFFFFFFFu, vz, off);
+            vs += __shfl_down_sync(0xFFFFFFFFu, vs, off);
+        }
+        if (lane == 0) {
+            float H_norm = 0.0f;
+            if (E > 1 && vz > 0.0f && isfinite(vz) && isfinite(vs)) {
+                float H_raw = logf(vz) - (vs / vz);
+                if (!isfinite(H_raw) || H_raw < 0.0f) H_raw = 0.0f;
+                H_norm = H_raw / logf(static_cast<float>(E));
+                if (!isfinite(H_norm) || H_norm < 0.0f) H_norm = 0.0f;
+                if (H_norm > 1.0f) H_norm = 1.0f;
+            }
+            s_H_norm = H_norm;
+        }
+    }
+    __syncthreads();
+
+    // Pass 3: Exact NemoChonk score-space top-`k_t` selection
+    const float H_norm = s_H_norm;
+    const int k_t = compute_entropy_k(H_norm, km, kx, h_lo, h_hi);
+    moe_select_topk10_score_space_block(
+        row, router_biases, s_scores, s_packed, red_val, chosen_ids, chosen_s, E, k_t);
+
+    if (tid == 0) {
+        float denom = 0.0f;
+        for (int k = 0; k < k_t; ++k) denom += chosen_s[k];
+        const float scale = (denom > 0.0f) ? (routed_scale / denom) : 0.0f;
+
+        int32_t* id_out = topk_ids + static_cast<size_t>(t) * stride;
+        float* w_out = topk_weights + static_cast<size_t>(t) * stride;
+        for (int k = 0; k < k_t; ++k) {
+            id_out[k] = chosen_ids[k];
+            w_out[k] = chosen_s[k] * scale;
+        }
+        for (int k = k_t; k < stride; ++k) {
+            id_out[k] = -1;
+            w_out[k] = 0.0f;
+        }
+        if (out_k_active != nullptr) out_k_active[t] = k_t;
+        if (out_entropy != nullptr) out_entropy[t] = H_norm;
+    }
+}
+
+inline cudaError_t launch_moe_route_entropy_k16(
+    const float* logits,
+    const float* router_biases,
+    int32_t* topk_ids,
+    float* topk_weights,
+    float routed_scale,
+    int num_experts,
+    int k_stride,
+    int T,
+    int k_min = 4,
+    int k_max = 16,
+    float h_lo = 0.28f,
+    float h_hi = 0.62f,
+    int32_t* out_k_active = nullptr,
+    float* out_entropy = nullptr,
+    cudaStream_t stream = 0) {
+    if (T <= 0) return cudaSuccess;
+    if (num_experts <= 0 || num_experts > 512 || k_stride <= 0 || k_stride > 16) {
+        return cudaErrorInvalidValue;
+    }
+    moe_route_entropy_k16_kernel<<<static_cast<unsigned int>(T), 256u, 0u, stream>>>(
+        logits, router_biases, topk_ids, topk_weights, routed_scale,
+        num_experts, k_stride, T, k_min, k_max, h_lo, h_hi,
+        out_k_active, out_entropy);
+    return cudaGetLastError();
 }
 
 } // namespace chonk::kernels

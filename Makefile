@@ -41,7 +41,7 @@ CORE_HDRS   := $(SRC_DIR)/json_min.hpp $(SRC_DIR)/config.hpp $(SRC_DIR)/safetens
                $(SRC_DIR)/prefix_plan.hpp $(SRC_DIR)/kv_budget.hpp $(SRC_DIR)/draft_context.hpp \
                $(SRC_DIR)/image_decode.hpp $(SRC_DIR)/suffix_automaton.hpp \
                $(SRC_DIR)/vmm_slab.hpp $(SRC_DIR)/kv_disk_store.hpp $(SRC_DIR)/cpu_affinity.hpp \
-               $(SRC_DIR)/scratch_policy.hpp
+               $(SRC_DIR)/scratch_policy.hpp $(SRC_DIR)/scratch_vram_budget.hpp $(SRC_DIR)/mtp_adaptive.hpp
 KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DIR)/kernels_fp8.cuh \
                $(SRC_DIR)/kernels_gdp.cuh $(SRC_DIR)/kernels_dsa.cuh $(SRC_DIR)/kernels_misc.cuh \
                $(SRC_DIR)/kernels_sm121_prefill.cuh $(SRC_DIR)/prefill_fp8.cuh $(SRC_DIR)/prefill_nvfp4.cuh \
@@ -58,12 +58,12 @@ KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DI
                $(SRC_DIR)/v11_fitq_eora_format.hpp $(SRC_DIR)/kernels_fitq_eora_v11.cuh
 
 .PHONY: all host cuda bench engine spark-cu test_host test_loader test_tekken test_http_server \
-        test_spec_tree test_suffix_automaton test_scratch_policy test_sparse_w2 test_nvfp4_wht16 test_gdp_v8 test_prefill_v8 \
-        test_topk_equiv test_v107_wr_race test_draft_context test_batched_suffix test_mtp_adaptive bench_indexer test_gemv_bf16_m32 clean
+        test_spec_tree test_suffix_automaton test_scratch_policy test_scratch_vram_budget test_sparse_w2 test_nvfp4_wht16 test_gdp_v8 test_prefill_v8 \
+        test_topk_equiv test_v107_wr_race test_router_bias_fix test_affq4_lm_head test_v11_prefill_wave2c test_v11_prefill_12k test_v11_prefill_125k test_v11_tree_dflash_dosa test_v11_entropy_k16 test_v11_decode_b16 test_v11_fitq_hmma_m16 test_draft_context test_batched_suffix test_mtp_adaptive bench_indexer test_gemv_bf16_m32 clean
 
 all: engine
 
-host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_tool_key_filter $(BUILD_DIR)/test_tool_key_schema $(BUILD_DIR)/test_json_prefix $(BUILD_DIR)/test_image_embed_cache $(BUILD_DIR)/unique_keys $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_suffix_automaton $(BUILD_DIR)/test_scratch_policy
+host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_tool_key_filter $(BUILD_DIR)/test_tool_key_schema $(BUILD_DIR)/test_json_prefix $(BUILD_DIR)/test_image_embed_cache $(BUILD_DIR)/unique_keys $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_suffix_automaton $(BUILD_DIR)/test_scratch_policy $(BUILD_DIR)/test_scratch_vram_budget
 
 cuda: bench engine
 
@@ -84,6 +84,15 @@ test_prefix_plan: $(BUILD_DIR)/test_prefix_plan
 test_scheduler: $(BUILD_DIR)/test_scheduler
 test_kv_headroom: $(BUILD_DIR)/test_kv_headroom
 test_v107_wr_race: $(BUILD_DIR)/test_v107_wr_race
+test_router_bias_fix: $(BUILD_DIR)/test_router_bias_fix
+test_affq4_lm_head: $(BUILD_DIR)/test_affq4_lm_head
+test_v11_prefill_wave2c: $(BUILD_DIR)/test_v11_prefill_wave2c
+test_v11_prefill_12k: $(BUILD_DIR)/test_v11_prefill_12k
+test_v11_prefill_125k: $(BUILD_DIR)/test_v11_prefill_125k
+test_v11_tree_dflash_dosa: $(BUILD_DIR)/test_v11_tree_dflash_dosa
+test_v11_entropy_k16: $(BUILD_DIR)/test_v11_entropy_k16
+test_v11_decode_b16: $(BUILD_DIR)/test_v11_decode_b16
+test_v11_fitq_hmma_m16: $(BUILD_DIR)/test_v11_fitq_hmma_m16
 test_draft_context: $(BUILD_DIR)/test_draft_context
 	./$(BUILD_DIR)/test_draft_context
 test_batched_suffix: $(BUILD_DIR)/test_batched_suffix
@@ -141,7 +150,12 @@ $(BUILD_DIR)/test_mtp_adaptive: $(TEST_DIR)/test_mtp_adaptive.cpp $(SRC_DIR)/mtp
 $(BUILD_DIR)/test_scratch_policy: $(TEST_DIR)/test_scratch_policy.cpp $(SRC_DIR)/scratch_policy.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_scratch_policy.cpp $(LDFLAGS) -o $@
 
-test_host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_tool_key_filter $(BUILD_DIR)/test_tool_key_schema $(BUILD_DIR)/test_json_prefix $(BUILD_DIR)/test_image_embed_cache $(BUILD_DIR)/unique_keys $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_draft_context $(BUILD_DIR)/test_batched_suffix $(BUILD_DIR)/test_mtp_adaptive $(BUILD_DIR)/test_scratch_policy
+$(BUILD_DIR)/test_scratch_vram_budget: $(TEST_DIR)/test_scratch_vram_budget.cpp $(SRC_DIR)/scratch_vram_budget.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_scratch_vram_budget.cpp $(LDFLAGS) -o $@
+
+test_scratch_vram_budget: $(BUILD_DIR)/test_scratch_vram_budget
+
+test_host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_tool_key_filter $(BUILD_DIR)/test_tool_key_schema $(BUILD_DIR)/test_json_prefix $(BUILD_DIR)/test_image_embed_cache $(BUILD_DIR)/unique_keys $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_draft_context $(BUILD_DIR)/test_batched_suffix $(BUILD_DIR)/test_mtp_adaptive $(BUILD_DIR)/test_scratch_policy $(BUILD_DIR)/test_scratch_vram_budget
 	./$(BUILD_DIR)/test_loader
 	./$(BUILD_DIR)/test_tekken
 	./$(BUILD_DIR)/test_http_server
@@ -154,6 +168,7 @@ test_host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_t
 	./$(BUILD_DIR)/test_batched_suffix
 	./$(BUILD_DIR)/test_mtp_adaptive
 	./$(BUILD_DIR)/test_scratch_policy
+	./$(BUILD_DIR)/test_scratch_vram_budget
 
 $(BUILD_DIR)/bench_mxfp4_fp8: $(TEST_DIR)/bench_mxfp4_fp8.cu $(KERNEL_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@
@@ -200,7 +215,34 @@ $(BUILD_DIR)/test_topk_equiv: $(TEST_DIR)/test_topk_equiv.cu $(KERNEL_HDRS) | $(
 $(BUILD_DIR)/test_v107_wr_race: $(TEST_DIR)/test_v107_wr_race.cu $(KERNEL_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@
 
+$(BUILD_DIR)/test_affq4_lm_head: $(TEST_DIR)/test_affq4_lm_head.cu $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $< -o $@
+
+$(BUILD_DIR)/test_v11_prefill_wave2c: $(TEST_DIR)/test_v11_prefill_wave2c.cu $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $< -o $@
+
+$(BUILD_DIR)/test_v11_prefill_12k: $(TEST_DIR)/test_v11_prefill_12k.cu $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $< -lcublas -lcublasLt -o $@
+
+$(BUILD_DIR)/test_v11_prefill_125k: $(TEST_DIR)/test_v11_prefill_125k.cu $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $< -lcublas -lcublasLt -o $@
+
+$(BUILD_DIR)/test_v11_tree_dflash_dosa: $(TEST_DIR)/test_v11_tree_dflash_dosa.cu $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $< -o $@
+
+$(BUILD_DIR)/test_v11_entropy_k16: $(TEST_DIR)/test_v11_entropy_k16.cu $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $< -o $@
+
+$(BUILD_DIR)/test_v11_decode_b16: $(TEST_DIR)/test_v11_decode_b16.cu $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $< -o $@
+
+$(BUILD_DIR)/test_v11_fitq_hmma_m16: $(TEST_DIR)/test_v11_fitq_hmma_m16.cu $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $< -o $@
+
 $(BUILD_DIR)/test_gemv_bf16_m32: $(TEST_DIR)/test_gemv_bf16_m32.cu $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $< -o $@
+
+$(BUILD_DIR)/test_router_bias_fix: $(TEST_DIR)/test_router_bias_fix.cu $(KERNEL_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@
 
 clean:

@@ -137,6 +137,120 @@ inline void nvfp4_free_packed_weight(Nvfp4PackedWeight& w) {
     w = Nvfp4PackedWeight{};
 }
 
+// V11 Wave 1C: Rescale 128x4 swizzled UE4M3 block scales of w_decay_beta [valid_rows <= 128, K]
+// from S_bd (`d_scale_src`) to S_qkv (`d_scale_dst`), zeroing padding rows [valid_rows..128),
+// and setting `*d_overflow_flag = 1` if any rescaled block scale exceeds UE4M3 range (or global
+// scale ratio underflows below 2^-6) so the caller can auto-fallback to reuse_x cleanly.
+__global__ void nvfp4_rescale_swiz_ue4m3_block_kernel(
+    const uint8_t* __restrict__ src_s_swiz,
+    const float* __restrict__ d_scale_src,
+    const float* __restrict__ d_scale_dst,
+    uint8_t* __restrict__ dst_s_swiz,
+    int valid_rows,
+    int k_blocks_padded,
+    uint32_t* __restrict__ d_overflow_flag) {
+    const size_t idx   = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = 128ULL * static_cast<size_t>(k_blocks_padded);
+    if (idx >= total) return;
+
+    const size_t in_tile = idx & 511ULL;
+    const size_t r_mod32 = in_tile >> 4;
+    const size_t r_div32 = (in_tile >> 2) & 3ULL;
+    const int    row     = static_cast<int>((r_div32 << 5) + r_mod32);
+    if (row >= valid_rows) {
+        dst_s_swiz[idx] = 0u;
+        return;
+    }
+
+    const uint8_t raw = src_s_swiz[idx];
+    if (raw == 0u) {
+        dst_s_swiz[idx] = 0u;
+        return;
+    }
+
+    const float s_src = *d_scale_src;
+    const float s_dst = *d_scale_dst;
+    if (!(s_dst > 0.0f) || !(s_src >= 0.0f) || !isfinite(s_src) || !isfinite(s_dst)) {
+        atomicOr(d_overflow_flag, 1u);
+        dst_s_swiz[idx] = 0u;
+        return;
+    }
+
+    const float ratio = s_src / s_dst;
+    if (!isfinite(ratio) || ratio < 0.015625f) {
+        atomicOr(d_overflow_flag, 1u);
+        dst_s_swiz[idx] = 0u;
+        return;
+    }
+
+    __nv_fp8_e4m3 s_fp8;
+    s_fp8.__x = raw;
+    float val = static_cast<float>(s_fp8) * ratio;
+    if (!isfinite(val) || val > 448.05f) {
+        atomicOr(d_overflow_flag, 1u);
+        dst_s_swiz[idx] = 0u;
+        return;
+    }
+    if (val > 448.0f) val = 448.0f;
+    const __nv_fp8_e4m3 q_fp8(val);
+    dst_s_swiz[idx] = q_fp8.__x;
+}
+
+// Pack fused [wqkv_gate(N_main); w_decay_beta(N_bd); zeros(128 - N_bd)] into a single
+// prefill NVFP4 weight slab keeping all `N_main` (multiple of 128) wqkv_gate rows bit-identical.
+inline bool launch_pack_fused_gdp_wqkv_bd_nvfp4(
+    const uint8_t* wqkv_e2m1,
+    const uint8_t* wqkv_s_swiz,
+    const float*   d_wqkv_gscale,
+    int            N_main,
+    const uint8_t* bd_e2m1,
+    const uint8_t* bd_s_swiz,
+    const float*   d_bd_gscale,
+    int            N_bd,
+    int            K,
+    Nvfp4PackedWeight& out,
+    uint32_t*      d_overflow_flag,
+    cudaStream_t   stream) {
+    if (!wqkv_e2m1 || !wqkv_s_swiz || !d_wqkv_gscale ||
+        !bd_e2m1 || !bd_s_swiz || !d_bd_gscale || !d_overflow_flag) {
+        return false;
+    }
+    if (N_main <= 0 || (N_main & 127) != 0 || N_bd <= 0 || N_bd > 128 || K <= 0 || (K & 63) != 0) {
+        return false;
+    }
+    const int N_total = N_main + 128;
+    if (out.w_e2m1 == nullptr || out.N != N_total || out.K != K) {
+        nvfp4_free_packed_weight(out);
+        if (!nvfp4_alloc_packed_weight(N_total, K, out)) return false;
+    }
+    out.is_rotated = false;
+
+    const size_t row_bytes       = static_cast<size_t>(K) >> 1;
+    const size_t k_blocks_padded = nvfp4_pad4(K >> 4);
+    const size_t main_w_bytes    = static_cast<size_t>(N_main) * row_bytes;
+    const size_t bd_w_bytes      = static_cast<size_t>(N_bd) * row_bytes;
+    const size_t pad_w_bytes     = static_cast<size_t>(128 - N_bd) * row_bytes;
+    const size_t main_s_bytes    = static_cast<size_t>(N_main) * k_blocks_padded;
+
+    if (cudaMemsetAsync(d_overflow_flag, 0, sizeof(uint32_t), stream) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(out.w_e2m1, wqkv_e2m1, main_w_bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(out.w_e2m1 + main_w_bytes, bd_e2m1, bd_w_bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) return false;
+    if (pad_w_bytes > 0 &&
+        cudaMemsetAsync(out.w_e2m1 + main_w_bytes + bd_w_bytes, 0, pad_w_bytes, stream) != cudaSuccess) {
+        return false;
+    }
+    if (cudaMemcpyAsync(out.s_ue4m3, wqkv_s_swiz, main_s_bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(out.d_global_scale, d_wqkv_gscale, sizeof(float), cudaMemcpyDeviceToDevice, stream) != cudaSuccess) return false;
+
+    const size_t tail_s_elems = 128ULL * k_blocks_padded;
+    const int grid = static_cast<int>((tail_s_elems + 255ULL) / 256ULL);
+    nvfp4_rescale_swiz_ue4m3_block_kernel<<<grid > 0 ? grid : 1, 256, 0, stream>>>(
+        bd_s_swiz, d_bd_gscale, d_wqkv_gscale,
+        out.s_ue4m3 + main_s_bytes,
+        N_bd, static_cast<int>(k_blocks_padded), d_overflow_flag);
+    return true;
+}
+
 // ============================================================================
 // 2. Hardware Blackwell E2M1x2 & Block-16 NVFP4 Pack Device Primitives
 // ============================================================================
@@ -1681,17 +1795,25 @@ public:
             { 3072, 12288,  3072}, // 4x Dense w2
         };
         static constexpr int kTrunkMBuckets[] = {4096, 2048, 1024, 512, 256, 128, 64};
-        // Prefill-only (M > 64) trunk + MTP-3/EAGLE-3 NVFP4 shapes (skipping M=64)
+        // Prefill-only trunk + MTP-3/EAGLE-3 NVFP4 shapes (including M=64 tail bucket for non-power-of-2 prompts)
         static constexpr struct { int N, K, ldc; } kPrefillOnlyShapes[] = {
-            {   96,  3072,    96}, // 32x GDP w_decay_beta (V10.7 WHT16-NVFP4 reuse_x, T > 64)
+            {18560,  3072, 18560}, // 32x GDP fused wqkv_gate+w_bd (V11 single NVFP4 GEMM, T > 64)
+            {   96,  3072,    96}, // 32x GDP w_decay_beta (V10.7 WHT16-NVFP4 reuse_x fallback, T > 64)
             { 3072,  6144,  3072}, // MTP-3 mtp_linear (WHT16_NVFP4, M > 64)
             { 3072,  9216,  3072}, // EAGLE-3 3-Tap fc_3tap (WHT16_NVFP4, M > 64)
         };
-        static constexpr int kPrefillOnlyMBuckets[] = {4096, 2048, 1024, 512, 256, 128};
-        // Large-M (8192), contiguous/fused GDP, and DFlash2 shapes kept at their exact buckets
+        static constexpr int kPrefillOnlyMBuckets[] = {4096, 2048, 1024, 512, 256, 128, 64};
+        // Large-M (8192), contiguous/fused GDP, WHT16-shadow Shared/GDP, and DFlash2 shapes kept at their exact buckets
         static constexpr struct { int M, N, K, ldc; } kLargeAndSpecialShapes[] = {
             {4096,  9216,  3072,  9216}, // 32x GDP wqkv_gate (contiguous 2-split, ldc=9216)
             {8192,  9216,  3072,  9216}, // 32x GDP wqkv_gate M=8192 (contiguous 2-split, ldc=9216)
+            {8192,  3072,  1536,  3072}, // 24x/32x GDP wo M=8192 (V11 WHT16-NVFP4 shadow + SPARK_V11_PF_GDP_WO_8K)
+            {8192,  3072,  4096,  3072}, // 24x/28x Shared w2 / 8x DSA wo M=8192 (V11 WHT16-NVFP4 shadow)
+            {8192,  4096,  3072,  4096}, // 24x/28x Shared w1 M=8192
+            {8192,  4608,  3072,  4608}, // 8x DSA wqkv M=8192
+            {8192,  3072,   768,  3072}, // 28x MoE up_proj M=8192
+            {8192,   768,  3072,   768}, // 28x MoE down_proj M=8192
+            {8192, 12288,  3072, 12288}, // 4x Dense w1 M=8192
             {8192, 18432,  3072, 18432}, // 32x GDP wqkv_gate M=8192 (single-call N=18432)
             {8192,  6144,  3072, 18432}, // 32x GDP wqkv_gate M=8192 (strided 3-split fallback)
             {8192,    96,  3072,    96}, // 32x GDP w_decay_beta WHT16-NVFP4 reuse_x M=8192
@@ -1700,7 +1822,7 @@ public:
             {2048,  3072, 15360,  3072}, // DFlash2 fc (5 * 3072 = 15360)
         };
         if (!ensure_w_cap(18560, 3072) || !ensure_w_cap(3072, 15360) ||
-            !ensure_x_cap(8192, 3072)  || !ensure_x_cap(4096, 15360)) {
+            !ensure_x_cap(8192, 4096)  || !ensure_x_cap(4096, 15360)) {
             return;
         }
         size_t need_y = 0;
@@ -1742,19 +1864,23 @@ public:
         // Populate non-zero finite E2M1 (0x22 = +1.0), UE4M3 (0x38 = +1.0) & d_alpha_ = 1.0f
         // so epilogue writes realistic finite BF16 values during boost-clock autotuning!
         static constexpr float kAlphaOne = 1.0f;
-        const size_t x_data_fill =
-            (nvfp4_data_bytes(8192, 3072) > nvfp4_data_bytes(4096, 12288))
-                ? nvfp4_data_bytes(8192, 3072)
-                : nvfp4_data_bytes(4096, 12288);
-        const size_t x_scale_fill =
-            (nvfp4_scale_bytes(8192, 3072) > nvfp4_scale_bytes(4096, 12288))
-                ? nvfp4_scale_bytes(8192, 3072)
-                : nvfp4_scale_bytes(4096, 12288);
         cudaMemcpyAsync(d_alpha_, &kAlphaOne, sizeof(float), cudaMemcpyHostToDevice, stream);
         cudaMemsetAsync(d_w_e2m1_,   0x22, w_data_cap_,  stream);
         cudaMemsetAsync(d_w_scales_, 0x38, w_scale_cap_, stream);
-        cudaMemsetAsync(d_x_e2m1_,   0x22, x_data_fill,  stream);
-        cudaMemsetAsync(d_x_scales_, 0x38, x_scale_fill, stream);
+        cudaMemsetAsync(d_x_e2m1_,   0x22, x_data_cap_,  stream);
+        cudaMemsetAsync(d_x_scales_, 0x38, x_scale_cap_, stream);
+        // V11 Boost-Locked Order: tune Large-M (8192/4096) GDP/DFlash shapes FIRST while GB10
+        // is at settled peak boost clock (NEVER after tiny M=64..128 shapes let P-state drop!),
+        // eliminating the boot-to-boot 150 ms vs 216 ms (-61 ms!) 32x GDP Projections swing!
+        for (const auto& s : kLargeAndSpecialShapes) {
+            if (!can_run(s.M, s.N, s.K)) continue;
+            const size_t ye = static_cast<size_t>(s.M) * static_cast<size_t>(s.ldc);
+            if (ye > y_cap) continue;
+            (void)get_or_create_plan(
+                s.M, s.N, s.K, s.ldc,
+                d_w_scales_, d_x_scales_,
+                d_w_e2m1_, d_x_e2m1_, y_ptr, stream);
+        }
         for (int mb : kTrunkMBuckets) {
             for (const auto& s : kTrunkShapes) {
                 if (!can_run(mb, s.N, s.K)) continue;
@@ -1776,15 +1902,6 @@ public:
                     d_w_scales_, d_x_scales_,
                     d_w_e2m1_, d_x_e2m1_, y_ptr, stream);
             }
-        }
-        for (const auto& s : kLargeAndSpecialShapes) {
-            if (!can_run(s.M, s.N, s.K)) continue;
-            const size_t ye = static_cast<size_t>(s.M) * static_cast<size_t>(s.ldc);
-            if (ye > y_cap) continue;
-            (void)get_or_create_plan(
-                s.M, s.N, s.K, s.ldc,
-                d_w_scales_, d_x_scales_,
-                d_w_e2m1_, d_x_e2m1_, y_ptr, stream);
         }
         if (d_y_tmp) {
             cudaStreamSynchronize(stream);
@@ -1954,6 +2071,18 @@ public:
             }
             return CUBLAS_STATUS_SUCCESS;
         }
+        // V11 Optional 2-split [9216, 9344] for fused GDP wqkv_gate+w_bd (both exact multiples of 128!)
+        if (allow_n_split && N == 18560 && K == 3072) {
+            constexpr int N0 = 9216;
+            constexpr int N1 = 9344;
+            const size_t w0_bytes = static_cast<size_t>(N0) * (static_cast<size_t>(K) >> 1);
+            const size_t s0_bytes = static_cast<size_t>(N0) * nvfp4_pad4(K >> 4);
+            cublasStatus_t st = run_single_matmul_strided(
+                W_e2m1, W_scales, X_e2m1, X_scales, Y_bf16, M, N0, K, N, stream);
+            if (st != CUBLAS_STATUS_SUCCESS) return st;
+            return run_single_matmul_strided(
+                W_e2m1 + w0_bytes, W_scales + s0_bytes, X_e2m1, X_scales, Y_bf16 + N0, M, N1, K, N, stream);
+        }
 
         return run_single_matmul_strided(
             W_e2m1, W_scales, X_e2m1, X_scales, Y_bf16, M, N, K, N, stream);
@@ -1990,7 +2119,7 @@ public:
             X_e2m1, X_scales, Y_hi, M, N_half, K, N_half, stream);
     }
 
-    // V9 Single-Pass Fused WHT16-NVFP4 GEMM (ZERO intermediate d_x_wht_bf16_, optional external-amax bypass!)
+    // V9 Single-Pass Fused WHT16-NVFP4 GEMM (ZERO intermediate d_x_wht_bf16_, optional external-amax or pre-packed NVFP4 X!)
     cublasStatus_t gemm_nvfp4_wht16_fused_to_bf16(
         const Nvfp4PackedWeight& W,
         const __nv_bfloat16* X_bf16,
@@ -2002,9 +2131,18 @@ public:
         float fixed_amax = 256.0f,
         const uint32_t* d_external_bf16_amax_u32 = nullptr,
         float external_amax_mult = 4.0f,
-        bool allow_n_split = true) {
+        bool allow_n_split = true,
+        const uint8_t* ext_x_e2m1 = nullptr,
+        const __nv_fp8_e4m3* ext_x_scales = nullptr,
+        const float* ext_d_scale_x = nullptr) {
         const int eff_pad = (M_pad >= M_valid) ? M_pad : M_valid;
         if (!can_run(eff_pad, W.N, W.K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+        if (ext_x_e2m1 != nullptr && ext_x_scales != nullptr && ext_d_scale_x != nullptr) {
+            return matmul_nvfp4_to_bf16(
+                W.w_e2m1, reinterpret_cast<const __nv_fp8_e4m3*>(W.s_ue4m3), W.d_global_scale,
+                ext_x_e2m1, ext_x_scales, ext_d_scale_x,
+                Y_bf16, eff_pad, W.N, W.K, stream, allow_n_split);
+        }
         if (!reuse_x) {
             if (!ensure_x_cap(eff_pad, W.K)) return CUBLAS_STATUS_ALLOC_FAILED;
             pack_x_wht16_fused(
@@ -2017,8 +2155,8 @@ public:
     }
 
     // V10.6 Contiguous 2-Split Fused WHT16-NVFP4 GEMM for GDP `wqkv_gate` (`N=18432 -> 2x9216, ldc=9216`)!
-    // Packs X once into internal NVFP4 scratch (`M_pad` up to 8192 with ZERO reallocation) and writes
-    // two contiguous `[M_pad, N/2]` buffers `Y_lo` and `Y_hi` with `ldc = N/2` (eliminates strided epilogue stalls!).
+    // Packs X once into internal NVFP4 scratch (`M_pad` up to 8192 with ZERO reallocation) — or consumes
+    // external WideResid-emitted NVFP4 X directly — and writes two contiguous `[M_pad, N/2]` buffers `Y_lo`/`Y_hi`!
     cublasStatus_t gemm_nvfp4_wht16_split2_to_bf16(
         const Nvfp4PackedWeight& W,
         const __nv_bfloat16* X_bf16,
@@ -2030,12 +2168,22 @@ public:
         bool reuse_x = false,
         float fixed_amax = 256.0f,
         const uint32_t* d_external_bf16_amax_u32 = nullptr,
-        float external_amax_mult = 4.0f) {
+        float external_amax_mult = 4.0f,
+        const uint8_t* ext_x_e2m1 = nullptr,
+        const __nv_fp8_e4m3* ext_x_scales = nullptr,
+        const float* ext_d_scale_x = nullptr) {
         const int eff_pad = (M_pad >= M_valid) ? M_pad : M_valid;
         if (M_valid <= 0 || (W.N & 255) != 0 || W.N > kNvfp4MaxN) return CUBLAS_STATUS_NOT_SUPPORTED;
         const int N_half = W.N >> 1;
         if (!can_run(eff_pad, N_half, W.K)) return CUBLAS_STATUS_NOT_SUPPORTED;
-        if (!Y_lo || !Y_hi || (!reuse_x && !X_bf16)) return CUBLAS_STATUS_INVALID_VALUE;
+        const bool use_ext = (ext_x_e2m1 != nullptr && ext_x_scales != nullptr && ext_d_scale_x != nullptr);
+        if (!Y_lo || !Y_hi || (!use_ext && !reuse_x && !X_bf16)) return CUBLAS_STATUS_INVALID_VALUE;
+        if (use_ext) {
+            return matmul_nvfp4_split2_to_bf16(
+                W.w_e2m1, reinterpret_cast<const __nv_fp8_e4m3*>(W.s_ue4m3), W.d_global_scale,
+                ext_x_e2m1, ext_x_scales, ext_d_scale_x,
+                Y_lo, Y_hi, eff_pad, W.N, W.K, stream);
+        }
         if (!reuse_x) {
             if (!ensure_x_cap(eff_pad, W.K)) return CUBLAS_STATUS_ALLOC_FAILED;
             pack_x_wht16_fused(
@@ -2217,14 +2365,16 @@ public:
 
 private:
     static int m_bucket(int M) {
-        if (M <= 64)   return 64;
-        if (M <= 128)  return 128;
-        if (M <= 256)  return 256;
-        if (M <= 512)  return 512;
-        if (M <= 1024) return 1024;
-        if (M <= 2048) return 2048;
-        if (M <= 4096) return 4096;
-        if (M <= 8192) return 8192;
+        if (M <= 64)    return 64;
+        if (M <= 128)   return 128;
+        if (M <= 256)   return 256;
+        if (M <= 512)   return 512;
+        if (M <= 1024)  return 1024;
+        if (M <= 2048)  return 2048;
+        if (M <= 4096)  return 4096;
+        if (M <= 8192)  return 8192;
+        if (M <= 16384) return 16384;
+        if (M <= 32768) return 32768;
         return ((M + 4095) / 4096) * 4096;
     }
 
@@ -2436,20 +2586,32 @@ private:
     }
 
     bool try_adopt_bucket_algo(CachedPlan& plan, const ShapeKey& bkey) {
-        auto bit = algo_cache_.find(bkey);
-        if (bit == algo_cache_.end() || !bit->second.valid) return false;
-        cublasLtMatmulHeuristicResult_t chk{};
-        cublasStatus_t cs = cublasLtMatmulAlgoCheck(
-            handle_, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
-            &bit->second.algo, &chk);
-        if (cs == CUBLAS_STATUS_SUCCESS &&
-            chk.state == CUBLAS_STATUS_SUCCESS &&
-            chk.workspaceSize <= workspace_bytes_) {
-            plan.algo              = bit->second.algo;
-            plan.valid             = true;
-            plan.tuned             = true;
-            plan.from_bucket_cache = true;
-            return true;
+        const int try_ms[4] = {bkey.M, bkey.M / 2, 4096, 2048};
+        for (int i = 0; i < 4; ++i) {
+            const int cand_m = try_ms[i];
+            if (cand_m <= 0) continue;
+            bool dup = false;
+            for (int j = 0; j < i; ++j) {
+                if (try_ms[j] == cand_m) { dup = true; break; }
+            }
+            if (dup) continue;
+            ShapeKey ck = bkey;
+            ck.M = cand_m;
+            auto bit = algo_cache_.find(ck);
+            if (bit == algo_cache_.end() || !bit->second.valid) continue;
+            cublasLtMatmulHeuristicResult_t chk{};
+            cublasStatus_t cs = cublasLtMatmulAlgoCheck(
+                handle_, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
+                &bit->second.algo, &chk);
+            if (cs == CUBLAS_STATUS_SUCCESS &&
+                chk.state == CUBLAS_STATUS_SUCCESS &&
+                chk.workspaceSize <= workspace_bytes_) {
+                plan.algo              = bit->second.algo;
+                plan.valid             = true;
+                plan.tuned             = true;
+                plan.from_bucket_cache = true;
+                return true;
+            }
         }
         return false;
     }
@@ -2527,11 +2689,11 @@ private:
                     pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                     &workspace_bytes_, sizeof(workspace_bytes_));
 
-                cublasLtMatmulHeuristicResult_t heurs[16]{};
+                cublasLtMatmulHeuristicResult_t heurs[32]{};
                 int returned = 0;
                 cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
                     handle_, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
-                    pref, 16, heurs, &returned);
+                    pref, 32, heurs, &returned);
                 cublasLtMatmulPreferenceDestroy(pref);
 
                 if (hs == CUBLAS_STATUS_SUCCESS && returned > 0) {
@@ -2583,11 +2745,11 @@ private:
         cublasLtMatmulPreferenceSetAttribute(
             pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
             &workspace_bytes_, sizeof(workspace_bytes_));
-        cublasLtMatmulHeuristicResult_t heurs[16]{};
+        cublasLtMatmulHeuristicResult_t heurs[32]{};
         int returned = 0;
         cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
             handle_, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
-            pref, 16, heurs, &returned);
+            pref, 32, heurs, &returned);
         cublasLtMatmulPreferenceDestroy(pref);
         if (hs == CUBLAS_STATUS_SUCCESS && returned > 1) {
             select_fastest_heuristic(plan, heurs, returned, W_e2m1, X_e2m1, Y_bf16, stream);
@@ -2604,17 +2766,8 @@ private:
         const uint8_t* W_e2m1, const uint8_t* X_e2m1, __nv_bfloat16* Y_bf16,
         cudaEvent_t* ev,
         cudaStream_t stream) {
-        // 16 back-to-back launches (~15-30 ms continuous GPU load) drive P-state straight to boost
-        for (int w = 0; w < 16; ++w) {
-            if (cublasLtMatmul(
-                    handle_, plan.op_desc, d_alpha_,
-                    W_e2m1, plan.a_desc, X_e2m1, plan.b_desc, d_beta_,
-                    Y_bf16, plan.c_desc, Y_bf16, plan.c_desc,
-                    &algo, d_workspace_, workspace_bytes_, stream) != CUBLAS_STATUS_SUCCESS) {
-                break;
-            }
-        }
-        // Verify GPU clock curve is flat (consecutive 4-iter bursts within 2%, max 8 rounds)
+        // Require >= 120 ms continuous burn-in + 2 consecutive flat rounds (within 1.5%)
+        // so GB10 never exits early on an intermediate P2 clock plateau!
         auto measure_burst4 = [&]() -> float {
             cudaEventRecord(ev[0], stream);
             for (int r = 0; r < 4; ++r) {
@@ -2632,11 +2785,19 @@ private:
             cudaEventElapsedTime(&ms, ev[0], ev[1]);
             return ms;
         };
-        float prev_ms = measure_burst4();
-        for (int round = 0; round < 8 && prev_ms > 0.0f; ++round) {
+        float accum_ms = 0.0f;
+        float prev_ms  = measure_burst4();
+        if (prev_ms > 0.0f) accum_ms += prev_ms;
+        int flat_streak = 0;
+        for (int round = 0; round < 32 && prev_ms > 0.0f; ++round) {
             float curr_ms = measure_burst4();
             if (curr_ms <= 0.0f) break;
-            if (fabsf(curr_ms - prev_ms) <= 0.02f * curr_ms) break;
+            accum_ms += curr_ms;
+            if (accum_ms >= 120.0f && fabsf(curr_ms - prev_ms) <= 0.015f * curr_ms) {
+                if (++flat_streak >= 2) break;
+            } else {
+                flat_streak = 0;
+            }
             prev_ms = curr_ms;
         }
         clocks_warmed_ = true;
@@ -2664,7 +2825,7 @@ private:
             ev = local_ev;
         }
 
-        const int limit = (returned < 16) ? returned : 16;
+        const int limit = (returned < 32) ? returned : 32;
 
         // Full boost-clock burn-in + convergence gate on first autotune call!
         if (!clocks_warmed_) {
@@ -2675,10 +2836,27 @@ private:
                     break;
                 }
             }
+        } else {
+            // Short 4-launch boost keep-alive before screening candidate 0 so clocks never sag between shapes
+            for (int i = 0; i < limit; ++i) {
+                if (heurs[i].state == CUBLAS_STATUS_SUCCESS &&
+                    heurs[i].workspaceSize <= workspace_bytes_) {
+                    for (int w = 0; w < 4; ++w) {
+                        if (cublasLtMatmul(
+                                handle_, plan.op_desc, d_alpha_,
+                                W_e2m1, plan.a_desc, X_e2m1, plan.b_desc, d_beta_,
+                                Y_bf16, plan.c_desc, Y_bf16, plan.c_desc,
+                                &heurs[i].algo, d_workspace_, workspace_bytes_, stream) != CUBLAS_STATUS_SUCCESS) {
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
         }
 
         struct CandScore { float ms; int idx; };
-        CandScore cands[16];
+        CandScore cands[32];
         int n_cands = 0;
 
         auto time_algo_burst = [&](const cublasLtMatmulAlgo_t& algo, int n_warm, int n_rep) -> float {
@@ -2750,7 +2928,7 @@ private:
             }
         }
 
-        // V10.6 Deterministic 2-Pass Top-3 Verification: re-time the top-3 candidates back-to-back in
+        // V11 Deterministic 2-Pass Top-6 Verification: re-time the top-6 candidates back-to-back in
         // 2 alternating passes (5 launches each) so dynamic boost-clock transitions NEVER lock in a slow algo!
         int best_idx = -1;
         if (n_cands == 1) {
@@ -2765,8 +2943,8 @@ private:
                     }
                 }
             }
-            const int top_k = (n_cands < 3) ? n_cands : 3;
-            float sum_ms[3] = {0.0f, 0.0f, 0.0f};
+            const int top_k = (n_cands < 6) ? n_cands : 6;
+            float sum_ms[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
             for (int pass = 0; pass < 2; ++pass) {
                 for (int k = 0; k < top_k; ++k) {
                     const int slot_k = (pass == 0) ? k : (top_k - 1 - k);

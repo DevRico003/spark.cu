@@ -3173,8 +3173,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) moe_q2nl_w1_dedup_m16_li
 
     const int tid = threadIdx.x;
     __shared__ alignas(16) float s_epilogue[4][72]; // 1,152 B only!
-    __shared__ uint8_t s_cnt_tmp[160];
-    __shared__ uint8_t s_u_order[160];
+    __shared__ uint8_t s_cnt_tmp[256];
+    __shared__ uint8_t s_u_order[256];
     __shared__ int32_t s_u_filt;
     (void)s_epilogue;
 
@@ -3378,8 +3378,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) moe_q2nl_w1_dedup_m16_tc
 
     const int tid = threadIdx.x;
     __shared__ alignas(16) W25W1TcSmem<SMEM_ROWS> smem; // 4.35 KiB (M_LE_8) or 8.70 KiB (M<=16)
-    __shared__ uint8_t s_cnt_tmp[160];
-    __shared__ uint8_t s_u_order[160];
+    __shared__ uint8_t s_cnt_tmp[256];
+    __shared__ uint8_t s_u_order[256];
     __shared__ int32_t s_u_filt;
 
     const int U_heavy = mxfp4_build_lpt_order_m16_range<5, MAX_CNT, THREADS_PER_BLOCK>(
@@ -3446,8 +3446,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) moe_q2nl_w2_dedup_m16_li
     if (U <= 0) return;
 
     const int tid = threadIdx.x;
-    __shared__ uint8_t s_cnt_tmp[160];
-    __shared__ uint8_t s_u_order[160];
+    __shared__ uint8_t s_cnt_tmp[256];
+    __shared__ uint8_t s_u_order[256];
     __shared__ int32_t s_u_filt;
     const int U_light = mxfp4_build_lpt_order_m16_range<1, 4, THREADS_PER_BLOCK>(
         d_u_cnt, U, s_cnt_tmp, s_u_order, s_u_filt, tid);
@@ -3590,8 +3590,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) moe_q2nl_w2_dedup_m16_tc
 
     const int tid = threadIdx.x;
     __shared__ alignas(16) __half sX[2][SMEM_ROWS][136]; // 4.35 KiB (M_LE_8) or 8.70 KiB (M<=16)
-    __shared__ uint8_t s_cnt_tmp[160];
-    __shared__ uint8_t s_u_order[160];
+    __shared__ uint8_t s_cnt_tmp[256];
+    __shared__ uint8_t s_u_order[256];
     __shared__ int32_t s_u_filt;
 
     const int U_heavy = mxfp4_build_lpt_order_m16_range<5, MAX_CNT, THREADS_PER_BLOCK>(

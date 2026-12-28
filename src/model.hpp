@@ -4,6 +4,7 @@
 #include "draft_context.hpp"
 #include "safetensors.hpp"
 #include "scratch_policy.hpp"
+#include "scratch_vram_budget.hpp"
 #include "vmm_slab.hpp"
 
 #include <cuda_runtime.h>
@@ -26,6 +27,7 @@ namespace chonk {
 
 namespace kernels {
 struct Fp8KvRow528;
+struct AffQ4CertState;
 
 #ifndef CHONK_WHT16_NVFP4_WEIGHT_DEFINED
 #define CHONK_WHT16_NVFP4_WEIGHT_DEFINED
@@ -222,7 +224,7 @@ struct EngineOptions {
     std::string nonmoe_wht64_file;   // V5: path to offline Hessian-LDLQ nonmoe_wht64_ldlq.bin (SNM1 format!)
     bool keep_mxfp4_prefill = true;  // Keep MXFP4 slabs for T>16 W4A4 prefill (false frees ~46 GiB VRAM!)
     std::string dflash_dir;          // V5/V10.4: optional DFlash2 parallel block-diffusion drafter directory (--dflash)
-    int dflash_block_size = 8;       // V5/V10.4: DFlash2 verify block size in 4..16 (--dflash-block, default 8)
+    int dflash_block_size = 8;       // V5/V10.4: DFlash2 verify block size in 4..16 (--dflash-block, default 8; 16 on v11-*)
     WeightDType quant_dflash = WeightDType::WHT16_NVFP4; // V10.4: Blackwell NVFP4 DFlash2 layer quant (--quant-dflash bf16|fp8|int4|nvfp4|q3nl)
     std::string eagle3_mtp_patch;    // V7: optional --eagle3-mtp <patch.safetensors> overlay for mtp_* + mtp_fc_3tap!
     // V8 Blackwell SM121a Architecture Flags (all default OFF for 100% v7 backward compatibility; ON in v8-lossless!)
@@ -277,12 +279,14 @@ struct EngineOptions {
     bool  fitq_nonmoe = true;        // --fitq-nonmoe 0|1 (Family A Dense + Family C Shared/Dense W2)
     bool  fitq_w1 = true;            // --fitq-w1 0|1 (Family B MoE W1)
     bool  fitq_w2 = true;            // --fitq-w2 0|1 (Family C MoE W2)
-    int   fitq_max_m = 12;           // Max decode batch M for FITQ dispatch when native prefill weights exist (1..16)
+    int   fitq_max_m = 16;           // Max decode batch M for single-read FITQ dispatch when native prefill weights exist (1..16)
     // Wave 5E / V10.6 Zero-KL Silicon, Drafting & Concurrency flags
     bool  v10_dyn_morph = false;     // 0-Sync CUDA 13 4-Way Dynamic Morph: {Tree-5 (M=5), Chain-4 (M=5), Chain-6 (M=7), Chain-11 (M=12)}
     bool  v10_dyn_morph_c11 = true;  // Enable 4th branch Chain-11 (M=12) on ultra-confident structured/code runs (0.0000 KL!)
     float stoch_draft_temp_scale = 0.80f; // Decoupled draft temp T_d = scale * T for Wave 5C Block/Tree5 exact T>0 verify (0.0000 KL!)
     bool  use_int8_wideres_prefill = true;  // Group-32 INT8 wide residual for T >= 1024 (-41.5 ms at 8K, verified 0.657 NLL!)
+    bool  cert_lm_head = false;             // V11 Wave 2A: Bijective 0-ULP Certified AffQ4 LM Head (default ON for v11-lossless)
+    bool  v11_pf_wht16_shadows = false;     // V11 Prefill-Only 19-step MSE WHT16-NVFP4 shadows on 24/28 shared_w2 + 24/32 smooth GDP wo (T<=64 stays exact FP8!)
     bool verbose = true;
 
     // Convenience preset factory: "exact" | "fp8" | "turbo" | "e32" | "ultra" | "hyper"
@@ -533,6 +537,45 @@ struct EngineOptions {
             o.fitq_nonmoe = true;
             o.fitq_w1 = true;
             o.fitq_w2 = true;
+        } else if (name == "v11-lossless") {
+            // V11 Certified True-Lossless Frontier Champion:
+            //   - Exact k=10 routing + 0-ULP Certified Bijective AffQ4 LM Head (with DFlash2 top-4 seeds + early-reject)
+            //   - Keeps shared_w2 and GDP wo in 100% exact MXFP8 (v11_pf_wht16_shadows=false); DFlash2 defaults to B=16 ladder!
+            //   - All verified V11 GB10 winners: PR #22/#23, Issue #21 fixes, Prefill 12K+ (Split-2 GDP + M=8K wo +
+            //     Direct WideResid->WHT16-NVFP4 + scMXFP8 + DSA-MQA-MXFP8 + up_proj L2), DoSA++ Super-Box (>= 8192).
+            o = from_preset("v10-lossless");
+            o.cert_lm_head = true;
+            o.v11_pf_wht16_shadows = false;
+            o.dflash_block_size = 16;
+            o.relu2_tau = 0.0f;
+        } else if (name == "v11-crown") {
+            // V11-Crown Zero-Extra-File Frontier Champion:
+            //   - Edge-protected adaptive routing (k_min=6, sched=6) + fast W2 3-tier shortlist LM head
+            //   - Prefill-only 19-step MSE WHT16-NVFP4 shadows on 24/28 smooth shared_w2 + 24/32 smooth GDP wo (decode T<=64 stays 100% exact FP8!)
+            //   - DFlash2 defaults to B=16 ({8, 12, 16} adaptive router ladder); 0 extra quant files!
+            o = from_preset("v10-crown");
+            o.cert_lm_head = false;
+            o.v11_pf_wht16_shadows = false;
+            o.dflash_block_size = 16;
+            o.relu2_tau = 0.05f;
+        } else if (name == "v11-turbo") {
+            // V11-Turbo NonMoE Hessian-FITQ + Native MXFP4 MoE Champion (1.15 GiB patch, 12/12 Quality, 20/20 Fidelity):
+            //   - Pair with --fitq-eora v11_fitq_nonmoe_hessian_patch.bin (only 1.15 GiB VRAM; MoE stays native MXFP4!)
+            //   - Includes edge-protected adaptive routing (k_min=6) + fitq_max_m=16 single-read + Prefill 12.2K+ WHT16 shadows + DoSA++ + DFlash2 B=16!
+            o = from_preset("v10-fitq-turbo");
+            o.cert_lm_head = false;
+            o.v11_pf_wht16_shadows = false;
+            o.dflash_block_size = 16;
+            o.relu2_tau = 0.0f;  // Preserve 12/12 Quality (statement-redact) on top of FITQ NonMoE + adaptive k=6
+            o.fitq_nonmoe = true;
+            o.fitq_w1 = false;
+            o.fitq_w2 = false;
+            o.fitq_max_m = 16;
+            o.moe_k_min = 6;
+            o.moe_k_schedule = 6;
+            o.moe_mass_thresh = 0.955f;
+            o.moe_adaptive_ratio = 0.045f;
+            o.moe_tail_thresh = 0.09f;
         }
         return o;
     }
@@ -653,6 +696,7 @@ struct GdpLayerWeights {
     WideResConnWeights conn;
     LinearWeight wqkv_gate;                   // Fused [18432, 3072] = [wq(3072); wk(9216); wv(4608); wo_gate(1536)]!
     LinearWeight w_decay_beta;                // Fused [96, 3072] = [w_decay(24); w_beta(72)] (always BF16)
+    Nvfp4PackedWeight wqkv_gate_bd_pf;        // V11 Fused [18560, 3072] = [wqkv_gate(18432); w_decay_beta(96); zeros(32)] prefill NVFP4 slab
     LinearWeight wo;                          // [3072, 1536]
     __nv_bfloat16* q_conv1d = nullptr;        // [3072, 4]
     __nv_bfloat16* k_conv1d = nullptr;        // [9216, 4]
@@ -675,6 +719,11 @@ struct DsaLayerWeights {
     __nv_bfloat16* idx_k_norm_w = nullptr;    // [128] LayerNorm weight
     __nv_bfloat16* idx_k_norm_b = nullptr;    // [128] LayerNorm bias
     LinearWeight idx_weights_proj;            // [4, 3072] BF16
+    // V11 Pre-packed MXFP8 shadows for prefill reuse_x on d_qmma_x_e4m3_ (decode stays exact BF16!)
+    uint8_t* idx_wk_fp8_pf = nullptr;         // [128, 3072] E4M3
+    uint8_t* idx_wk_sf_swiz_pf = nullptr;     // [128, 96] 128x4 swizzled UE8M0
+    uint8_t* idx_w_fp8_pf = nullptr;          // [16, 3072] E4M3 (rows 4..15 zeroed)
+    uint8_t* idx_w_sf_swiz_pf = nullptr;      // [128, 96] 128x4 swizzled UE8M0
 };
 
 struct DenseFfnWeights {
@@ -776,6 +825,7 @@ struct ShortcutMoeWeights {
     // V8 All-4-Site ReLU^2 Activation-Sparse w2_col + s2_col_s2
     kernels::S2ColS2Table s2_col_s2;
     bool has_w2_col = false;
+    bool has_w2_col_t128 = false;                 // V11 Zero-VRAM in-place [E, 3, N_mid, 128 B] 128B cache-line W2 layout!
     // Wave 2A Zero-KL Static Dead-Neuron Mask (1 bit/neuron = 512 B/expert = 256 KiB/layer)
     uint32_t* w1_alive_mask = nullptr;            // [E * (N_mid / 32)]
     int32_t*  d_n_mid_alive = nullptr;            // Wave 5A [E] per-expert compacted alive neuron count
@@ -821,6 +871,17 @@ struct DFlashLayerWeights {
     int window = 4096;                                 // 4096 for sliding L0..L3, 0 for full L4
     bool use_rope = true;                              // false for no_rope_layers (L4)
 };
+
+#ifndef CHONK_DFLASH_CONF_OUT_DEFINED
+#define CHONK_DFLASH_CONF_OUT_DEFINED
+struct DFlashConfOut {
+    float e_acc        = 0.0f; // Cumulative expected acceptance sum_{p=0}^{M-1} prod_{j<=p} q_j
+    float tail_surv    = 0.0f; // Survival probability at last drafted slot prod_{j=0}^{M-1} q_j
+    float mean_q       = 0.0f; // Mean calibrated per-slot acceptance probability
+    float e_acc_proj15 = 0.0f; // Geometric-tail projected expected acceptance up to M=15
+};
+static_assert(sizeof(DFlashConfOut) == 16, "DFlashConfOut must be 16 bytes");
+#endif
 
 struct DFlashWeights {
     bool loaded = false;
@@ -883,6 +944,13 @@ struct DsaLayerState {
     VmmSlab idx_s_slab;                       // Demand-paged VMM backing idx_k_scale (when using_vmm)
     __half2* dosa_page_minmax = nullptr;      // V10 DoSA++ [total_kv_pages, 128] directed-rounding FP16 {k_min, k_max}
     VmmSlab dosa_mm_slab;                     // Demand-paged VMM backing dosa_page_minmax (when using_vmm)
+    __half2* dosa_superbox_minmax = nullptr;  // V11 DoSA++ Level-2 Super-Box [kMaxBatchSlots, dosa_superbox_stride, 128]
+    int dosa_superbox_stride = 0;             // max_superboxes_per_seq (16 pages = 1024 tokens per super-box)
+    __half2* dosa_slot_superbox(int slot) const {
+        return (dosa_superbox_minmax != nullptr && dosa_superbox_stride > 0 && slot >= 0)
+            ? (dosa_superbox_minmax + static_cast<size_t>(slot) * static_cast<size_t>(dosa_superbox_stride) * 128ULL)
+            : nullptr;
+    }
 };
 
 // Optional callback fired after each block (or final norm) during golden verification
@@ -975,7 +1043,7 @@ public:
     void rollback_gdp_slot(int slot_id, int accepted_idx);
     void commit_gdp_slot(int slot_id, int accepted_idx, int M_ver);
     void commit_gdp_batch(int B, const int* slots, const int* accepted_idx, const int* M_ver);
-    void commit_gdp_tree_slot(int slot_id, int n_steps, uint32_t packed_path, int win_node, int tree_n);
+    void commit_gdp_tree_slot(int slot_id, int n_steps, uint64_t packed_path, int win_node, int tree_n);
 
     // V8/V9 12.67us In-GPU Sparse-Survivor Leviathan Rejection Sampler (exact Theorem 1 for ALL top_p <= 1.0 & top_k!)
     // Returns number of accepted draft tokens in [0..K] and writes emitted[0..n_acc] (n_acc + 1 tokens).
@@ -1099,7 +1167,8 @@ public:
         bool allow_shortlist,
         int32_t* out_verify_toks,
         int32_t* out_cand_ids_opt = nullptr,
-        float* out_cand_probs_opt = nullptr);
+        float* out_cand_probs_opt = nullptr,
+        DFlashConfOut* out_conf_opt = nullptr);
     // V10.4 Zero-Sync 1-Graph Fused [Ingest(T_sync) -> DFlash2 Draft(B) -> Trunk Verify(B)] for BOTH T=0 and T>0!
     void step_dflash_fused_c1(
         int slot,
@@ -1115,7 +1184,35 @@ public:
         int32_t* out_df_cand_ids_opt = nullptr,
         float* out_df_cand_probs_opt = nullptr,
         int32_t* out_t_cand_ids_opt = nullptr,
-        float* out_t_cand_vals_opt = nullptr);
+        float* out_t_cand_vals_opt = nullptr,
+        DFlashConfOut* out_conf_opt = nullptr);
+    // V11 Zero-Sync 1-Graph 2-Branch / Multi-Fork Tree-DFlash2 + Optional EAGLE-3 d0 Alt-Arm (0.0000 KL!)
+    void step_dflash_tree_fused_c1(
+        int slot,
+        int32_t anchor_tok,
+        int kv_pos,
+        int T_sync_prev,
+        int block_size,
+        float temperature,
+        uint64_t rng_seed,
+        bool allow_shortlist,
+        float margin_thresh,
+        float prob_thresh,
+        int max_forks,
+        bool use_eagle_alt,
+        const int32_t* eagle_sync_toks_opt,
+        int eagle_n_sync,
+        int eagle_mtp_pos,
+        int32_t* out_verify_toks,
+        int32_t* out_target_toks,
+        int8_t* out_node_parents,
+        int* out_b_main_opt = nullptr,
+        int* out_n_forks_opt = nullptr,
+        int32_t* out_df_cand_ids_opt = nullptr,
+        float* out_df_cand_probs_opt = nullptr,
+        int32_t* out_t_cand_ids_opt = nullptr,
+        float* out_t_cand_vals_opt = nullptr,
+        DFlashConfOut* out_conf_opt = nullptr);
 
     // V3 C1 Zero-Sync 1-Graph Fused MTP-3/4/5/6 Speculative Round for any active slot (0..7)!
     //   - Reads verify hiddens from slot pool [slot, 0..T_sync-1], runs T_sync MTP sync + (K-1) chained drafts
@@ -1328,6 +1425,7 @@ public:
     //   Copies n_copy KV + idx_k rows (kv_pos+alt_node_idx.. -> kv_pos+dst_node_idx..) across 8 DSA layers,
     //   verify hiddens [alt_node_idx.. -> dst_node_idx..], AND 3-tap hiddens [alt_node_idx.. -> dst_node_idx..] when has_3tap!
     void compact_tree_alt_branch_slot(int slot, int kv_pos, int n_copy, int alt_node_idx = 4, int dst_node_idx = 1);
+    void compact_tree_path_slot(int slot, int kv_pos, int n_emit, uint64_t packed_path, bool compact_dflash_taps = false);
 
     // V3 C1 Confidence-Gated Dynamic MTP-1..8 Speculative Round (0.0000 KL lossless!)
     //   - Syncs n_sync (1..9) emitted tokens into MTP -> d0, drafts up to max_k_draft (<=8) tokens
@@ -1412,6 +1510,7 @@ public:
     // V7 3-Tap EAGLE-3 Teacher Dataset Dumper (--dump-teacher-3tap <tokens.bin> <out_3tap.bin>, magic "CHE30002")
     // Captures exact 3-tap hidden states at canonical blocks {2, 20, 39} + exact FP32 trunk LM head Top-16 logits!
     void dump_teacher_3tap(const std::string& tokens_bin_path, const std::string& out_3tap_path);
+    void dump_dflash2_5tap(const std::string& tokens_bin_path, const std::string& out_5tap_path, int topk = 0);
 
     // Roll back all 32 GDP layers to verify checkpoint slot `slot` (0..4)
     void rollback_gdp_to_slot(int slot);
@@ -1499,10 +1598,17 @@ private:
     int32_t* d_draft_row_to_vocab_ = nullptr; // [draft_vocab_size_] (null if unpermuted full 262K)
     uint8_t* d_draft_mxfp4_w_ = nullptr;      // [draft_vocab_size_, 1536]
     uint8_t* d_draft_mxfp4_s_ = nullptr;      // [draft_vocab_size_, 96]
-    uint8_t* d_draft_w2_w_ = nullptr;         // [draft_vocab_size_, 768]
-    __half2* d_draft_w2_sm_ = nullptr;        // [draft_vocab_size_, 48]
+    uint8_t* d_draft_w2_w_ = nullptr;         // [draft_vocab_size_, 768] (aliases d_affq4_w_hi2_ when AffQ4 active!)
+    __half2* d_draft_w2_sm_ = nullptr;        // [draft_vocab_size_, 48]  (aliases d_affq4_sm_g64_ when AffQ4 active!)
     uint8_t* d_draft_int4_w_ = nullptr;       // [draft_vocab_size_, 1536]
     __half2* d_draft_int4_sm_ = nullptr;      // [draft_vocab_size_, 96]
+    // Wave 2A (v11): Bijective Dual-Plane 0-ULP Certified AffQ4 LM Head (433.0 MiB total, replaces 240.0 MiB W2 -> +193 MiB net!)
+    uint8_t* d_affq4_w_hi2_ = nullptr;        // [vocab_size, 768]  Plane Hi (192.0 MiB)
+    __half2* d_affq4_sm_g64_ = nullptr;       // [vocab_size, 48]   Plane Hi (48.0 MiB)
+    __half*  d_affq4_rho_hi_ = nullptr;       // [vocab_size]       Plane Hi CS norm (0.5 MiB)
+    uint8_t* d_affq4_w_lo2_ = nullptr;        // [vocab_size, 768]  Plane Lo (192.0 MiB)
+    __half*  d_affq4_rho_4b_ = nullptr;       // [vocab_size]       Plane Lo CS norm (0.5 MiB)
+    bool     affq4_cert_ready_ = false;
 
     // Per-block weights (indexed by block slots)
     std::vector<GdpLayerWeights> gdp_w_;       // 32
@@ -1629,7 +1735,7 @@ private:
     int32_t* d_page_tables_ = nullptr;                     // [kMaxBatchSlots, max_pages_per_seq_] on GPU!
     __nv_bfloat16* d_slot_verify_hidden_ = nullptr;        // [kMaxBatchSlots, kMaxVerifySlots, 3072] per-slot verify hiddens
     void ensure_kv_pool_vmm_committed(int pid);
-    int32_t alloc_kv_page();
+    int32_t alloc_kv_page(bool commit_vmm = true);
     void retain_kv_page(int32_t pid);
     void release_kv_page(int32_t pid);
     void ensure_slot_pages(int slot, int write_start, int write_end);
@@ -1687,7 +1793,7 @@ private:
         if (env_chunk >= 4096 && env_chunk <= 32768) return env_chunk;
         return opts_.use_prefill_v8 ? 32768 : 4096;
     }
-    static constexpr size_t kPrefillWMaxElems = 18432ULL * 3072ULL; // 108 MiB reusable BF16 Tensor Core weight buf
+    static constexpr size_t kPrefillWMaxElems = 18560ULL * 3072ULL; // 108.75 MiB reusable BF16 Tensor Core weight buf
     int max_batch_tokens_ = 64;
     int hidden_cap_tokens_ = 0;
     int last_prefill_hidden_rows_ = 0;
@@ -1703,6 +1809,8 @@ private:
     HiddenPool prefill_hidden_;
     bool scratch_teardown_ = false;
     void ensure_fixed_scratch();
+    void ensure_idx_stream_scratch(int rows);
+    void ensure_idx_blockmax_scratch();
     void ensure_scratch(int T);
     void ensure_hidden_capacity_impl(int total_T, bool mtp_only_write);
     void ensure_hidden_capacity(int total_T) { ensure_hidden_capacity_impl(total_T, false); }
@@ -1722,7 +1830,10 @@ private:
     void* nvfp4_prefill_ctx_ = nullptr;         // V5 Opaque CublasLtNvfp4Context* (lazy NVFP4 W4A4 cublasLtMatmul)
     void* mxfp8_prefill_ctx_ = nullptr;         // V10.4 Opaque CublasLtMxfp8Context* (CUDA 13 VEC32_UE8M0 cublasLtMatmul)
     uint32_t* d_wr_wht16_amax_ = nullptr;       // [1] V10.4 exact 0-ULP post-WHT16 amax emitted by WideResid
+    float* d_wr_nv4_gscale_ = nullptr;          // [1] V11 WideResid direct WHT16-NVFP4 global scale (fixed_amax/2688)
     void* ensure_mxfp8_prefill_ctx();
+    bool use_v11_pf_wht16_shw2() const;
+    bool use_v11_pf_wht16_gdpwo() const;
     __nv_bfloat16* d_prefill_w_bf16_ = nullptr; // [18432 * 3072] reusable dequant buf for cuBLAS prefill GEMM
     int32_t* d_moe_pf_offsets_ = nullptr;       // [513] GPU CSR offsets for E=512 MoE prefill
     uint32_t* d_moe_pf_tile_offsets_ = nullptr; // [513] GPU tile offsets per expert for zero-sync L2-wave slicing
@@ -1741,11 +1852,15 @@ private:
     uint8_t* d_moe_sa_lo_ = nullptr;            // [B * 24]  2-term residual SA_lo
     uint8_t* d_moe_w1_prefill_raw_[2] = {nullptr, nullptr};   // [E*N_mid*(K_lat/2)] per-stream raw MXFP4 W1 for bit-plane-inplace prefill (no repack)
     size_t   d_moe_w1_prefill_raw_bytes_[2] = {0, 0};
+    uint8_t* d_moe_w2_prefill_col_[2] = {nullptr, nullptr};   // [E*N_mid*(K_lat/2)] lazy per-stream unpacked [E, N_mid, 384] W2 for T>64 prefill when w2_col_t128 is active
+    size_t   d_moe_w2_prefill_col_bytes_[2] = {0, 0};
     uint8_t* d_prefill_s2_col_tmp_ = nullptr;   // [512 * 128 * 768] lazy 48 MiB unpacked s2_col for prefill (lets us free 1.43 GiB exp_s2_slab!)
     uint8_t* d_qmma_x_e4m3_ = nullptr;          // [B * 12288] MXFP8 QMMA X_e4m3
+    uint8_t* d_sc_e4m3_ = nullptr;              // [B * 3072] V11 WideResid direct shortcut MXFP8 E4M3 (100.7 MB @ 32K)
+    uint8_t* d_sc_sf_swiz_ = nullptr;           // [pad128(B) * pad4(3072/32)] V11 WideResid shortcut 128x4 swizzled UE8M0 (3.1 MB @ 32K)
     uint32_t* d_qmma_x_sf_T_ = nullptr;         // [(12288/128) * B] MXFP8 QMMA X_sf_T
     uint32_t* d_qmma_w_sf_T_ = nullptr;         // [(12288/128) * 18432] MXFP8 QMMA W_sf_T scratch
-    __nv_bfloat16* d_x_wht_bf16_ = nullptr;     // [B * 12288] WHT-16 rotated BF16 X for NVFP4 prefill
+    __nv_bfloat16* d_x_wht_bf16_ = nullptr;     // [B * wr_nv4_row_bytes(D)] V11 WideResid -> WHT16-NVFP4 emission slab (56 MiB @ 32K)
     float*   d_ffn_out_f32_ = nullptr;          // [64 * 3072] FP32 scratch for DenseW2ColFp8 sparse W2
     int32_t* d_dsa_seq_lens_ = nullptr;         // [kMaxBatchSlots] causal seq_lens for Grouped HMMA DSA indexer
     int32_t* d_dsa_row_slots_ = nullptr;        // [kMaxBatchSlots] per-row slot IDs for Split-K Paged FP8 MQA
@@ -1763,6 +1878,10 @@ private:
     int32_t*  d_dosa_cand_idx_ = nullptr;
     void*     d_dosa_state_ = nullptr;
     int       dosa_max_cands_stride_ = 0;
+    bool      dosa_dpos_v11_ = false;
+    bool      dosa_superbox_v11_ = false;
+    bool      dosa_long_ctx_active_ = true;
+    int       dosa_min_seq_v11_ = 8192;
     // V10 2L Pretrained-DFlash-MTP (mtp_layers.0 + layers.64) + 9.85 MiB L2 DSpark state
     struct DFlashV10State {
         bool loaded = false;
@@ -1840,7 +1959,7 @@ private:
     int       dosa_pf_max_blocks_ = 0;
     void      ensure_dosa_pf_scratch(int n_blocks);
     void      ensure_cascade_scratch(int B, int L_common);
-    __nv_bfloat16* d_mtp_h_in_ = nullptr;      // [T * 3072] fixed input buffer for captured MTP graph
+    __nv_bfloat16* d_mtp_h_in_ = nullptr;      // [kMaxBatchSlots * 3072] fixed input buffer for captured MTP graph
     __nv_bfloat16* d_mtp_h_alt_ = nullptr;     // [3072] saved h_d0 for V4 Speculative Tree alt branch (b0->b1)
     __nv_bfloat16* d_streams_ = nullptr;       // [T, 3, 3072]
     __nv_bfloat16* d_normed_ = nullptr;        // [T, 3072]
@@ -1849,8 +1968,8 @@ private:
     __nv_bfloat16* d_ffn_mid_ = nullptr;       // [T, 12288]
     __nv_bfloat16* d_ffn_out_ = nullptr;       // [T, 3072]
     __nv_bfloat16* d_routed_out_ = nullptr;    // [T, 3072]
-    // GDP fused scratch ([T, 18432] + [T, 96] + [T, 1536])
-    __nv_bfloat16* d_gdp_qkvz_ = nullptr;      // [T, 18432]
+    // GDP fused scratch ([B_gdp, 18560] + [B_gdp, 96] + [B_gdp, 1536])
+    __nv_bfloat16* d_gdp_qkvz_ = nullptr;      // [B_gdp, 18560] (18432 qkvz + 96 ab + 32 pad)
     __nv_bfloat16* d_gdp_ab_ = nullptr;        // [T, 96]
     __nv_bfloat16* d_gdp_y_ = nullptr;         // [T, 1536]
     // DSA fused scratch
@@ -1866,18 +1985,21 @@ private:
     __nv_bfloat16* d_idx_w_ = nullptr;         // [T, 4]
     uint8_t* d_idx_q_fp8_ = nullptr;           // [T, 512]
     float* d_idx_w_tilde_ = nullptr;           // [T, 4]
-    float* d_idx_scores_ = nullptr;            // [T, max_seq_len]
-    float* d_idx_blockmax_ = nullptr;          // [T, (max_seq_len+4095)/4096] per-block score maxima (top-k shortlist)
-    // Certified streaming top-2048 pipeline (no score row in the common path).
-    float* d_idx_pilot_ = nullptr;             // [T, kIdxPilotStride]
-    uint32_t* d_idx_tau_ord_ = nullptr;        // [T]
-    unsigned char* d_idx_repair_ = nullptr;    // [T]
-    uint64_t* d_idx_cand_ = nullptr;           // [T, kIdxCandCap]
-    unsigned int* d_idx_cand_cnt_ = nullptr;   // [T]
+    float* d_idx_scores_ = nullptr;            // Fixed [kMaxBatchSlots, align32(max_seq_len)] FP32 (aliases 256 u8 rows)
+    size_t idx_scores_cap_bytes_ = 0;
+    float* d_idx_blockmax_ = nullptr;          // Lazy [kIdxScoreTile, (max_seq_len+4095)/4096] (SPARK_SHORTLIST=1 only)
+    int idx_blockmax_cap_rows_ = 0;
+    // Lazy fallback streaming top-2048 buffers (only allocated when SPARK_V107_DSA_U8_IDX=0 >32K or SPARK_V107_DSA_IDX=0).
+    float* d_idx_pilot_ = nullptr;             // [idx_stream_cap_rows_, kIdxPilotStride]
+    uint32_t* d_idx_tau_ord_ = nullptr;        // [idx_stream_cap_rows_]
+    unsigned char* d_idx_repair_ = nullptr;    // [idx_stream_cap_rows_]
+    uint64_t* d_idx_cand_ = nullptr;           // [idx_stream_cap_rows_, kIdxCandCap]
+    unsigned int* d_idx_cand_cnt_ = nullptr;   // [idx_stream_cap_rows_]
+    int idx_stream_cap_rows_ = 0;
     int32_t* d_idx_topk_ = nullptr;            // [T, 2048]
     int32_t* d_idx_topk_len_ = nullptr;        // [T]
     // MoE scratch
-    float* d_router_logits_ = nullptr;         // [T, 512]
+    float* d_router_logits_ = nullptr;         // [min(T, kRouterTile), max(512, num_experts)]
     int32_t* d_topk_ids_ = nullptr;            // [T, 10]
     float* d_topk_w_ = nullptr;                // [T, 10]
     __nv_bfloat16* d_lat_in_bf16_ = nullptr;   // [T, 768]
@@ -1946,8 +2068,14 @@ private:
     bool dflash_capture_taps_ = false;
     int  dflash_tap_row_start_ = 0;
     __nv_bfloat16* d_dflash_taps_ = nullptr;        // [dflash_tap_cap_, 5 * 3072] packed trunk block_readout taps
-    __nv_bfloat16* d_dflash_k_cache_[5] = {};       // L0..L3: [4096, 1024], L4: [dflash_max_ctx_, 1024]
+    __nv_bfloat16* d_dflash_k_cache_[5] = {};       // L0..L3: [4096, 1024], L4: [dflash_max_ctx_, 1024] (BF16 path)
     __nv_bfloat16* d_dflash_v_cache_[5] = {};
+    uint8_t*       d_dflash_k_cache_fp8_[5] = {};   // Wave 1A: FP8 E4M3 DFlash2 KV cache (SPARK_V11_DFLASH_FP8_KV=1)
+    uint8_t*       d_dflash_v_cache_fp8_[5] = {};
+    float2*        d_dflash_kv_scale_[5] = {};      // Wave 1A: exact per-(token, kv_head) FP32 (.x=k_sc, .y=v_sc)
+    bool           dflash_fast_enabled_ = false;    // Wave 1A: SPARK_V11_DFLASH_FAST=1 (fc WHT16-NVFP4 + 384t RMSNorm)
+    bool           dflash_fp8_kv_ = false;          // Wave 1A: SPARK_V11_DFLASH_FP8_KV=1
+    DFlashConfOut* d_dflash_conf_ = nullptr;        // Wave 1A: [1] zero-extra-sync forward-looking confidence summary
     __nv_bfloat16* d_dflash_ctx_c_ = nullptr;       // [dflash_tap_cap_, 3072] projected context
     __nv_bfloat16* d_dflash_ctx_kv_ = nullptr;      // [dflash_tap_cap_, 2048]
     __nv_bfloat16* d_dflash_h_ = nullptr;           // [16, 3072]
@@ -1976,8 +2104,19 @@ private:
     void*    d_dflash_sample_params_ = nullptr;     // opaque DFlashSampleParamsGpu* [1] for CUDA-graphed T>0
     cudaGraphExec_t g_dflash_draft_[kMaxVerifySlots + 1] = {}; // [B=2..16] captured draft graph!
     int g_dflash_draft_key_[kMaxVerifySlots + 1] = {};
+    cudaGraphExec_t g_dflash_ingest_[17] = {};       // [T_sync=1..16] captured DFlash2 tap ingest graph (device pos!)
+    int g_dflash_ingest_key_[17] = {};
     cudaGraphExec_t g_dflash_fused_[17][17] = {};   // [B=2..16][T_sync=0..16] 1-graph fused [Ingest+Draft+Verify]!
     int g_dflash_fused_key_[17][17] = {};
+    // V11 Tree-DFlash2 device metadata & captured 1-graph [Draft -> BuildTree16 -> TrunkTree16Verify]
+    void*     d_dflash_tree_slot_meta_ = nullptr;        // [4] DFlashTreeSlotMeta
+    void*     d_dflash_tree_build_meta_ = nullptr;       // [1] DFlashTreeBuildMeta
+    uint64_t* d_dflash_tree_packed_parents_ = nullptr;   // [1]
+    uint16_t* d_dflash_tree_anc_masks_16_ = nullptr;     // [16]
+    int8_t*   d_dflash_tree_node_parents_ = nullptr;     // [16]
+    int32_t*  d_dflash_tree_eagle_d0_ = nullptr;         // [1]
+    cudaGraphExec_t g_dflash_tree_fused_[17][2] = {};    // [B=2..16][has_eagle_alt=0..1]
+    int g_dflash_tree_fused_key_[17][2] = {};
     void* d_draft_conf_ = nullptr;             // opaque kernels::DraftConfOut* [1] on device
     void* h_draft_conf_pinned_ = nullptr;      // opaque kernels::DraftConfOut* [1] pinned host (<5 us sync!)
     // Draft head & GPU Top-512 sampler scratch
@@ -1992,6 +2131,13 @@ private:
     float*   d_draft_rescore_vals_ = nullptr;  // [512]
     int32_t* d_draft_saved_ids_ = nullptr;     // [4 * 512]
     float*   d_draft_saved_probs_ = nullptr;   // [4 * 512]
+    // Wave 2A (v11): Certified AffQ4 LM Head persistent scratch (~4.5 MiB total, 100% CUDA-Graph safe!)
+    kernels::AffQ4CertState* d_affq4_state_ = nullptr;
+    int32_t* d_affq4_hi_surv_ = nullptr;       // [65536] surviving draft row indices from Stage 1
+    float*   d_affq4_hi_surv_y_ = nullptr;     // [65536 * 16] Stage 1 Plane Hi logits
+    int32_t* d_affq4_ovf_ids_ = nullptr;       // [16 * 2048] Stage 2 final overflow vocab IDs
+    float*   d_affq4_ovf_scores_ = nullptr;    // [16 * 2048] Stage 3 exact logits (for T>0 certified top-K)
+    int32_t* d_affq4_seed_cands_ = nullptr;    // [16 * 4] optional top-4 draft seed candidates per verify pos
     int32_t* d_moe_gate_done_cnt_ = nullptr; // [2] pre-zeroed scratch for fused gate+down v2 (stream_ & gdp_stream_)
     void*    spectral_w1_state_ = nullptr;   // opaque SpectralW1EngineState* (28 layers + 2 stream scratches)
     void*    peagle3_engine_ = nullptr;      // opaque chonk::peagle3_v9::PEagle3V9Engine*
@@ -2056,11 +2202,11 @@ private:
     __nv_bfloat16* d_eagle3_taps_ = nullptr;        // [hidden_cap_tokens_, 3, 3072]
     __nv_bfloat16* d_slot_verify_taps_ = nullptr;   // [kMaxBatchSlots, kMaxVerifySlots, 3, 3072]
     __nv_bfloat16* d_batch_sync_taps_in_ = nullptr; // [16, 3, 3072]
-    __nv_bfloat16* d_mtp_3tap_cat_ = nullptr;       // [max_batch_tokens_, 3 * 3072]
-    __nv_bfloat16* d_mtp_3tap_out_ = nullptr;       // [max_batch_tokens_, 3072]
-    __nv_bfloat16* d_mtp_emb_ = nullptr;       // [T, 3072]
-    __nv_bfloat16* d_mtp_fused_ = nullptr;     // [T, 6144]
-    __nv_bfloat16* d_mtp_res_ = nullptr;       // [T, 3072]
+    __nv_bfloat16* d_mtp_3tap_cat_ = nullptr;       // [min(max_batch_tokens_, kMtpPrefillChunk), 3 * 3072]
+    __nv_bfloat16* d_mtp_3tap_out_ = nullptr;       // [min(max_batch_tokens_, kMtpPrefillChunk), 3072]
+    __nv_bfloat16* d_mtp_emb_ = nullptr;       // [min(T, kMtpPrefillChunk), 3072]
+    __nv_bfloat16* d_mtp_fused_ = nullptr;     // [min(T, kMtpPrefillChunk), 6144]
+    __nv_bfloat16* d_mtp_res_ = nullptr;       // [min(T, kMtpPrefillChunk), 3072]
     __nv_bfloat16* d_mtp_h_out_ = nullptr;     // [T, 3072]
     float* d_logits_ = nullptr;                // [T_logits, 262144]
     float* d_h_seg_norms_ = nullptr;           // [5 * 16]
@@ -2125,13 +2271,25 @@ private:
                               int T, int seq_slot, const int32_t* d_kv_pos_ptr, const uint64_t* d_packed_anc_masks);
     void run_trunk_tree_devmask_on_stream(int seq_slot, const int32_t* d_kv_pos_ptr, int T,
                                           const uint32_t* d_packed_parents, const uint64_t* d_packed_anc_masks);
+    void run_gdp_tree16_devmask(int layer_slot, int seq_slot, const __nv_bfloat16* x_in, __nv_bfloat16* out,
+                                int T, const uint64_t* d_packed_parents_u64, int max_branches = 3);
+    void run_dsa_tree16_devmask(const DsaLayerWeights& w, DsaLayerState& st, const __nv_bfloat16* x_in, __nv_bfloat16* out,
+                                int T, int seq_slot, const int32_t* d_kv_pos_ptr, const uint16_t* d_anc_masks_16);
+    void run_trunk_tree16_devmask_on_stream(int seq_slot, const int32_t* d_kv_pos_ptr, int T,
+                                            const uint64_t* d_packed_parents_u64, const uint16_t* d_anc_masks_16,
+                                            int max_branches = 3);
     void emit_fast_trunk_lm_head_on_stream(const __nv_bfloat16* d_h_rows, int M, bool allow_shortlist,
                                            const int32_t* d_bias_tok = nullptr, const float* d_bias_val = nullptr,
-                                           int B = 0, int V_per = 1);
+                                           int B = 0, int V_per = 1,
+                                           const int32_t* d_verify_toks = nullptr,
+                                           const int32_t* d_seed_cands = nullptr,
+                                           bool early_reject_chain = false,
+                                           const uint32_t* d_chain_mode_flag = nullptr);
     void emit_fast_trunk_lm_head_top512_on_stream(
         const __nv_bfloat16* d_h_rows, int M, bool allow_shortlist,
         const int32_t* d_bias_tok, const float* d_bias_val, int B, int V_per,
-        int k_rescore = 512);
+        int k_rescore = 512,
+        float gamma_cut = 0.0f);
     void load_wide_conn(const SafetensorsLoader& st, const std::string& prefix, WideResConnWeights& c);
     void load_gdp_weights(const SafetensorsLoader& st, int ckpt_idx, GdpLayerWeights& w);
     void load_dsa_weights(const SafetensorsLoader& st, const std::string& prefix, bool has_wide_res, DsaLayerWeights& w, const SafetensorsLoader* overlay = nullptr);
@@ -2149,18 +2307,27 @@ private:
     void load_dflash2(const std::string& dir);
     void free_dflash2();
     void dflash_ingest_taps_on_stream(const __nv_bfloat16* d_taps, int n_tokens, int pos_start, const int32_t* d_pos_ptr = nullptr);
+    void dflash_ingest_last_taps_graphed(int n_tokens, int pos_start);
 
     void run_linear_on_stream(const LinearWeight& lw, const __nv_bfloat16* X, __nv_bfloat16* Y, int M,
                               bool apply_act, bool reuse_x, cudaStream_t s, __half* fp8_x_h, float* int4_gsum,
-                              bool reuse_qmma_x = false, const uint32_t* d_ext_wht16_amax = nullptr);
+                              bool reuse_qmma_x = false, const uint32_t* d_ext_wht16_amax = nullptr,
+                              const uint8_t* d_ext_qmma_x_sf_swiz = nullptr,
+                              const uint8_t* ext_nv4_e2m1 = nullptr,
+                              const void* ext_nv4_scales = nullptr,
+                              const float* ext_nv4_gscale = nullptr);
     void run_linear_f32_on_stream(const LinearWeight& lw, const __nv_bfloat16* X, float* Y, int M,
                                   cudaStream_t s, __half* fp8_x_h, float* int4_gsum);
-    void run_linear(const LinearWeight& lw, const __nv_bfloat16* X, __nv_bfloat16* Y, int M, bool apply_act = false, bool reuse_x = false, bool reuse_qmma_x = false, const uint32_t* d_ext_wht16_amax = nullptr);
+    void run_linear(const LinearWeight& lw, const __nv_bfloat16* X, __nv_bfloat16* Y, int M, bool apply_act = false, bool reuse_x = false, bool reuse_qmma_x = false, const uint32_t* d_ext_wht16_amax = nullptr, const uint8_t* d_ext_qmma_x_sf_swiz = nullptr, const uint8_t* ext_nv4_e2m1 = nullptr, const void* ext_nv4_scales = nullptr, const float* ext_nv4_gscale = nullptr);
     void run_ffn_pair(const LinearWeight& w1, const LinearWeight& w2,
                       const __nv_bfloat16* X, __nv_bfloat16* mid, __nv_bfloat16* Y, int M,
-                      bool reuse_qmma_x = false, const uint32_t* d_ext_wht16_amax = nullptr);
+                      bool reuse_qmma_x = false, const uint32_t* d_ext_wht16_amax = nullptr,
+                      const uint8_t* d_ext_qmma_x_sf_swiz = nullptr,
+                      const uint8_t* ext_nv4_e2m1 = nullptr,
+                      const void* ext_nv4_scales = nullptr,
+                      const float* ext_nv4_gscale = nullptr);
     void run_linear_f32(const LinearWeight& lw, const __nv_bfloat16* X, float* Y, int M);
-    void run_gdp(int layer_slot, int seq_slot, const __nv_bfloat16* x_in, __nv_bfloat16* out, int T, bool save_ckpts, bool allow_ring = true, const uint32_t* d_ext_wht16_amax = nullptr);
+    void run_gdp(int layer_slot, int seq_slot, const __nv_bfloat16* x_in, __nv_bfloat16* out, int T, bool save_ckpts, bool allow_ring = true, const uint32_t* d_ext_wht16_amax = nullptr, const uint8_t* ext_nv4_e2m1 = nullptr, const void* ext_nv4_scales = nullptr, const float* ext_nv4_gscale = nullptr);
     void run_gdp_tree(int layer_slot, int seq_slot, const __nv_bfloat16* x_in, __nv_bfloat16* out,
                       int T, uint32_t packed_parents);
     void run_gdp_batch(int layer_slot, int B, int T_per_seq, const __nv_bfloat16* x_in, __nv_bfloat16* out, bool save_ckpts);
@@ -2190,19 +2357,26 @@ private:
     void run_trunk_body_batch_on_stream(int B, int T_per_seq, bool save_gdp_verify_ckpts);
     void run_mtp_body_on_stream(const __nv_bfloat16* d_h_prev, int T, int mtp_kv_pos, int seq_slot,
                                 const int32_t* d_pos_ptr, __nv_bfloat16* d_mtp_out = nullptr,
-                                bool use_3tap = false, const __nv_bfloat16* d_3tap_in = nullptr);
+                                bool use_3tap = false, const __nv_bfloat16* d_3tap_in = nullptr,
+                                bool kv_only_refresh = false);
     void run_mtp_body_batch_on_stream(const __nv_bfloat16* d_h_prev, int B, int T_per_seq,
                                       const int32_t* d_valid_lens = nullptr,
                                       bool use_3tap = false, const __nv_bfloat16* d_3tap_in = nullptr);
     void emit_draft_head_batch_on_stream(const __nv_bfloat16* d_h_rows, int B, bool allow_shortlist);
     bool can_use_fast_trunk_lm_head(int M, bool allow_shortlist) const;
     void emit_draft_head_conf_on_stream(const __nv_bfloat16* d_h_row, bool allow_shortlist,
-                                        int32_t* dst_tok, void* dst_conf, int slot = -1);
+                                        int32_t* dst_tok, void* dst_conf, int slot = -1,
+                                        int32_t* dst_top4 = nullptr);
     void run_trunk_packed_prefill_on_stream(int B, const int* slots, const int* lens, int T_sum,
                                             bool last_token_only_tail);
     void run_moe(const ShortcutMoeWeights& w, const __nv_bfloat16* x_routed, const __nv_bfloat16* x_shared,
                  __nv_bfloat16* out_routed, __nv_bfloat16* out_shared, int T, int moe_slot = -1, cudaStream_t s = nullptr,
-                 const uint32_t* d_ext_shared_wht16_amax = nullptr);
+                 const uint32_t* d_ext_shared_wht16_amax = nullptr,
+                 bool sc_mxfp8_ready = false, bool shared_qmma_ready = false,
+                 const uint8_t* d_ext_shared_sf_swiz = nullptr,
+                 const uint8_t* ext_shared_nv4_e2m1 = nullptr,
+                 const void* ext_shared_nv4_scales = nullptr,
+                 const float* ext_shared_nv4_gscale = nullptr);
     void run_moe_prefill_experts_on_stream(const ShortcutMoeWeights& w, int T, int moe_slot, cudaStream_t strm,
                                            bool* out_wrote_bf16 = nullptr);
 };

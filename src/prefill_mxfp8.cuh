@@ -26,8 +26,10 @@
 #include <cuda_fp8.h>
 #include <cublasLt.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <unordered_map>
 
 namespace chonk {
@@ -114,6 +116,19 @@ __device__ __forceinline__ uint32_t f32x4_to_e4m3x4(float a, float b, float c, f
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(lo) : "f"(a), "f"(b));
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(hi) : "f"(c), "f"(d));
     return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+}
+
+__device__ __forceinline__ float2 e4m3x2_to_f32x2(uint16_t packed) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    uint32_t h2_u32;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2_u32) : "h"(packed));
+    return __half22float2(*reinterpret_cast<const __half2*>(&h2_u32));
+#else
+    __nv_fp8_e4m3 lo, hi;
+    lo.__x = static_cast<uint8_t>(packed & 0xFFu);
+    hi.__x = static_cast<uint8_t>(packed >> 8);
+    return make_float2(static_cast<float>(lo), static_cast<float>(hi));
+#endif
 }
 
 template <int NWARPS>
@@ -597,6 +612,159 @@ inline void launch_layernorm_bf16_to_mxfp8_swiz(
 }
 
 // ============================================================================
+// 5a-v11. Single-Pass Fused MXFP8 (Swizzled) -> LayerNorm -> MXFP8 (Swizzled)
+//         Lets 8x trunk DSA layers skip writing BF16 `d_normed_` completely
+//         (SPARK_V11_PF_DSA_DROP_NORM=1): `idx_wq_b` reads WideResid's already-
+//         emitted `d_qmma_x_e4m3_` + `x_sf_swiz` at arbitrary `src_row_offset`
+//         and writes into disjoint scratch (`d_idx_qin_`) with ZERO aliasing!
+// ============================================================================
+template <int NWARPS>
+__global__ void __launch_bounds__(NWARPS * 32) layernorm_mxfp8_to_mxfp8_swiz_1pass_kernel(
+    const uint8_t* __restrict__ src_x_e4m3,
+    const uint8_t* __restrict__ src_x_sf,
+    const __nv_bfloat16* __restrict__ ln_w,
+    const __nv_bfloat16* __restrict__ ln_b,
+    uint8_t* __restrict__ dst_x_e4m3,
+    uint8_t* __restrict__ dst_x_sf,
+    int M,
+    int M_pad,
+    int src_row_offset,
+    float eps) {
+
+    constexpr int VEC8     = NWARPS * 32;
+    constexpr int D        = VEC8 * 8;
+    constexpr int K_BLOCKS = D >> 5; // exact multiple of 4 since D % 256 == 0
+
+    const int t   = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+
+    if (t >= M) {
+        if (t < M_pad) {
+            reinterpret_cast<uint2*>(dst_x_e4m3 + static_cast<size_t>(t) * D)[tid] = make_uint2(0u, 0u);
+        }
+        if ((tid & 15) == 0) {
+            const size_t off = mxfp8_scale_offset(t, tid >> 2, K_BLOCKS);
+            *reinterpret_cast<uint32_t*>(dst_x_sf + off) = 0u;
+        }
+        return;
+    }
+
+    const int src_row = src_row_offset + t;
+    const uint2 q2 = __ldg(reinterpret_cast<const uint2*>(src_x_e4m3 + static_cast<size_t>(src_row) * D) + tid);
+    const uint8_t src_sf_u8 = __ldg(src_x_sf + mxfp8_scale_offset(src_row, tid >> 2, K_BLOCKS));
+    const float src_sc = __uint_as_float(static_cast<uint32_t>(src_sf_u8) << 23);
+
+    const float2 f0 = detail_mxfp8::e4m3x2_to_f32x2(static_cast<uint16_t>(q2.x & 0xFFFFu));
+    const float2 f1 = detail_mxfp8::e4m3x2_to_f32x2(static_cast<uint16_t>(q2.x >> 16));
+    const float2 f2 = detail_mxfp8::e4m3x2_to_f32x2(static_cast<uint16_t>(q2.y & 0xFFFFu));
+    const float2 f3 = detail_mxfp8::e4m3x2_to_f32x2(static_cast<uint16_t>(q2.y >> 16));
+
+    const float x0 = f0.x * src_sc, x1 = f0.y * src_sc;
+    const float x2 = f1.x * src_sc, x3 = f1.y * src_sc;
+    const float x4 = f2.x * src_sc, x5 = f2.y * src_sc;
+    const float x6 = f3.x * src_sc, x7 = f3.y * src_sc;
+
+    __shared__ float s_red_m[NWARPS];
+    __shared__ float s_red_v[NWARPS];
+    const float inv_D = detail_mxfp8::fast_rcp_f32(static_cast<float>(D));
+    const float sum   = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+    const float mean  = detail_mxfp8::block_sum_f32<NWARPS>(sum, s_red_m) * inv_D;
+
+    const float d0 = x0 - mean, d1 = x1 - mean;
+    const float d2 = x2 - mean, d3 = x3 - mean;
+    const float d4 = x4 - mean, d5 = x5 - mean;
+    const float d6 = x6 - mean, d7 = x7 - mean;
+    const float var_sum = fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, fmaf(d3, d3,
+                          fmaf(d4, d4, fmaf(d5, d5, fmaf(d6, d6, d7 * d7)))))));
+    const float inv_std = rsqrtf(detail_mxfp8::block_sum_f32<NWARPS>(var_sum, s_red_v) * inv_D + eps);
+
+    float w0 = 1.0f, w1 = 1.0f, w2 = 1.0f, w3 = 1.0f;
+    float w4 = 1.0f, w5 = 1.0f, w6 = 1.0f, w7 = 1.0f;
+    if (ln_w) {
+        const uint4 wv = chonk::kernels::ld_nc_u4(reinterpret_cast<const uint4*>(ln_w) + tid);
+        const float2 fw0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
+        const float2 fw1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
+        const float2 fw2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
+        const float2 fw3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
+        w0 = fw0.x; w1 = fw0.y; w2 = fw1.x; w3 = fw1.y;
+        w4 = fw2.x; w5 = fw2.y; w6 = fw3.x; w7 = fw3.y;
+    }
+    float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+    float b4 = 0.0f, b5 = 0.0f, b6 = 0.0f, b7 = 0.0f;
+    if (ln_b) {
+        const uint4 bv = chonk::kernels::ld_nc_u4(reinterpret_cast<const uint4*>(ln_b) + tid);
+        const float2 fb0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bv.x));
+        const float2 fb1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bv.y));
+        const float2 fb2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bv.z));
+        const float2 fb3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bv.w));
+        b0 = fb0.x; b1 = fb0.y; b2 = fb1.x; b3 = fb1.y;
+        b4 = fb2.x; b5 = fb2.y; b6 = fb3.x; b7 = fb3.y;
+    }
+
+    const float2 y0 = __bfloat1622float2(__float22bfloat162_rn(make_float2(fmaf(d0 * inv_std, w0, b0), fmaf(d1 * inv_std, w1, b1))));
+    const float2 y1 = __bfloat1622float2(__float22bfloat162_rn(make_float2(fmaf(d2 * inv_std, w2, b2), fmaf(d3 * inv_std, w3, b3))));
+    const float2 y2 = __bfloat1622float2(__float22bfloat162_rn(make_float2(fmaf(d4 * inv_std, w4, b4), fmaf(d5 * inv_std, w5, b5))));
+    const float2 y3 = __bfloat1622float2(__float22bfloat162_rn(make_float2(fmaf(d6 * inv_std, w6, b6), fmaf(d7 * inv_std, w7, b7))));
+
+    float amax = fmaxf(fmaxf(fmaxf(fabsf(y0.x), fabsf(y0.y)), fmaxf(fabsf(y1.x), fabsf(y1.y))),
+                       fmaxf(fmaxf(fabsf(y2.x), fabsf(y2.y)), fmaxf(fabsf(y3.x), fabsf(y3.y))));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+
+    uint8_t sf  = 0u;
+    float inv_s = 0.0f;
+    if (amax > 0.0f) {
+        sf = detail_mxfp8::amax_to_ue8m0_div448(amax, inv_s);
+    }
+
+    reinterpret_cast<uint2*>(dst_x_e4m3 + static_cast<size_t>(t) * D)[tid] = make_uint2(
+        detail_mxfp8::f32x4_to_e4m3x4(y0.x * inv_s, y0.y * inv_s, y1.x * inv_s, y1.y * inv_s),
+        detail_mxfp8::f32x4_to_e4m3x4(y2.x * inv_s, y2.y * inv_s, y3.x * inv_s, y3.y * inv_s));
+
+    const uint32_t sf_u = static_cast<uint32_t>(sf);
+    const uint32_t sf01 = sf_u | (__shfl_xor_sync(0xFFFFFFFFu, sf_u, 4) << 8);
+    const uint32_t sf03 = sf01 | (__shfl_xor_sync(0xFFFFFFFFu, sf01, 8) << 16);
+    if ((tid & 15) == 0) {
+        const size_t off = mxfp8_scale_offset(t, tid >> 2, K_BLOCKS);
+        *reinterpret_cast<uint32_t*>(dst_x_sf + off) = sf03;
+    }
+}
+
+inline bool launch_layernorm_mxfp8_to_mxfp8_swiz(
+    const uint8_t* src_x_e4m3,
+    const uint8_t* src_x_sf,
+    const __nv_bfloat16* ln_w,
+    const __nv_bfloat16* ln_b,
+    uint8_t* dst_x_e4m3,
+    uint8_t* dst_x_sf,
+    int M,
+    int M_pad,
+    int K,
+    int src_row_offset,
+    float eps,
+    cudaStream_t stream) {
+    if (M <= 0 || K <= 0 || !src_x_e4m3 || !src_x_sf || !dst_x_e4m3 || !dst_x_sf) return false;
+    const int eff_pad    = (M_pad >= M) ? M_pad : M;
+    const int rows_alloc = static_cast<int>(mxfp8_pad128(eff_pad));
+    if (K == 3072) {
+        layernorm_mxfp8_to_mxfp8_swiz_1pass_kernel<12><<<rows_alloc, 384, 0, stream>>>(
+            src_x_e4m3, src_x_sf, ln_w, ln_b, dst_x_e4m3, dst_x_sf, M, eff_pad, src_row_offset, eps);
+        return true;
+    }
+    if (K == 2048) {
+        layernorm_mxfp8_to_mxfp8_swiz_1pass_kernel<8><<<rows_alloc, 256, 0, stream>>>(
+            src_x_e4m3, src_x_sf, ln_w, ln_b, dst_x_e4m3, dst_x_sf, M, eff_pad, src_row_offset, eps);
+        return true;
+    }
+    if (K == 4096) {
+        layernorm_mxfp8_to_mxfp8_swiz_1pass_kernel<16><<<rows_alloc, 512, 0, stream>>>(
+            src_x_e4m3, src_x_sf, ln_w, ln_b, dst_x_e4m3, dst_x_sf, M, eff_pad, src_row_offset, eps);
+        return true;
+    }
+    return false;
+}
+
+// ============================================================================
 // 5b. Single-Pass Fused RMSNorm -> MXFP8 (E4M3 + 128x4 Swizzled UE8M0)
 //     y = (x / sqrt(mean(x^2) + eps)) * norm_w  (BF16-rounded -> 0.0000 NLL drift)
 //     - Fast 1-pass path (`D = NWARPS * 256`):
@@ -827,6 +995,17 @@ inline void launch_rmsnorm_bf16_to_mxfp8_swiz(
 //                        CUBLAS_COMPUTE_32F, VEC32_UE8M0 block-32 scales,
 //                        CUBLASLT_POINTER_MODE_HOST alpha = 1.0f, beta = 0.0f)
 // ============================================================================
+// Opt-in MXFP8 prefill M-chunking (rows per GEMM chunk; aligned down to 16; 0 = disabled).
+static inline int mxfp8_chunk_m() {
+    static const int chunk = []() {
+        const char* e = std::getenv("SPARK_MX_CHUNK_M");
+        if (!e || e[0] == '\0') return 0;
+        const int v = std::atoi(e);
+        return (v >= 16) ? (v & ~15) : 0;
+    }();
+    return chunk;
+}
+
 class CublasLtMxfp8Context {
 public:
     CublasLtMxfp8Context() = default;
@@ -952,10 +1131,14 @@ public:
             { 3072,   768}, // MoE latent up
             { 4608,  3072}, // DSA fused QKV / wq_b
             {  512,  3072}, // DSA / indexer / latent
+            {  128,  3072}, // V11 DSA idx_wk MXFP8 reuse_x
+            {   16,  3072}, // V11 DSA idx_weights_proj (4->16 padded) MXFP8 reuse_x
             {12288,  3072}, // Dense w1
             { 3072, 12288}, // Dense w2
         };
-        static constexpr int kMBuckets[] = {4096, 2048, 8192, 16384, 32768, 1024, 512, 256, 128};
+        // V11 Boost-Locked Order: tune Large-M (8192/16384/32768/4096) shapes FIRST while GB10
+        // is at settled peak boost clock before smaller buckets (1024..64) can let P-state droop!
+        static constexpr int kMBuckets[] = {8192, 16384, 32768, 4096, 2048, 1024, 512, 256, 128};
 
         // Determine maximum needed scratch sizes if any caller pointer is null
         const int eff_max_m = (max_prewarm_M < max_M_) ? max_prewarm_M : max_M_;
@@ -981,21 +1164,47 @@ public:
         uint8_t* x_ptr = scratch_x;
         size_t   x_cap = scratch_x_bytes;
         if (!x_ptr) {
-            if (cudaMalloc(&tmp_x, need_x) != cudaSuccess) return;
-            x_ptr = tmp_x;
-            x_cap = need_x;
-            cudaMemsetAsync(tmp_x, 0x38, need_x, stream); // E4M3 +1.0
+            const size_t x_fallbacks[] = {
+                need_x,
+                32768ULL * 4096ULL,
+                8192ULL  * 12288ULL,
+                4096ULL  * 12288ULL,
+            };
+            for (size_t try_x : x_fallbacks) {
+                if (try_x > need_x) try_x = need_x;
+                if (try_x == 0) continue;
+                if (cudaMalloc(&tmp_x, try_x) == cudaSuccess) {
+                    x_ptr = tmp_x;
+                    x_cap = try_x;
+                    cudaMemsetAsync(tmp_x, 0x38, try_x, stream); // E4M3 +1.0
+                    break;
+                }
+            }
+            if (!x_ptr) return;
         }
 
         __nv_bfloat16* y_ptr = scratch_y;
         size_t         y_cap = scratch_y_elems;
         if (!y_ptr) {
-            if (cudaMalloc(&tmp_y, need_y * sizeof(__nv_bfloat16)) != cudaSuccess) {
+            const size_t y_fallbacks[] = {
+                need_y,
+                32768ULL * 4608ULL,
+                8192ULL  * 12288ULL,
+                4096ULL  * 12288ULL,
+            };
+            for (size_t try_y : y_fallbacks) {
+                if (try_y > need_y) try_y = need_y;
+                if (try_y == 0) continue;
+                if (cudaMalloc(&tmp_y, try_y * sizeof(__nv_bfloat16)) == cudaSuccess) {
+                    y_ptr = tmp_y;
+                    y_cap = try_y;
+                    break;
+                }
+            }
+            if (!y_ptr) {
                 if (tmp_x) cudaFree(tmp_x);
                 return;
             }
-            y_ptr = tmp_y;
-            y_cap = need_y;
         }
 
         const uint8_t* w_ptr = scratch_w;
@@ -1035,12 +1244,43 @@ public:
                     w_ptr, x_ptr, y_ptr, stream);
             }
         }
-        // Prewarm M=64 only for the two tiled-tail BF16-out shapes reachable at sub_M <= 64:
-        //   - {3072, 4096}: Shared w2 tile_4k=4096 tail (M > 4096, M % 4096 <= 64)
-        //   - { 768, 3072}: MoE down_proj kRouterTile=2048 tail (T >= 2048, T % 2048 <= 64)
+        // V11 Zero-Cold-Start: Prewarm exact DSA sparse-tail shapes (`T_sparse = T - 2048` when kv_pos == 0)
+        // for T = 8192 (6144), T = 16384 (14336), and T = 32768 (30720) so Trial 1 hits plan_cache_ directly
+        // even if cublasLtMatmulAlgoCheck rejects the power-of-2 bucket algo on non-power-of-2 M!
+        static constexpr struct { int M, N, K; } kDsaSparseTailShapes[] = {
+            { 6144, 512, 3072}, // DSA idx_wq_b at T=8192, kv_pos=0
+            { 6144,  16, 3072}, // DSA idx_w    at T=8192, kv_pos=0
+            {14336, 512, 3072}, // DSA idx_wq_b at T=16384, kv_pos=0
+            {14336,  16, 3072}, // DSA idx_w    at T=16384, kv_pos=0
+            {30720, 512, 3072}, // DSA idx_wq_b at T=32768, kv_pos=0
+            {30720,  16, 3072}, // DSA idx_w    at T=32768, kv_pos=0
+        };
+        for (const auto& s : kDsaSparseTailShapes) {
+            if (s.M > eff_max_m || !can_run(s.M, s.N, s.K)) continue;
+            const size_t xb = static_cast<size_t>(s.M) * static_cast<size_t>(s.K);
+            const size_t ye = static_cast<size_t>(s.M) * static_cast<size_t>(s.N);
+            const size_t wb = static_cast<size_t>(s.N) * static_cast<size_t>(s.K);
+            if (x_cap > 0 && xb > x_cap) continue;
+            if (y_cap > 0 && ye > y_cap) continue;
+            if (w_cap > 0 && wb > w_cap) continue;
+            (void)get_or_create_plan(
+                s.M, s.N, s.K, s.N,
+                d_w_sf_swiz_, d_x_sf_swiz_,
+                w_ptr, x_ptr, y_ptr, stream);
+        }
+        // Prewarm M=64 for ALL tiled-tail BF16-out shapes reachable at sub_M <= 64 (non-power-of-2 / chat-template prompts!):
         static constexpr struct { int N, K; } kTail64NK[] = {
-            {3072, 4096},
-            { 768, 3072},
+            { 3072,  4096}, // Shared w2 / DSA wo 4K tile tail
+            { 4096,  3072}, // Shared w1 tile_4k_reuse tail
+            {  768,  3072}, // MoE down_proj router tile tail
+            { 3072,   768}, // MoE up_proj L2 tile tail
+            {  512,  3072}, // DSA idx_wq_b sparse tail
+            {  128,  3072}, // DSA idx_wk tail
+            {   16,  3072}, // DSA idx_w sparse tail
+            { 3072,  1536}, // GDP wo tail
+            { 4608,  3072}, // DSA fused QKV / wq_b tail
+            {12288,  3072}, // Dense w1 tail
+            { 3072, 12288}, // Dense w2 tail
         };
         if (64 <= eff_max_m) {
             for (const auto& nk : kTail64NK) {
@@ -1057,8 +1297,8 @@ public:
                     w_ptr, x_ptr, y_ptr, stream);
             }
         }
-        // V10.7: Also prewarm FP32-output MoE router plans (N=512, K=3072, kRouterTile=2048 + sub-2048 tails)
-        static constexpr int kRouterF32MBuckets[] = {2048, 1024, 512, 256, 128, 64};
+        // V10.7/V11: Also prewarm FP32-output MoE router plans (N=512, K=3072, kRouterTile=8192/4096/2048 + tails)
+        static constexpr int kRouterF32MBuckets[] = {8192, 4096, 2048, 1024, 512, 256, 128, 64};
         for (int rmb : kRouterF32MBuckets) {
             if (rmb > eff_max_m || !can_run(rmb, 512, 3072)) continue;
             const size_t r_xb = static_cast<size_t>(rmb) * 3072ULL;
@@ -1110,6 +1350,26 @@ public:
         const uint8_t* w_sf_preswiz = nullptr) {
 
         if (M <= 0 || !W_fp8 || (!W_sf_row && !w_sf_preswiz) || !Y_bf16) return CUBLAS_STATUS_INVALID_VALUE;
+        const int chunk_m = mxfp8_chunk_m();
+        if (!reuse_x && chunk_m > 0 && M > chunk_m) {
+            if (!X_bf16) return CUBLAS_STATUS_INVALID_VALUE;
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                if (!can_run(sub_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+            }
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                cublasStatus_t st = gemm_mxfp8_to_bf16(
+                    W_fp8, W_sf_row,
+                    X_bf16 + static_cast<size_t>(off) * K, d_x_e4m3_buf,
+                    Y_bf16 + static_cast<size_t>(off) * N,
+                    sub_M, sub_pad, N, K, stream, false, nullptr, w_sf_preswiz);
+                if (st != CUBLAS_STATUS_SUCCESS) return st;
+            }
+            return CUBLAS_STATUS_SUCCESS;
+        }
         const int eff_pad = (M_pad >= M) ? M_pad : ((M + 15) & ~15);
         if (!can_run(eff_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
 
@@ -1157,6 +1417,25 @@ public:
         const uint8_t* w_sf_preswiz = nullptr) {
 
         if (M <= 0 || !W_fp8 || (!W_sf_row && !w_sf_preswiz) || !X_bf16 || !Y_bf16) return CUBLAS_STATUS_INVALID_VALUE;
+        const int chunk_m = mxfp8_chunk_m();
+        if (chunk_m > 0 && M > chunk_m) {
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                if (!can_run(sub_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+            }
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                cublasStatus_t st = gemm_mxfp8_after_clamped_relu2_to_bf16(
+                    W_fp8, W_sf_row,
+                    X_bf16 + static_cast<size_t>(off) * K, d_x_e4m3_buf,
+                    Y_bf16 + static_cast<size_t>(off) * N,
+                    sub_M, sub_pad, N, K, clamp_scale, stream, w_sf_preswiz);
+                if (st != CUBLAS_STATUS_SUCCESS) return st;
+            }
+            return CUBLAS_STATUS_SUCCESS;
+        }
         const int eff_pad = (M_pad >= M) ? M_pad : ((M + 15) & ~15);
         if (!can_run(eff_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
         if (!ensure_x_sf_cap(eff_pad, K)) {
@@ -1198,6 +1477,25 @@ public:
         const uint8_t* w_sf_preswiz = nullptr) {
 
         if (M <= 0 || !W_fp8 || (!W_sf_row && !w_sf_preswiz) || !X_bf16 || !Y_bf16) return CUBLAS_STATUS_INVALID_VALUE;
+        const int chunk_m = mxfp8_chunk_m();
+        if (chunk_m > 0 && M > chunk_m) {
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                if (!can_run(sub_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+            }
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                cublasStatus_t st = gemm_mxfp8_after_layernorm_to_bf16(
+                    W_fp8, W_sf_row,
+                    X_bf16 + static_cast<size_t>(off) * K, ln_w, ln_b, eps,
+                    d_x_e4m3_buf, Y_bf16 + static_cast<size_t>(off) * N,
+                    sub_M, sub_pad, N, K, stream, w_sf_preswiz);
+                if (st != CUBLAS_STATUS_SUCCESS) return st;
+            }
+            return CUBLAS_STATUS_SUCCESS;
+        }
         const int eff_pad = (M_pad >= M) ? M_pad : ((M + 15) & ~15);
         if (!can_run(eff_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
         if (!ensure_x_sf_cap(eff_pad, K)) {
@@ -1222,6 +1520,47 @@ public:
             W_fp8, w_sf_ptr, x_e4m3, d_x_sf_swiz_, Y_bf16, eff_pad, N, K, N, stream);
     }
 
+    // V11 Fused MXFP8-in -> LayerNorm -> MXFP8-out + Native cublasLtMatmul (disjoint dst_e4m3/dst_sf -> 0 aliasing!)
+    cublasStatus_t gemm_mxfp8_after_layernorm_mxfp8_to_bf16(
+        const uint8_t* W_fp8,
+        const uint8_t* W_sf_row,
+        const uint8_t* src_x_e4m3,
+        const uint8_t* src_x_sf,
+        int src_row_offset,
+        const __nv_bfloat16* ln_w,
+        const __nv_bfloat16* ln_b,
+        float eps,
+        uint8_t* dst_x_e4m3,
+        uint8_t* dst_x_sf,
+        __nv_bfloat16* Y_bf16,
+        int M,
+        int M_pad,
+        int N,
+        int K,
+        cudaStream_t stream,
+        const uint8_t* w_sf_preswiz = nullptr) {
+
+        if (M <= 0 || !W_fp8 || (!W_sf_row && !w_sf_preswiz) || !src_x_e4m3 || !src_x_sf ||
+            !dst_x_e4m3 || !dst_x_sf || !Y_bf16) {
+            return CUBLAS_STATUS_INVALID_VALUE;
+        }
+        const int eff_pad = (M_pad >= M) ? M_pad : ((M + 15) & ~15);
+        if (!can_run(eff_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+        if (!launch_layernorm_mxfp8_to_mxfp8_swiz(
+                src_x_e4m3, src_x_sf, ln_w, ln_b, dst_x_e4m3, dst_x_sf,
+                M, eff_pad, K, src_row_offset, eps, stream)) {
+            return CUBLAS_STATUS_NOT_SUPPORTED;
+        }
+        const uint8_t* w_sf_ptr = w_sf_preswiz;
+        if (!w_sf_ptr) {
+            if (!ensure_w_sf_cap(N, K)) return CUBLAS_STATUS_ALLOC_FAILED;
+            launch_swizzle_mxfp8_wsf(W_sf_row, d_w_sf_swiz_, N, K, stream);
+            w_sf_ptr = d_w_sf_swiz_;
+        }
+        return run_single_matmul(
+            W_fp8, w_sf_ptr, dst_x_e4m3, dst_x_sf, Y_bf16, eff_pad, N, K, N, stream);
+    }
+
     // 1-Pass Fused RMSNorm -> 128x4 Swizzled MXFP8 + Native CUDA 13 cublasLtMatmul!
     // Eliminates 28 x (write + read) of `d_lat_normed_` BF16 on MoE `up_proj` (K=768).
     cublasStatus_t gemm_mxfp8_after_rmsnorm_to_bf16(
@@ -1240,6 +1579,25 @@ public:
         const uint8_t* w_sf_preswiz = nullptr) {
 
         if (M <= 0 || !W_fp8 || (!W_sf_row && !w_sf_preswiz) || !X_bf16 || !Y_bf16) return CUBLAS_STATUS_INVALID_VALUE;
+        const int chunk_m = mxfp8_chunk_m();
+        if (chunk_m > 0 && M > chunk_m) {
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                if (!can_run(sub_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+            }
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                cublasStatus_t st = gemm_mxfp8_after_rmsnorm_to_bf16(
+                    W_fp8, W_sf_row,
+                    X_bf16 + static_cast<size_t>(off) * K, norm_w, eps,
+                    d_x_e4m3_buf, Y_bf16 + static_cast<size_t>(off) * N,
+                    sub_M, sub_pad, N, K, stream, w_sf_preswiz);
+                if (st != CUBLAS_STATUS_SUCCESS) return st;
+            }
+            return CUBLAS_STATUS_SUCCESS;
+        }
         const int eff_pad = (M_pad >= M) ? M_pad : ((M + 15) & ~15);
         if (!can_run(eff_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
         if (!ensure_x_sf_cap(eff_pad, K)) {
@@ -1299,6 +1657,26 @@ public:
         const uint8_t* w_sf_preswiz = nullptr) {
 
         if (M <= 0 || !W_fp8 || (!W_sf_row && !w_sf_preswiz) || !Y_f32) return CUBLAS_STATUS_INVALID_VALUE;
+        const int chunk_m = mxfp8_chunk_m();
+        if (!reuse_x && chunk_m > 0 && M > chunk_m) {
+            if (!X_bf16) return CUBLAS_STATUS_INVALID_VALUE;
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                if (!can_run(sub_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+            }
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                cublasStatus_t st = gemm_mxfp8_to_f32(
+                    W_fp8, W_sf_row,
+                    X_bf16 + static_cast<size_t>(off) * K, d_x_e4m3_buf,
+                    Y_f32 + static_cast<size_t>(off) * N,
+                    sub_M, sub_pad, N, K, stream, false, nullptr, w_sf_preswiz);
+                if (st != CUBLAS_STATUS_SUCCESS) return st;
+            }
+            return CUBLAS_STATUS_SUCCESS;
+        }
         const int eff_pad = (M_pad >= M) ? M_pad : ((M + 15) & ~15);
         if (!can_run(eff_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
 
@@ -1332,14 +1710,16 @@ public:
 
 private:
     static int m_bucket(int M) {
-        if (M <= 64)   return 64;
-        if (M <= 128)  return 128;
-        if (M <= 256)  return 256;
-        if (M <= 512)  return 512;
-        if (M <= 1024) return 1024;
-        if (M <= 2048) return 2048;
-        if (M <= 4096) return 4096;
-        if (M <= 8192) return 8192;
+        if (M <= 64)    return 64;
+        if (M <= 128)   return 128;
+        if (M <= 256)   return 256;
+        if (M <= 512)   return 512;
+        if (M <= 1024)  return 1024;
+        if (M <= 2048)  return 2048;
+        if (M <= 4096)  return 4096;
+        if (M <= 8192)  return 8192;
+        if (M <= 16384) return 16384;
+        if (M <= 32768) return 32768;
         return ((M + 4095) / 4096) * 4096;
     }
 
@@ -1490,20 +1870,32 @@ private:
     }
 
     bool try_adopt_bucket_algo(CachedPlan& plan, const ShapeKey& bkey) {
-        auto bit = algo_cache_.find(bkey);
-        if (bit == algo_cache_.end() || !bit->second.valid) return false;
-        cublasLtMatmulHeuristicResult_t chk{};
-        cublasStatus_t cs = cublasLtMatmulAlgoCheck(
-            handle_, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
-            &bit->second.algo, &chk);
-        if (cs == CUBLAS_STATUS_SUCCESS &&
-            chk.state == CUBLAS_STATUS_SUCCESS &&
-            chk.workspaceSize <= workspace_bytes_) {
-            plan.algo              = bit->second.algo;
-            plan.valid             = true;
-            plan.tuned             = true;
-            plan.from_bucket_cache = true;
-            return true;
+        const int try_ms[4] = {bkey.M, bkey.M / 2, 4096, 2048};
+        for (int i = 0; i < 4; ++i) {
+            const int cand_m = try_ms[i];
+            if (cand_m <= 0) continue;
+            bool dup = false;
+            for (int j = 0; j < i; ++j) {
+                if (try_ms[j] == cand_m) { dup = true; break; }
+            }
+            if (dup) continue;
+            ShapeKey ck = bkey;
+            ck.M = cand_m;
+            auto bit = algo_cache_.find(ck);
+            if (bit == algo_cache_.end() || !bit->second.valid) continue;
+            cublasLtMatmulHeuristicResult_t chk{};
+            cublasStatus_t cs = cublasLtMatmulAlgoCheck(
+                handle_, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
+                &bit->second.algo, &chk);
+            if (cs == CUBLAS_STATUS_SUCCESS &&
+                chk.state == CUBLAS_STATUS_SUCCESS &&
+                chk.workspaceSize <= workspace_bytes_) {
+                plan.algo              = bit->second.algo;
+                plan.valid             = true;
+                plan.tuned             = true;
+                plan.from_bucket_cache = true;
+                return true;
+            }
         }
         return false;
     }
@@ -1723,6 +2115,23 @@ private:
                 if (heurs[i].state == CUBLAS_STATUS_SUCCESS &&
                     heurs[i].workspaceSize <= workspace_bytes_) {
                     warm_gpu_clocks_to_boost(plan, heurs[i].algo, W_fp8, X_e4m3, Y_out, ev, stream);
+                    break;
+                }
+            }
+        } else {
+            // Short 4-launch boost keep-alive before screening candidate 0 so clocks never sag between shapes
+            for (int i = 0; i < limit; ++i) {
+                if (heurs[i].state == CUBLAS_STATUS_SUCCESS &&
+                    heurs[i].workspaceSize <= workspace_bytes_) {
+                    for (int w = 0; w < 4; ++w) {
+                        if (cublasLtMatmul(
+                                handle_, plan.op_desc, &alpha_,
+                                W_fp8, plan.a_desc, X_e4m3, plan.b_desc, &beta_,
+                                Y_out, plan.c_desc, Y_out, plan.c_desc,
+                                &heurs[i].algo, d_workspace_, workspace_bytes_, stream) != CUBLAS_STATUS_SUCCESS) {
+                            break;
+                        }
+                    }
                     break;
                 }
             }

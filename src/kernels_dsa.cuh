@@ -457,11 +457,11 @@ __device__ __forceinline__ void dsa_select_topk_impl(
                 run += v;
             }
         }
+        const uint32_t rem_u = static_cast<uint32_t>(remaining);
         __syncthreads();
 
         const uint32_t my_end = warp_sums[warp] + w_incl;
         const uint32_t my_beg = my_end - local_sum;
-        const uint32_t rem_u = static_cast<uint32_t>(remaining);
         if (my_beg < rem_u && rem_u <= my_end) {
             uint32_t rem_cur = rem_u - my_beg;
             int chosen = b_hi;
@@ -983,11 +983,11 @@ __device__ __forceinline__ bool select_topk_pairs_desc(
                 run += v;
             }
         }
+        const uint32_t rem_u = static_cast<uint32_t>(sh_remaining);
         __syncthreads();
 
         const uint32_t my_end = warp_sums[warp] + w_incl;
         const uint32_t my_beg = my_end - local_sum;
-        const uint32_t rem_u = static_cast<uint32_t>(sh_remaining);
         if (my_beg < rem_u && rem_u <= my_end) {
             uint32_t rem_cur = rem_u - my_beg;
             int chosen = b_hi;
@@ -1093,6 +1093,7 @@ __device__ __forceinline__ bool select_topk_pairs_desc(
     //    Finds the `needed`-th smallest idx among key == thresh by descending radix on ~idx.
     uint32_t thresh_idx = 0xFFFFFFFFu;
     if (has_ties) {
+        __syncthreads();
         if (tid == 0) { sh_prefix = 0u; sh_chosen_c = 0u; sh_remaining = needed; }
         for (int i = tid; i < 2048; i += 256) hist_and_sel[i] = 0u;
         __syncthreads();
@@ -1502,6 +1503,7 @@ __global__ void __launch_bounds__(256, 4) dsa_indexer_select_topk_fast_kernel(
             }
             const uint32_t my_beg = w_incl - local_sum;
             const uint32_t rem_u = static_cast<uint32_t>(sh_rem);
+            __syncwarp();
             if (my_beg < rem_u && rem_u <= w_incl) {
                 uint32_t rem_cur = rem_u - my_beg;
                 int chosen = b_hi;
@@ -2331,6 +2333,7 @@ __global__ void __launch_bounds__(256, 4) dsa_indexer_select_compact_kernel(
             }
             const uint32_t my_beg = w_incl - local_sum;
             const uint32_t rem_u = static_cast<uint32_t>(sh_rem);
+            __syncwarp();
             if (my_beg < rem_u && rem_u <= w_incl) {
                 uint32_t rem_cur = rem_u - my_beg;
                 int chosen = b_hi;
@@ -3992,6 +3995,254 @@ inline cudaError_t launch_dsa_tree_mqa_devmask(
         scores_scratch, topk_indices, topk_lens,
         Q_in, kv_fp8, K_bf16, V_bf16, O_out,
         d_pos_start, d_packed_anc_masks, score_stride, topk, T, page_table, stream);
+}
+
+// ============================================================================
+// V11 16-Node Tree-Mask DSA Overloads (`uint16_t d_anc_masks_16[16]`, T <= 16)
+//   Leaves existing T <= 8 `uint64_t*` EAGLE-3 tree paths 100% untouched & zero-overhead!
+//   When `d_anc_masks_16 == nullptr` or `d_anc_masks_16[t] == 0u`, falls back to exact causal chain.
+// ============================================================================
+__device__ __forceinline__ uint32_t dsa_load_tree_mask16_t(
+    const uint16_t* d_anc_masks_16, int t) {
+    const uint32_t causal = (1u << (t + 1)) - 1u;
+    if (d_anc_masks_16 == nullptr) {
+        return causal;
+    }
+    uint16_t raw = 0u;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    asm volatile("ld.global.ca.u16 %0, [%1];" : "=h"(raw) : "l"(d_anc_masks_16 + t));
+#else
+    raw = d_anc_masks_16[t];
+#endif
+    const uint32_t m = static_cast<uint32_t>(raw) & causal;
+    return (m != 0u) ? m : causal;
+}
+
+__global__ void __launch_bounds__(128, 4) dsa_indexer_score_tree16_dpos_devmask_kernel(
+    const uint8_t* __restrict__ q_fp8,
+    const float* __restrict__ w_tilde,
+    const uint8_t* __restrict__ k_cache_fp8,
+    const float* __restrict__ k_cache_scale,
+    float* __restrict__ scores_out,
+    const int32_t* __restrict__ d_pos_start,
+    int score_stride,
+    int topk,
+    int T,
+    const uint16_t* __restrict__ d_anc_masks_16,
+    const int32_t* __restrict__ page_table = nullptr) {
+
+    const int t = blockIdx.y;
+    if (t >= T) return;
+    const int pos_start = *d_pos_start;
+    const uint32_t mask_t = dsa_load_tree_mask16_t(d_anc_masks_16, t);
+    if (pos_start + __popc(mask_t) <= topk) return;
+
+    const int pos_t = pos_start + t;
+    dsa_indexer_score_gridstride_impl<true>(
+        q_fp8 + static_cast<size_t>(t) * 512,
+        w_tilde + t * 4,
+        k_cache_fp8, k_cache_scale,
+        scores_out + static_cast<size_t>(t) * score_stride,
+        pos_start, pos_t, t, mask_t, page_table);
+}
+
+__global__ void dsa_indexer_select_topk_tree16_dpos_devmask_kernel(
+    const float* __restrict__ scores,
+    int32_t* __restrict__ topk_out,
+    int32_t* __restrict__ topk_len,
+    const int32_t* __restrict__ d_pos_start,
+    int score_stride,
+    int topk,
+    int T,
+    const uint16_t* __restrict__ d_anc_masks_16) {
+
+    const int pos_start = *d_pos_start;
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (t >= T) return;
+
+    const uint32_t mask_t = dsa_load_tree_mask16_t(d_anc_masks_16, t);
+    const int valid_cnt = pos_start + __popc(mask_t);
+    const int seq_len = pos_start + t + 1;
+    int32_t* out_row = topk_out + static_cast<size_t>(t) * topk;
+
+    if (valid_cnt <= topk) {
+        for (int i = tid; i < pos_start; i += blockDim.x) out_row[i] = i;
+        if (tid == 0) {
+            int w = pos_start;
+            uint32_t m = mask_t;
+            while (m != 0u) {
+                int bit = __ffs(static_cast<int>(m)) - 1;
+                m &= (m - 1u);
+                out_row[w++] = pos_start + bit;
+            }
+            topk_len[t] = valid_cnt;
+        }
+        return;
+    }
+
+    __shared__ alignas(16) uint32_t s_keys[8192];
+    __shared__ uint32_t hist[2048];
+    __shared__ uint32_t warp_sums[8];
+    __shared__ int warp_cnt[2][8];
+    __shared__ uint32_t prefix_val;
+    __shared__ uint32_t p0_count;
+    __shared__ uint32_t cand_cnt;
+    __shared__ int remaining;
+
+    dsa_select_topk_impl<true>(
+        scores + static_cast<size_t>(t) * score_stride, out_row,
+        seq_len, topk, pos_start, mask_t,
+        s_keys, hist, warp_sums, warp_cnt, prefix_val, p0_count, cand_cnt, remaining);
+    if (tid == 0) topk_len[t] = topk;
+}
+
+template <bool FP8_KV = true>
+inline cudaError_t launch_dsa_tree16_mqa_devmask(
+    const uint8_t*       q_idx_fp8,
+    const float*         w_tilde,
+    const uint8_t*       idx_k_cache_fp8,
+    const float*         idx_k_cache_scale,
+    float*               scores_scratch,
+    int32_t*             topk_indices,
+    int32_t*             topk_lens,
+    const __nv_bfloat16* Q_in,
+    const Fp8KvRow528*   kv_fp8,
+    const __nv_bfloat16* K_bf16,
+    const __nv_bfloat16* V_bf16,
+    __nv_bfloat16*       O_out,
+    const int32_t*       d_pos_start,
+    const uint16_t*      d_anc_masks_16,
+    int                  score_stride,
+    int                  topk,
+    int                  T,
+    const int32_t*       page_table = nullptr,
+    cudaStream_t         stream = nullptr) {
+
+    if (T <= 0) return cudaSuccess;
+    dsa_indexer_score_tree16_dpos_devmask_kernel<<<dim3(128u, static_cast<uint32_t>(T)), 128u, 0, stream>>>(
+        q_idx_fp8, w_tilde, idx_k_cache_fp8, idx_k_cache_scale,
+        scores_scratch, d_pos_start, score_stride, topk, T, d_anc_masks_16, page_table);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+
+    dsa_indexer_select_topk_tree16_dpos_devmask_kernel<<<static_cast<uint32_t>(T), 256u, 0, stream>>>(
+        scores_scratch, topk_indices, topk_lens, d_pos_start, score_stride, topk, T, d_anc_masks_16);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+
+    if (Q_in != nullptr && O_out != nullptr) {
+        dsa_sparse_mqa_kernel<FP8_KV><<<static_cast<uint32_t>(T), 512u, 0, stream>>>(
+            Q_in, kv_fp8, K_bf16, V_bf16, topk_indices, topk_lens, O_out, topk, T, page_table);
+        err = cudaGetLastError();
+    }
+    return err;
+}
+
+inline cudaError_t launch_dsa_tree16_mqa_devmask(
+    bool                 fp8_kv,
+    const uint8_t*       q_idx_fp8,
+    const float*         w_tilde,
+    const uint8_t*       idx_k_cache_fp8,
+    const float*         idx_k_cache_scale,
+    float*               scores_scratch,
+    int32_t*             topk_indices,
+    int32_t*             topk_lens,
+    const __nv_bfloat16* Q_in,
+    const Fp8KvRow528*   kv_fp8,
+    const __nv_bfloat16* K_bf16,
+    const __nv_bfloat16* V_bf16,
+    __nv_bfloat16*       O_out,
+    const int32_t*       d_pos_start,
+    const uint16_t*      d_anc_masks_16,
+    int                  score_stride,
+    int                  topk,
+    int                  T,
+    const int32_t*       page_table = nullptr,
+    cudaStream_t         stream = nullptr) {
+    if (fp8_kv) {
+        return launch_dsa_tree16_mqa_devmask<true>(
+            q_idx_fp8, w_tilde, idx_k_cache_fp8, idx_k_cache_scale,
+            scores_scratch, topk_indices, topk_lens,
+            Q_in, kv_fp8, K_bf16, V_bf16, O_out,
+            d_pos_start, d_anc_masks_16, score_stride, topk, T, page_table, stream);
+    }
+    return launch_dsa_tree16_mqa_devmask<false>(
+        q_idx_fp8, w_tilde, idx_k_cache_fp8, idx_k_cache_scale,
+        scores_scratch, topk_indices, topk_lens,
+        Q_in, kv_fp8, K_bf16, V_bf16, O_out,
+        d_pos_start, d_anc_masks_16, score_stride, topk, T, page_table, stream);
+}
+
+// Single-CTA race-free winning-path KV + Indexer K compaction for arbitrary T <= 16 trees.
+// `packed_path`: 4 bits per step i (0..n_emit-1), strictly increasing 0 == path[0] < path[1] < ... < path[n_emit-1].
+// Copies each non-identity step (path[i] != i) sequentially with __syncthreads() so dst < src never aliases unread sources!
+template <bool FP8_KV>
+__global__ void dsa_kv_compact_path_seq_kernel(
+    Fp8KvRow528* __restrict__ kv_fp8,
+    __nv_bfloat16* __restrict__ k_bf16,
+    __nv_bfloat16* __restrict__ v_bf16,
+    uint8_t* __restrict__ idx_k_fp8,
+    float* __restrict__ idx_k_scale,
+    int pos_start,
+    int n_emit,
+    uint64_t packed_path,
+    const int32_t* __restrict__ page_table = nullptr) {
+
+    if (packed_path == 0ULL || n_emit <= 1) return;
+    const int tid = threadIdx.x;
+    const int lim = (n_emit < 16) ? n_emit : 16;
+
+    for (int i = 1; i < lim; ++i) {
+        const int src_off = static_cast<int>((packed_path >> (i * 4)) & 0xFULL);
+        if (src_off == i) continue;
+        const int phys_src = kv_phys_pos(page_table, pos_start + src_off);
+        const int phys_dst = kv_phys_pos(page_table, pos_start + i);
+
+        if constexpr (FP8_KV) {
+            if (tid < 132) {
+                const uint32_t* s32 = reinterpret_cast<const uint32_t*>(&kv_fp8[phys_src]);
+                uint32_t* d32 = reinterpret_cast<uint32_t*>(&kv_fp8[phys_dst]);
+                d32[tid] = s32[tid];
+            }
+        } else {
+            if (tid < 256) {
+                k_bf16[static_cast<size_t>(phys_dst) * 256 + tid] = k_bf16[static_cast<size_t>(phys_src) * 256 + tid];
+                v_bf16[static_cast<size_t>(phys_dst) * 256 + tid] = v_bf16[static_cast<size_t>(phys_src) * 256 + tid];
+            }
+        }
+        if (tid < 128) {
+            idx_k_fp8[static_cast<size_t>(phys_dst) * 128 + tid] = idx_k_fp8[static_cast<size_t>(phys_src) * 128 + tid];
+        }
+        if (tid == 0) {
+            idx_k_scale[phys_dst] = idx_k_scale[phys_src];
+        }
+        __syncthreads();
+    }
+}
+
+inline void launch_dsa_kv_compact_path(
+    bool fp8_kv,
+    Fp8KvRow528* kv_fp8,
+    __nv_bfloat16* k_bf16,
+    __nv_bfloat16* v_bf16,
+    uint8_t* idx_k_fp8,
+    float* idx_k_scale,
+    int pos_start,
+    int n_emit,
+    uint64_t packed_path,
+    const int32_t* page_table = nullptr,
+    cudaStream_t stream = nullptr) {
+    if (packed_path == 0ULL || n_emit <= 1) return;
+    if (fp8_kv) {
+        dsa_kv_compact_path_seq_kernel<true><<<1, 256, 0, stream>>>(
+            kv_fp8, nullptr, nullptr, idx_k_fp8, idx_k_scale,
+            pos_start, n_emit, packed_path, page_table);
+    } else {
+        dsa_kv_compact_path_seq_kernel<false><<<1, 256, 0, stream>>>(
+            nullptr, k_bf16, v_bf16, idx_k_fp8, idx_k_scale,
+            pos_start, n_emit, packed_path, page_table);
+    }
 }
 
 } // namespace chonk::kernels

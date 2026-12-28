@@ -60,6 +60,19 @@ static std::string http_body(const std::string& resp) {
 }
 
 int main(int argc, char** argv) {
+    // An untimed request contributes usage only. A fully cached request has zero compute.
+    {
+        TokenCounters counters;
+        CHECK(counters.record_prefill(100, 80, 10.0) == 2000.0);
+        CHECK(counters.record_prefill(100, 100, 1.0) == 0.0);
+        CHECK(counters.record_prefill(100, 0, 0.0) == 0.0);
+        CHECK(counters.total_prompt_tokens == 300);
+        CHECK(counters.total_cached_prefix_tokens == 180);
+        CHECK(counters.computed_prefill_tokens == 20);
+        CHECK(counters.timed_prefills == 2);
+        CHECK(counters.total_prefill_ms == 11.0);
+    }
+
     const std::string tekken_path =
         (argc > 1) ? std::string(argv[1]) : std::string("../meta/tekken.json");
 
@@ -234,11 +247,16 @@ int main(int argc, char** argv) {
         CHECK(r_prom.find("spark_cu_mtp_acceptance_rate 0.75") != std::string::npos);
         CHECK(r_prom.find("vllm:spec_decode_draft_acceptance_rate 0.75") != std::string::npos);
         CHECK(r_prom.find("vllm:num_requests_waiting 0") != std::string::npos);
+        CHECK(r_prom.find("vllm:prompt_tokens_cached_total 0\n") != std::string::npos);
+        CHECK(r_prom.find("vllm:request_prefill_time_seconds_count 4\n") != std::string::npos);
+        CHECK(r_prom.find("vllm:request_prefill_time_seconds_sum 0.02\n") != std::string::npos);
 
         auto r_json = raw_http_call(port, "GET /metrics?format=json HTTP/1.1\r\nHost: localhost\r\n\r\n");
         CHECK(r_json.find("200 OK") != std::string::npos);
         auto j = json::parse(http_body(r_json));
         CHECK(j.at("total_requests").as_int() == 4);
+        CHECK(r_prom.find("vllm:request_prefill_kv_computed_tokens_sum " +
+                          std::to_string(j.at("total_prompt_tokens").as_int()) + "\n") != std::string::npos);
         CHECK(j.at("mtp_acceptance_rate").as_double() > 0.74 && j.at("mtp_acceptance_rate").as_double() < 0.76);
         CHECK(j.at("decode_tok_s").as_double() > 0.0);
         CHECK(j.at("prefill_tok_s").as_double() > 0.0);

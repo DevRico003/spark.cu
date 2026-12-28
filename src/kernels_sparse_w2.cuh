@@ -767,6 +767,120 @@ inline cudaError_t prepare_moe_w2_col_and_s2_col_s2_inplace(
 }
 
 // ============================================================================
+// 2b. V11 Zero-VRAM In-Place `w2_col_t128` 128B Cache-Line Layout Packer
+//     Repacks `w2_col [E, N_mid, 384]` -> `w2_col_t128 [E, 3, N_mid, 128]`
+//     in-place (exact same byte size -> 0 B extra permanent VRAM!).
+//     Every active neuron in a `d_tile` (0, 1, 2 -> 256 outputs) is EXACTLY
+//     ONE 128B cache line (`8 x uint4`), matching 256B-aligned `s2_col_s2`!
+// ============================================================================
+
+__global__ void __launch_bounds__(96, 8) repack_w2_col_to_t128_kernel(
+    const uint8_t* __restrict__ src_col, // [ne, N_mid, 384]
+    uint8_t* __restrict__ dst_t128,      // [ne, 3, N_mid, 128]
+    int N_mid) {
+    const int e   = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x); // 0..95 = 4 rows x 24 uint4s
+    const int r   = tid / 24;                      // 0..3
+    const int c16 = tid - r * 24;                  // 0..23
+    const int k   = static_cast<int>(blockIdx.x) * 4 + r;
+    if (k >= N_mid) return;
+
+    const int d_tile = c16 >> 3; // 0, 1, 2
+    const int c_in   = c16 & 7;  // 0..7 (16B each -> 128B)
+
+    const uint4* src_u4 = reinterpret_cast<const uint4*>(src_col);
+    uint4*       dst_u4 = reinterpret_cast<uint4*>(dst_t128);
+
+    const size_t src_idx = (static_cast<size_t>(e) * static_cast<size_t>(N_mid) + static_cast<size_t>(k)) * 24u + static_cast<size_t>(c16);
+    const size_t dst_idx = ((static_cast<size_t>(e) * 3u + static_cast<size_t>(d_tile)) * static_cast<size_t>(N_mid) + static_cast<size_t>(k)) * 8u + static_cast<size_t>(c_in);
+    dst_u4[dst_idx] = src_u4[src_idx];
+}
+
+__global__ void __launch_bounds__(96, 8) unpack_w2_col_t128_to_col_out_kernel(
+    const uint8_t* __restrict__ src_t128,   // [E, 3, N_mid, 128]
+    uint8_t* __restrict__ dst_col,          // [E, N_mid, 384]
+    int N_mid,
+    const int32_t* __restrict__ d_exp_offsets) { // optional [E + 1] active-expert filter
+    const int e = static_cast<int>(blockIdx.y);
+    if (d_exp_offsets != nullptr && __ldg(d_exp_offsets + e + 1) <= __ldg(d_exp_offsets + e)) {
+        return;
+    }
+    const int tid = static_cast<int>(threadIdx.x); // 0..95 = 4 rows x 24 uint4s
+    const int r   = tid / 24;                      // 0..3
+    const int c16 = tid - r * 24;                  // 0..23
+    const int k   = static_cast<int>(blockIdx.x) * 4 + r;
+    if (k >= N_mid) return;
+
+    const int d_tile = c16 >> 3; // 0, 1, 2
+    const int c_in   = c16 & 7;  // 0..7
+
+    const uint4* src_u4 = reinterpret_cast<const uint4*>(src_t128);
+    uint4*       dst_u4 = reinterpret_cast<uint4*>(dst_col);
+
+    const size_t src_idx = ((static_cast<size_t>(e) * 3u + static_cast<size_t>(d_tile)) * static_cast<size_t>(N_mid) + static_cast<size_t>(k)) * 8u + static_cast<size_t>(c_in);
+    const size_t dst_idx = (static_cast<size_t>(e) * static_cast<size_t>(N_mid) + static_cast<size_t>(k)) * 24u + static_cast<size_t>(c16);
+    dst_u4[dst_idx] = src_u4[src_idx];
+}
+
+// Host-callable GPU launcher: in-place zero-permanent-VRAM repack of `exp_w2_slab`
+// from `[E, N_mid, 384]` -> `[E, 3, N_mid, 128]` using small rotating scratch (`chunk * 1.5 MiB`).
+inline cudaError_t repack_moe_w2_col_to_t128_inplace(
+    uint8_t* exp_w2_slab,
+    int E,
+    int D_lat,
+    int N_mid,
+    int batch_experts = 16,
+    uint8_t* scratch_w = nullptr,
+    cudaStream_t stream = 0) {
+
+    if (!exp_w2_slab || E <= 0 || D_lat != 768 || N_mid <= 0) return cudaErrorInvalidValue;
+
+    const int chunk = std::max(1, std::min(E, batch_experts));
+    const size_t exp_bytes     = static_cast<size_t>(N_mid) * 384u;
+    const size_t scratch_bytes = static_cast<size_t>(chunk) * exp_bytes;
+
+    uint8_t* own_scratch = nullptr;
+    if (!scratch_w) {
+        cudaError_t err = cudaMalloc(&own_scratch, scratch_bytes);
+        if (err != cudaSuccess) return err;
+        scratch_w = own_scratch;
+    }
+
+    cudaError_t err = cudaSuccess;
+    for (int e0 = 0; e0 < E; e0 += chunk) {
+        const int ne = std::min(chunk, E - e0);
+        uint8_t* slab_ptr = exp_w2_slab + static_cast<size_t>(e0) * exp_bytes;
+        const dim3 grid(static_cast<uint32_t>((N_mid + 3) / 4), static_cast<uint32_t>(ne));
+        repack_w2_col_to_t128_kernel<<<grid, 96u, 0, stream>>>(slab_ptr, scratch_w, N_mid);
+        err = cudaMemcpyAsync(slab_ptr, scratch_w, static_cast<size_t>(ne) * exp_bytes,
+                              cudaMemcpyDeviceToDevice, stream);
+        if (err != cudaSuccess) break;
+    }
+
+    if (own_scratch) {
+        if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+        cudaFree(own_scratch);
+    }
+    return err;
+}
+
+// Exact inverse out-of-place unpack for T > 64 prefill compatibility (`[E, 3, N_mid, 128]` -> `[E, N_mid, 384]`).
+// When `d_exp_offsets != nullptr`, skips all inactive experts (0 wasted DRAM!).
+inline cudaError_t unpack_moe_w2_col_t128_to_col_out(
+    const uint8_t* src_t128,
+    uint8_t* dst_col,
+    int E,
+    int D_lat,
+    int N_mid,
+    const int32_t* d_exp_offsets = nullptr,
+    cudaStream_t stream = 0) {
+    if (!src_t128 || !dst_col || E <= 0 || D_lat != 768 || N_mid <= 0) return cudaErrorInvalidValue;
+    const dim3 grid(static_cast<uint32_t>((N_mid + 3) / 4), static_cast<uint32_t>(E));
+    unpack_w2_col_t128_to_col_out_kernel<<<grid, 96u, 0, stream>>>(src_t128, dst_col, N_mid, d_exp_offsets);
+    return cudaGetLastError();
+}
+
+// ============================================================================
 // 3. Pillar 2a: Routed MoE T=1 Split-K ReLU^2 Activation-Sparse W2
 //    - 96 threads (3 warps = 3 x 128B full-row streaming for D_lat = 768!)
 //    - SMEM active-neuron compaction per kg4 superblock (128 neurons -> <1 KiB SMEM!)
@@ -1359,9 +1473,9 @@ __global__ void __launch_bounds__(192, 4) moe_w2_sparse_union_m2_4_kernel(
     const int warp_id = tid >> 5;  // 0..5
     const int lane    = tid & 31;
 
-    __shared__ uint8_t s_cnt_lpt[64];
-    __shared__ uint8_t s_u_order[64];
-    const bool use_lpt = (U <= 64);
+    __shared__ uint8_t s_cnt_lpt[128];
+    __shared__ uint8_t s_u_order[128];
+    const bool use_lpt = (U <= 128);
     if (use_lpt) {
         mxfp4_build_lpt_order_mask<MAX_M, 192>(d_unique_mask, U, s_cnt_lpt, s_u_order, tid);
     }
@@ -1679,7 +1793,7 @@ __global__ void __launch_bounds__(128) sw2_build_persist_work_queue_kernel(
     g_sw2_persist_ctr = initial_grid;
 }
 
-template <typename ActT>
+template <typename ActT, bool W2_T128 = false>
 __global__ void __launch_bounds__(256, 2) moe_w2_sparse_persistent_m5_32_kernel(
     const uint8_t* __restrict__ w2_col, // [E, N_mid, D_lat/2]
     S2ColS2View s2,
@@ -1744,7 +1858,10 @@ __global__ void __launch_bounds__(256, 2) moe_w2_sparse_persistent_m5_32_kernel(
             const int cnt_tot = __ldg(d_u_cnt + u);
 
             if (exp_id >= 0 && cnt_tot > 0) {
-                const uint8_t* w_tile_base = w2_col + static_cast<size_t>(exp_id) * N_mid * half_d + (bm0 >> 1);
+                const size_t w_row_stride = W2_T128 ? 128u : static_cast<size_t>(half_d);
+                const uint8_t* w_tile_base = W2_T128
+                    ? (w2_col + (static_cast<size_t>(exp_id) * 3u + static_cast<size_t>(bm)) * static_cast<size_t>(N_mid) * 128u)
+                    : (w2_col + static_cast<size_t>(exp_id) * N_mid * half_d + (bm0 >> 1));
                 const uint8_t* s2_base_e   = s2.base + static_cast<size_t>(exp_id) * D_lat;
                 const uint8_t* s2_del_e    = s2.deltas + static_cast<size_t>(exp_id) * s2.kg4_stride * D_lat;
                 const int32_t* s2_oidx_e   = s2.outlier_idx ? (s2.outlier_idx + static_cast<size_t>(exp_id) * D_lat) : nullptr;
@@ -1857,7 +1974,7 @@ __global__ void __launch_bounds__(256, 2) moe_w2_sparse_persistent_m5_32_kernel(
                                 uint32_t* sw0 = reinterpret_cast<uint32_t*>(&sm.hmma.s_w[w_r0][w_c16]);
                                 if (w_valid && (m0 & (1u << w_r0))) {
                                     const uint4 wv0 = sw2_ld_evict_u128(
-                                        w_tile_base + static_cast<size_t>(k_base + w_r0) * half_d + w_c16, l2_pol);
+                                        w_tile_base + static_cast<size_t>(k_base + w_r0) * w_row_stride + w_c16, l2_pol);
                                     sw0[0] = wv0.x; sw0[1] = wv0.y; sw0[2] = wv0.z; sw0[3] = wv0.w;
                                 } else {
                                     sw0[0] = 0u; sw0[1] = 0u; sw0[2] = 0u; sw0[3] = 0u;
@@ -1865,7 +1982,7 @@ __global__ void __launch_bounds__(256, 2) moe_w2_sparse_persistent_m5_32_kernel(
                                 uint32_t* sw1 = reinterpret_cast<uint32_t*>(&sm.hmma.s_w[32 + w_r0][w_c16]);
                                 if (w_valid && (m1 & (1u << w_r0))) {
                                     const uint4 wv1 = sw2_ld_evict_u128(
-                                        w_tile_base + static_cast<size_t>(k_base + 32 + w_r0) * half_d + w_c16, l2_pol);
+                                        w_tile_base + static_cast<size_t>(k_base + 32 + w_r0) * w_row_stride + w_c16, l2_pol);
                                     sw1[0] = wv1.x; sw1[1] = wv1.y; sw1[2] = wv1.z; sw1[3] = wv1.w;
                                 } else {
                                     sw1[0] = 0u; sw1[1] = 0u; sw1[2] = 0u; sw1[3] = 0u;
@@ -2028,7 +2145,10 @@ __global__ void __launch_bounds__(256, 2) moe_w2_sparse_persistent_m5_32_kernel(
                 const int d0      = bm0 + d_loc;
                 const bool v_lane = (d0 + 3 < D_lat);
 
-                const uint8_t* w_e       = w2_col + static_cast<size_t>(exp_id) * N_mid * half_d + (v_lane ? (d0 >> 1) : 0);
+                const size_t w_row_stride = W2_T128 ? 128u : static_cast<size_t>(half_d);
+                const uint8_t* w_e = W2_T128
+                    ? (w2_col + (static_cast<size_t>(exp_id) * 3u + static_cast<size_t>(bm)) * static_cast<size_t>(N_mid) * 128u + (v_lane ? (d_loc >> 1) : 0))
+                    : (w2_col + static_cast<size_t>(exp_id) * N_mid * half_d + (v_lane ? (d0 >> 1) : 0));
                 const uint8_t* s2_base_e = s2.base + static_cast<size_t>(exp_id) * D_lat;
                 const uint8_t* s2_del_e  = s2.deltas + static_cast<size_t>(exp_id) * s2.kg4_stride * D_lat;
                 const int32_t* s2_oidx_e = s2.outlier_idx ? (s2.outlier_idx + static_cast<size_t>(exp_id) * D_lat) : nullptr;
@@ -2082,7 +2202,7 @@ __global__ void __launch_bounds__(256, 2) moe_w2_sparse_persistent_m5_32_kernel(
                         if (hv2 <= tau_eff) hv2 = 0.0f;
                         if (hv3 <= tau_eff) hv3 = 0.0f;
 
-                        const uint8_t* w_kg = w_e + static_cast<size_t>(kg << 5) * half_d;
+                        const uint8_t* w_kg = w_e + static_cast<size_t>(kg << 5) * w_row_stride;
                         float g[4][4];
 #pragma unroll
                         for (int c = 0; c < 4; ++c) {
@@ -2093,7 +2213,7 @@ __global__ void __launch_bounds__(256, 2) moe_w2_sparse_persistent_m5_32_kernel(
                             while (mask) {
                                 const uint32_t b = static_cast<uint32_t>(__ffs(static_cast<int>(mask)) - 1);
                                 mask &= (mask - 1u);
-                                const uint32_t w16 = v_lane ? sw2_ld_evict_u16(w_kg + static_cast<size_t>(b) * half_d, l2_pol) : 0u;
+                                const uint32_t w16 = v_lane ? sw2_ld_evict_u16(w_kg + static_cast<size_t>(b) * w_row_stride, l2_pol) : 0u;
                                 float wf0, wf1, wf2, wf3;
                                 sw2_unpack_e2m1x4_f32(w16, wf0, wf1, wf2, wf3);
                                 const float x0 = __shfl_sync(0xFFFFFFFFu, hv0, static_cast<int>(b));
@@ -2104,7 +2224,7 @@ __global__ void __launch_bounds__(256, 2) moe_w2_sparse_persistent_m5_32_kernel(
                             while (mask) {
                                 const uint32_t b = static_cast<uint32_t>(__ffs(static_cast<int>(mask)) - 1);
                                 mask &= (mask - 1u);
-                                const uint32_t w16 = v_lane ? sw2_ld_evict_u16(w_kg + static_cast<size_t>(b) * half_d, l2_pol) : 0u;
+                                const uint32_t w16 = v_lane ? sw2_ld_evict_u16(w_kg + static_cast<size_t>(b) * w_row_stride, l2_pol) : 0u;
                                 float wf0, wf1, wf2, wf3;
                                 sw2_unpack_e2m1x4_f32(w16, wf0, wf1, wf2, wf3);
                                 const float x0 = __shfl_sync(0xFFFFFFFFu, hv0, static_cast<int>(b));
@@ -2200,7 +2320,8 @@ inline void launch_moe_w2_sparse_persistent_m5_32(
     float relu2_tau = 0.0f,
     float act_scale = 1.0f,
     bool zero_out = true,
-    cudaStream_t stream = 0) {
+    cudaStream_t stream = 0,
+    bool w2_is_t128 = false) {
 
     if (M_tokens <= 0 || D_lat <= 0 || N_mid <= 0) return;
     if (zero_out) {
@@ -2211,10 +2332,17 @@ inline void launch_moe_w2_sparse_persistent_m5_32(
         d_num_unique, d_u_cnt, kPersistCtas);
 
     const float tau_eff = (act_scale > 0.0f) ? (relu2_tau / act_scale) : relu2_tau;
-    moe_w2_sparse_persistent_m5_32_kernel<ActT><<<kPersistCtas, 256u, 0, stream>>>(
-        w2_col_slab, make_s2_col_s2_view(s2),
-        d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
-        h_mid, out_lat, max_cnt_stride, D_lat, N_mid, tau_eff, act_scale);
+    if (w2_is_t128 && D_lat == 768) {
+        moe_w2_sparse_persistent_m5_32_kernel<ActT, true><<<kPersistCtas, 256u, 0, stream>>>(
+            w2_col_slab, make_s2_col_s2_view(s2),
+            d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
+            h_mid, out_lat, max_cnt_stride, D_lat, N_mid, tau_eff, act_scale);
+    } else {
+        moe_w2_sparse_persistent_m5_32_kernel<ActT, false><<<kPersistCtas, 256u, 0, stream>>>(
+            w2_col_slab, make_s2_col_s2_view(s2),
+            d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
+            h_mid, out_lat, max_cnt_stride, D_lat, N_mid, tau_eff, act_scale);
+    }
 }
 
 // ============================================================================
@@ -2259,7 +2387,7 @@ __global__ void __launch_bounds__(128) sw2_build_mlp768_chunks_kernel(
     g_sw2_mlp_num_chunks = n;
 }
 
-template <typename ActT>
+template <typename ActT, bool W2_T128 = false>
 __global__ void __launch_bounds__(192, 4) moe_w2_sparse_mlp_768_v2_kernel(
     const uint8_t* __restrict__ w2_col,     // [E, N_mid, 384]
     S2ColS2View s2,
@@ -2299,7 +2427,12 @@ __global__ void __launch_bounds__(192, 4) moe_w2_sparse_mlp_768_v2_kernel(
         if (exp_id < 0 || c_off >= cnt_tot) continue;
         const int cnt = (cnt_tot - c_off < 4) ? (cnt_tot - c_off) : 4;
 
-        const uint8_t* w_e       = w2_col + static_cast<size_t>(exp_id) * N_mid * half_d + (d0 >> 1);
+        const size_t w_row_stride = W2_T128 ? 128u : static_cast<size_t>(half_d);
+        const int d_tile_m = gtid >> 5;
+        const int d_loc_b  = (gtid & 31) << 2;
+        const uint8_t* w_e = W2_T128
+            ? (w2_col + (static_cast<size_t>(exp_id) * 3u + static_cast<size_t>(d_tile_m)) * static_cast<size_t>(N_mid) * 128u + d_loc_b)
+            : (w2_col + static_cast<size_t>(exp_id) * N_mid * half_d + (d0 >> 1));
         const uint8_t* s2_base_e = s2.base + static_cast<size_t>(exp_id) * D_lat;
         const uint8_t* s2_del_e  = s2.deltas + static_cast<size_t>(exp_id) * s2.kg4_stride * D_lat;
         const int32_t* s2_oidx_e = s2.outlier_idx ? (s2.outlier_idx + static_cast<size_t>(exp_id) * D_lat) : nullptr;
@@ -2391,7 +2524,7 @@ __global__ void __launch_bounds__(192, 4) moe_w2_sparse_mlp_768_v2_kernel(
                     mask &= (mask - 1u);
                     const int k = k_base + bit;
 
-                    const uint32_t w8 = sw2_ld_evict_u32(w_e + static_cast<size_t>(k) * half_d, l2_pol);
+                    const uint32_t w8 = sw2_ld_evict_u32(w_e + static_cast<size_t>(k) * w_row_stride, l2_pol);
                     const float2 f0 = sw2_unpack_e2m1x2_f32(w8);
                     const float2 f1 = sw2_unpack_e2m1x2_f32(w8 >> 8);
                     const float2 f2 = sw2_unpack_e2m1x2_f32(w8 >> 16);
@@ -2453,13 +2586,14 @@ inline void launch_moe_w2_sparse_mlp_768_v2(
     float relu2_tau = 0.0f,
     float act_scale = 1.0f,
     bool zero_out = true,
-    cudaStream_t stream = 0) {
+    cudaStream_t stream = 0,
+    bool w2_is_t128 = false) {
 
     if (M_tokens <= 0 || D_lat <= 0 || N_mid <= 0) return;
     if (D_lat != 768 || s2.KG > 128) {
         launch_moe_w2_sparse_persistent_m5_32<ActT>(
             w2_col_slab, s2, d_num_unique, d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
-            h_mid, out_lat, M_tokens, max_cnt_stride, D_lat, N_mid, relu2_tau, act_scale, zero_out, stream);
+            h_mid, out_lat, M_tokens, max_cnt_stride, D_lat, N_mid, relu2_tau, act_scale, zero_out, stream, w2_is_t128);
         return;
     }
     if (zero_out) {
@@ -2467,10 +2601,17 @@ inline void launch_moe_w2_sparse_mlp_768_v2(
     }
     sw2_build_mlp768_chunks_kernel<<<1u, 128u, 0, stream>>>(d_num_unique, d_u_cnt);
     const float tau_eff = (act_scale > 0.0f) ? (relu2_tau / act_scale) : relu2_tau;
-    moe_w2_sparse_mlp_768_v2_kernel<ActT><<<192u, 192u, 0, stream>>>(
-        w2_col_slab, make_s2_col_s2_view(s2),
-        d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
-        h_mid, out_lat, max_cnt_stride, D_lat, N_mid, tau_eff, act_scale);
+    if (w2_is_t128) {
+        moe_w2_sparse_mlp_768_v2_kernel<ActT, true><<<192u, 192u, 0, stream>>>(
+            w2_col_slab, make_s2_col_s2_view(s2),
+            d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
+            h_mid, out_lat, max_cnt_stride, D_lat, N_mid, tau_eff, act_scale);
+    } else {
+        moe_w2_sparse_mlp_768_v2_kernel<ActT, false><<<192u, 192u, 0, stream>>>(
+            w2_col_slab, make_s2_col_s2_view(s2),
+            d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
+            h_mid, out_lat, max_cnt_stride, D_lat, N_mid, tau_eff, act_scale);
+    }
 }
 
 // ============================================================================

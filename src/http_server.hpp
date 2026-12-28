@@ -96,6 +96,18 @@ struct PromptLogprobsResult {
 using PromptLogprobsFn = std::function<bool(const std::vector<int32_t>& prompt_ids,
                                             PromptLogprobsResult& out)>;
 
+// Keep the time and computed-token sums on exactly the same set of timed prefills.
+struct TokenCounters {
+    uint64_t total_prompt_tokens = 0;
+    uint64_t total_cached_prefix_tokens = 0;
+    uint64_t total_completion_tokens = 0;
+    uint64_t timed_prefills = 0;
+    uint64_t computed_prefill_tokens = 0;
+    double total_prefill_ms = 0.0;
+
+    double record_prefill(int32_t prompt, int32_t cached, double ms);
+};
+
 // Abstract scheduler interface implemented by ContinuousBatchScheduler (scheduler.hpp).
 // Allows HttpServer to dispatch concurrently without a hard link dependency on scheduler.cpp.
 class IRequestScheduler {
@@ -105,6 +117,8 @@ public:
                                            const TokenEmitFn& emit_token,
                                            GenerationStats& stats_out) = 0;
     virtual uint64_t waiting_count() const = 0;
+    // Schedulers with live counters replace the completed-request fallback.
+    virtual void snapshot_tokens(TokenCounters&) const {}
     virtual bool compute_prompt_logprobs(const std::vector<int32_t>& prompt_ids,
                                          PromptLogprobsResult& out) {
         (void)prompt_ids;
@@ -134,13 +148,10 @@ struct KvPoolMetrics {
 
 using KvMetricsFn = std::function<KvPoolMetrics()>;
 
-struct MetricsSnapshot {
+struct MetricsSnapshot : TokenCounters {
     uint64_t active_requests = 0;
     uint64_t waiting_requests = 0;
     uint64_t total_requests = 0;
-    uint64_t total_prompt_tokens = 0;
-    uint64_t total_cached_prefix_tokens = 0;
-    uint64_t total_completion_tokens = 0;
     uint64_t total_mtp_proposed = 0;
     uint64_t total_mtp_accepted = 0;
     double last_decode_tok_s = 0.0;
@@ -241,12 +252,9 @@ private:
     mutable std::mutex metrics_mutex_;
     std::atomic<uint64_t> active_requests_{0};
     uint64_t total_requests_ = 0;
-    uint64_t total_prompt_tokens_ = 0;
-    uint64_t total_cached_prefix_tokens_ = 0;
-    uint64_t total_completion_tokens_ = 0;
+    TokenCounters completed_tokens_;
     uint64_t total_mtp_proposed_ = 0;
     uint64_t total_mtp_accepted_ = 0;
-    double total_prefill_ms_ = 0.0;
     double total_decode_ms_ = 0.0;
     double last_prefill_tok_s_ = 0.0;
     double last_decode_tok_s_ = 0.0;

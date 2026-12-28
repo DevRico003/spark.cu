@@ -119,14 +119,15 @@ __device__ __forceinline__ uint2 pack_f4_to_fp16x4_rne(const float4& v) {
         *reinterpret_cast<const uint32_t*>(&h1));
 }
 
-// Branch-slot LUT builder for 64-bit packed_parents (supports T = 1..15, covering M = 1..12!).
-// Encoding: node t (0..14) has 4-bit parent id = (packed_parents >> (t * 4)) & 0xF; 0xF = initial state.
+// Branch-slot LUT builder for 64-bit packed_parents (supports T = 1..16!).
+// Encoding: node t (0..15) has 4-bit parent id = (packed_parents >> (t * 4)) & 0xF; 0xF = initial state.
+// Note: in any topologically ordered tree (parent(t) < t), all non-root parents are in 0..14!
 __host__ __device__ __forceinline__ int build_tree_branch_lut64(
     int T, uint64_t packed_parents, uint64_t& out_lut)
 {
     out_lut = 0xFFFFFFFFFFFFFFFFULL;
     if (packed_parents == 0ULL || T <= 1) return 0;
-    const int T_cap = (T < 15) ? T : 15;
+    const int T_cap = (T < 16) ? T : 16;
     uint16_t needed = 0u;
     for (int t = 1; t < T_cap; ++t) {
         const uint32_t par = static_cast<uint32_t>((packed_parents >> (t * 4)) & 0xFULL);
@@ -1157,7 +1158,7 @@ inline cudaError_t launch_gdp_v10_fp16_rne_decode(
         constexpr bool SC = decltype(cache_tag)::value;
         constexpr bool FN = decltype(fuse_tag)::value;
         if constexpr (TM) {
-            if (dyn_smem > 49152u) detail_v10_gdp::ensure_tree_smem_attr<true, false, SC, FN>();
+            if (dyn_smem > 32768u) detail_v10_gdp::ensure_tree_smem_attr<true, false, SC, FN>();
         }
         if constexpr (FN) {
             return launch_pdl_cluster2(enable_pdl, grid, block, TM ? dyn_smem : 0u, stream,
@@ -1228,7 +1229,8 @@ inline cudaError_t launch_gdp_v10_fp16_rne_decode_devmask(
     int                  qkvz_stride = 18432,
     int                  ab_stride = 96,
     bool                 fuse_onorm_gated = false,
-    bool                 skip_onorm_gated = false)
+    bool                 skip_onorm_gated = false,
+    int                  max_branches = 2)
 {
     if (T <= 0) return cudaSuccess;
     const uint32_t pdl_mode = enable_pdl ? 1u : 0u;
@@ -1237,7 +1239,8 @@ inline cudaError_t launch_gdp_v10_fp16_rne_decode_devmask(
          delta_cache->decay != nullptr  || delta_cache->beta != nullptr   ||
          delta_cache->q_post != nullptr || delta_cache->raw_q != nullptr);
     GdpDeltaCache cache_val = has_cache ? *delta_cache : GdpDeltaCache{};
-    const size_t dyn_smem = 2u * sizeof(detail_v10::TreeBranchSnapshotFp16V10); // 23,680 B <= 48 KiB
+    const int eff_branches = (max_branches < 2) ? 2 : ((max_branches > 5) ? 5 : max_branches);
+    const size_t dyn_smem = static_cast<size_t>(eff_branches) * sizeof(detail_v10::TreeBranchSnapshotFp16V10);
     const bool do_fuse = fuse_onorm_gated && detail_v9_gdp::check_cluster2_supported();
 
     const dim3 grid(2u, detail_v8::H_HEADS, 1u);
@@ -1246,6 +1249,7 @@ inline cudaError_t launch_gdp_v10_fp16_rne_decode_devmask(
     cudaError_t err = cudaSuccess;
     if (do_fuse) {
         if (has_cache) {
+            if (dyn_smem > 32768u) detail_v10_gdp::ensure_tree_smem_attr<false, true, true, true>();
             err = launch_pdl_cluster2(enable_pdl, grid, block, dyn_smem, stream,
                 gdp_v10_fp16_rne_decode_48cta_kernel<false, true, true, true>,
                 qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
@@ -1254,6 +1258,7 @@ inline cudaError_t launch_gdp_v10_fp16_rne_decode_devmask(
                 y_out, cache_val, T, 0ULL, 0xFFFFFFFFFFFFFFFFULL, d_packed_parents,
                 qkvz_stride, ab_stride, pdl_mode);
         } else {
+            if (dyn_smem > 32768u) detail_v10_gdp::ensure_tree_smem_attr<false, true, false, true>();
             err = launch_pdl_cluster2(enable_pdl, grid, block, dyn_smem, stream,
                 gdp_v10_fp16_rne_decode_48cta_kernel<false, true, false, true>,
                 qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
@@ -1266,6 +1271,7 @@ inline cudaError_t launch_gdp_v10_fp16_rne_decode_devmask(
     }
 
     if (has_cache) {
+        if (dyn_smem > 32768u) detail_v10_gdp::ensure_tree_smem_attr<false, true, true, false>();
         err = launch_pdl(enable_pdl, grid, block, dyn_smem, stream,
             gdp_v10_fp16_rne_decode_48cta_kernel<false, true, true, false>,
             qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
@@ -1274,6 +1280,7 @@ inline cudaError_t launch_gdp_v10_fp16_rne_decode_devmask(
             y_out, cache_val, T, 0ULL, 0xFFFFFFFFFFFFFFFFULL, d_packed_parents,
             qkvz_stride, ab_stride, pdl_mode);
     } else {
+        if (dyn_smem > 32768u) detail_v10_gdp::ensure_tree_smem_attr<false, true, false, false>();
         err = launch_pdl(enable_pdl, grid, block, dyn_smem, stream,
             gdp_v10_fp16_rne_decode_48cta_kernel<false, true, false, false>,
             qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
