@@ -10961,7 +10961,7 @@ void NemoChonkEngine::run_trunk_body_on_stream(
         auto* nv4 = static_cast<CublasLtNvfp4Context*>(nvfp4_prefill_ctx_);
         return nv4->can_run(std::min(T, 4096), mw.shared_w1.out_dim, mw.shared_w1.in_dim);
     };
-    auto can_emit_wr_dense_nv4 = [&](const DenseMlpWeights& ndf) -> bool {
+    auto can_emit_wr_dense_nv4 = [&](const DenseFfnWeights& ndf) -> bool {
         if (!can_wr_wht16_nv4 || tap) return false;
         if (ndf.w1.fitq_dense.loaded && T <= opts_.fitq_max_m) return false;
         const bool w1_nv4_ov = (ndf.w1.dtype == WeightDType::FP8) &&
