@@ -262,10 +262,7 @@ inline bool v11_fitq_moe_w2_hmma_enabled() {
         if (const char* e = std::getenv("SPARK_V11_FITQ_MOE_W2_HMMA"); e != nullptr && e[0] != '\0') {
             return std::atoi(e) != 0;
         }
-        if (const char* e = std::getenv("SPARK_V11_FITQ_MOE_HMMA"); e != nullptr && e[0] != '\0') {
-            return std::atoi(e) != 0;
-        }
-        return true;
+        return false; // Legacy colsp is 3-14x faster on GB10 (3.59 ms vs 31.25 ms); keep opt-in only.
     }();
     return en;
 }
