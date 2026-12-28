@@ -245,8 +245,20 @@ int main(int argc, char** argv) {
         CHECK(r_prom.find("vllm:spec_decode_draft_acceptance_rate 0.75") != std::string::npos);
         CHECK(r_prom.find("vllm:num_requests_waiting 0") != std::string::npos);
         CHECK(r_prom.find("vllm:prompt_tokens_cached_total 0\n") != std::string::npos);
-        CHECK(r_prom.find("vllm:request_prefill_time_seconds_count 4\n") != std::string::npos);
-        CHECK(r_prom.find("vllm:request_prefill_time_seconds_sum 0.02\n") != std::string::npos);
+        // Histogram _count/_sum are the single source for this family
+        // (timed-only summary lines were dropped in reconciliation).
+        CHECK(r_prom.find("vllm:request_prefill_time_seconds_count{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
+        CHECK(r_prom.find("vllm:request_prefill_time_seconds_sum{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 0.02") != std::string::npos);
+        CHECK(r_prom.find("vllm:request_success{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
+        // Engine finish_reason is recorded before handler-side tool_calls mapping.
+        CHECK(r_prom.find("spark_cu_requests_by_finish_reason{finish_reason=\"stop\"} 4") != std::string::npos);
+        CHECK(r_prom.find("spark_cu_prompt_seconds_total 0.02") != std::string::npos);
+        CHECK(r_prom.find("spark_cu_generation_seconds_total 0.08") != std::string::npos);
+        CHECK(r_prom.find("vllm:time_to_first_token_seconds_bucket{le=\"+Inf\",model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
+        CHECK(r_prom.find("vllm:e2e_request_latency_seconds_count{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
+        CHECK(r_prom.find("vllm:request_prompt_tokens_count{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
+        CHECK(r_prom.find("vllm:request_generation_tokens_count{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
+        CHECK(r_prom.find("spark_cu_scheduler_active_slots 0") != std::string::npos);
 
         auto r_json = raw_http_call(port, "GET /metrics?format=json HTTP/1.1\r\nHost: localhost\r\n\r\n");
         CHECK(r_json.find("200 OK") != std::string::npos);
@@ -254,6 +266,10 @@ int main(int argc, char** argv) {
         CHECK(j.at("total_requests").as_int() == 4);
         CHECK(r_prom.find("vllm:request_prefill_kv_computed_tokens_sum " +
                           std::to_string(j.at("total_prompt_tokens").as_int()) + "\n") != std::string::npos);
+        CHECK(j.at("request_success_total").as_int() == 4);
+        CHECK(j.at("total_prefill_seconds").as_double() > 0.019 && j.at("total_prefill_seconds").as_double() < 0.021);
+        CHECK(j.at("total_decode_seconds").as_double() > 0.079 && j.at("total_decode_seconds").as_double() < 0.081);
+        CHECK(j.at("scheduler_active_slots").as_int() == 0);
         CHECK(j.at("mtp_acceptance_rate").as_double() > 0.74 && j.at("mtp_acceptance_rate").as_double() < 0.76);
         CHECK(j.at("decode_tok_s").as_double() > 0.0);
         CHECK(j.at("prefill_tok_s").as_double() > 0.0);
@@ -353,7 +369,7 @@ int main(int argc, char** argv) {
         // 9a. OpenAI HTTP 400 when prompt + max_tokens > max_model_len (64)
         {
             const std::string body =
-                "{\"model\":\"m\",\"max_tokens\":60,"
+                "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"max_tokens\":60,"
                 "\"messages\":[{\"role\":\"user\",\"content\":\"Hello world!\"}]}";
             std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
                               "Content-Type: application/json\r\nContent-Length: " +
@@ -371,7 +387,7 @@ int main(int argc, char** argv) {
             std::string long_msg;
             for (int i = 0; i < 40; ++i) long_msg += "overflow token sequence ";
             const std::string body =
-                "{\"model\":\"m\",\"max_tokens\":16,"
+                "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"max_tokens\":16,"
                 "\"messages\":[{\"role\":\"user\",\"content\":\"" + long_msg + "\"}]}";
             std::string req = "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n"
                               "Content-Type: application/json\r\nContent-Length: " +
@@ -389,7 +405,7 @@ int main(int argc, char** argv) {
         // 9c. Reasoning effort & thinking budgets (chat_template_kwargs, sampling_params, output_config)
         {
             const std::string body =
-                "{\"model\":\"m\",\"max_tokens\":16,"
+                "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"max_tokens\":16,"
                 "\"chat_template_kwargs\":{\"reasoning_effort\":\"medium\"},"
                 "\"sampling_params\":{\"thinking_budget\":2500},"
                 "\"tool_choice\":\"none\","
@@ -417,7 +433,7 @@ int main(int argc, char** argv) {
         // 9d. Anthropic output_config.effort + image block + thinking.budget_tokens
         {
             const std::string body =
-                "{\"model\":\"m\",\"max_tokens\":16,"
+                "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"max_tokens\":16,"
                 "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":3333},"
                 "\"output_config\":{\"effort\":\"xhigh\"},"
                 "\"messages\":[{\"role\":\"user\",\"content\":["
@@ -447,7 +463,7 @@ int main(int argc, char** argv) {
             for (int i = 0; i < 4; ++i) {
                 clients.emplace_back([&, i]() {
                     const std::string body =
-                        "{\"model\":\"m\",\"stream\":true,\"max_tokens\":16,"
+                        "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"stream\":true,\"max_tokens\":16,"
                         "\"messages\":[{\"role\":\"user\",\"content\":\"Req " + std::to_string(i) + "\"}]}";
                     std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
                                       "Content-Type: application/json\r\nContent-Length: " +
@@ -480,7 +496,7 @@ int main(int argc, char** argv) {
             });
 
             // /tokenize with add_special_tokens=false
-            const std::string t_body = "{\"model\":\"m\",\"prompt\":\"Hello world\",\"add_special_tokens\":false}";
+            const std::string t_body = "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"prompt\":\"Hello world\",\"add_special_tokens\":false}";
             std::string t_req = "POST /tokenize HTTP/1.1\r\nHost: localhost\r\n"
                                 "Content-Type: application/json\r\nContent-Length: " +
                                 std::to_string(t_body.size()) + "\r\n\r\n" + t_body;
@@ -493,7 +509,7 @@ int main(int argc, char** argv) {
 
             // /v1/completions with token-ID array + stream + ignore_eos
             const std::string c_body =
-                "{\"model\":\"m\",\"prompt\":[42,42,42,42],\"add_special_tokens\":false,"
+                "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"prompt\":[42,42,42,42],\"add_special_tokens\":false,"
                 "\"max_tokens\":8,\"ignore_eos\":true,\"temperature\":0.0,\"stream\":true,"
                 "\"stream_options\":{\"include_usage\":true}}";
             std::string c_req = "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
@@ -513,7 +529,7 @@ int main(int argc, char** argv) {
 
             // /v1/completions with echo=true, logprobs=1 (SparkModelBench fidelity lane)
             const std::string f_body =
-                "{\"model\":\"m\",\"prompt\":\"Hello world test\",\"max_tokens\":1,"
+                "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"prompt\":\"Hello world test\",\"max_tokens\":1,"
                 "\"temperature\":0,\"echo\":true,\"logprobs\":1}";
             std::string f_req = "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
                                 "Content-Type: application/json\r\nContent-Length: " +
@@ -530,6 +546,111 @@ int main(int argc, char** argv) {
         }
 
         srv2.stop();
+    }
+
+    // 13. OpenAI stop sequences (non-streaming list & streaming string across token boundaries)
+    {
+        HttpServerConfig scfg;
+        scfg.host = "127.0.0.1";
+        scfg.port = 0;
+        scfg.model_id = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+        scfg.max_model_len = 256;
+
+        std::atomic<int> streamed_tokens_emitted{0};
+        auto stop_gen = [&](const GenerationRequest& req,
+                            const TokenEmitFn& emit_token,
+                            GenerationStats& st) {
+            st.prompt_tokens = static_cast<int32_t>(req.prompt_ids.size());
+            auto ids = tok.encode("one, two, three, four, five, six");
+            int emitted = 0;
+            bool stopped_early = false;
+            for (int32_t id : ids) {
+                ++st.completion_tokens;
+                ++emitted;
+                if (!emit_token(id)) {
+                    stopped_early = true;
+                    break;
+                }
+            }
+            if (!stopped_early) emit_token(tok.special().eos);
+            streamed_tokens_emitted.store(emitted);
+            st.finish_reason = "stop";
+        };
+
+        HttpServer srv3(scfg, tok, stop_gen);
+        int port3 = srv3.start(&err);
+        CHECK(port3 > 0);
+
+        // Non-streaming stop=["five"] (also checks case-insensitive model match)
+        {
+            const std::string body =
+                "{\"model\":\"MISTRALAI/NEMOCHONK-NANO-95B-A7B-PREVIEW\",\"max_tokens\":64,\"stop\":[\"five\"],"
+                "\"messages\":[{\"role\":\"user\",\"content\":\"Count\"}]}";
+            std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                              "Content-Type: application/json\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\n\r\n" + body;
+            auto r = raw_http_call(port3, req);
+            CHECK(r.find("200 OK") != std::string::npos);
+            auto j = json::parse(http_body(r));
+            const auto& ch = j.at("choices").as_array()[0];
+            CHECK(ch.at("finish_reason").as_string() == "stop");
+            CHECK(ch.at("message").at("content").as_string() == "one, two, three, four, ");
+        }
+
+        // Streaming stop="five" (must suppress "five", keep prefix, stop engine early, and emit [DONE])
+        {
+            const std::string body =
+                "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"max_tokens\":64,\"stream\":true,\"stop\":\"five\","
+                "\"messages\":[{\"role\":\"user\",\"content\":\"Count\"}]}";
+            std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                              "Content-Type: application/json\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\n\r\n" + body;
+            auto r = raw_http_call(port3, req);
+            CHECK(r.find("200 OK") != std::string::npos);
+            CHECK(r.find("data: [DONE]\n\n") != std::string::npos);
+            std::string b = http_body(r);
+            std::string assembled;
+            bool saw_stop_finish = false;
+            size_t pos = 0;
+            while ((pos = b.find("data: ", pos)) != std::string::npos) {
+                pos += 6;
+                size_t nl = b.find('\n', pos);
+                if (nl == std::string::npos) break;
+                std::string payload = b.substr(pos, nl - pos);
+                if (payload == "[DONE]") break;
+                auto cj = json::parse(payload);
+                const auto& choices = cj.at("choices").as_array();
+                if (!choices.empty()) {
+                    const auto& c0 = choices[0];
+                    if (const auto* d = c0.get("delta"); d && d->is_object()) {
+                        if (const auto* cv = d->get("content"); cv && cv->is_string()) {
+                            assembled += cv->s_val;
+                        }
+                    }
+                    if (const auto* fr = c0.get("finish_reason"); fr && fr->is_string() && fr->s_val == "stop") {
+                        saw_stop_finish = true;
+                    }
+                }
+            }
+            CHECK(assembled == "one, two, three, four, ");
+            CHECK(saw_stop_finish);
+            CHECK(streamed_tokens_emitted.load() < static_cast<int>(tok.encode("one, two, three, four, five, six").size()));
+        }
+
+        // Unknown model -> 404 Not Found
+        {
+            const std::string body =
+                "{\"model\":\"nonexistent_model_xyz\",\"max_tokens\":16,"
+                "\"messages\":[{\"role\":\"user\",\"content\":\"Ping\"}]}";
+            std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                              "Content-Type: application/json\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\n\r\n" + body;
+            auto r = raw_http_call(port3, req);
+            CHECK(r.find("404 Not Found") != std::string::npos);
+        }
+
+        srv3.stop();
+        std::printf("[PASS] OpenAI stop sequences & case-insensitive model validation\n");
     }
 
     std::printf("ALL HTTP/SSE SERVER TESTS PASSED!\n");

@@ -770,6 +770,7 @@ int main(int argc, char** argv) {
         HttpServerConfig hcfg;
         hcfg.host = "127.0.0.1";
         hcfg.port = 0;
+        hcfg.model_id = "m"; // clients below request model "m"
         HttpServer srv(hcfg, tok, sched);
         int port = srv.start(&err);
         CHECK(port > 0);
