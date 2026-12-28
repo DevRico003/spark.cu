@@ -116,6 +116,19 @@ __device__ __forceinline__ uint32_t f32x4_to_e4m3x4(float a, float b, float c, f
     return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
 }
 
+__device__ __forceinline__ float2 e4m3x2_to_f32x2(uint16_t packed) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    uint32_t h2_u32;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2_u32) : "h"(packed));
+    return __half22float2(*reinterpret_cast<const __half2*>(&h2_u32));
+#else
+    __nv_fp8_e4m3 lo, hi;
+    lo.__x = static_cast<uint8_t>(packed & 0xFFu);
+    hi.__x = static_cast<uint8_t>(packed >> 8);
+    return make_float2(static_cast<float>(lo), static_cast<float>(hi));
+#endif
+}
+
 template <int NWARPS>
 __device__ __forceinline__ float block_sum_f32(float v, float* s_red) {
 #pragma unroll
@@ -597,6 +610,159 @@ inline void launch_layernorm_bf16_to_mxfp8_swiz(
 }
 
 // ============================================================================
+// 5a-v11. Single-Pass Fused MXFP8 (Swizzled) -> LayerNorm -> MXFP8 (Swizzled)
+//         Lets 8x trunk DSA layers skip writing BF16 `d_normed_` completely
+//         (SPARK_V11_PF_DSA_DROP_NORM=1): `idx_wq_b` reads WideResid's already-
+//         emitted `d_qmma_x_e4m3_` + `x_sf_swiz` at arbitrary `src_row_offset`
+//         and writes into disjoint scratch (`d_idx_qin_`) with ZERO aliasing!
+// ============================================================================
+template <int NWARPS>
+__global__ void __launch_bounds__(NWARPS * 32) layernorm_mxfp8_to_mxfp8_swiz_1pass_kernel(
+    const uint8_t* __restrict__ src_x_e4m3,
+    const uint8_t* __restrict__ src_x_sf,
+    const __nv_bfloat16* __restrict__ ln_w,
+    const __nv_bfloat16* __restrict__ ln_b,
+    uint8_t* __restrict__ dst_x_e4m3,
+    uint8_t* __restrict__ dst_x_sf,
+    int M,
+    int M_pad,
+    int src_row_offset,
+    float eps) {
+
+    constexpr int VEC8     = NWARPS * 32;
+    constexpr int D        = VEC8 * 8;
+    constexpr int K_BLOCKS = D >> 5; // exact multiple of 4 since D % 256 == 0
+
+    const int t   = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+
+    if (t >= M) {
+        if (t < M_pad) {
+            reinterpret_cast<uint2*>(dst_x_e4m3 + static_cast<size_t>(t) * D)[tid] = make_uint2(0u, 0u);
+        }
+        if ((tid & 15) == 0) {
+            const size_t off = mxfp8_scale_offset(t, tid >> 2, K_BLOCKS);
+            *reinterpret_cast<uint32_t*>(dst_x_sf + off) = 0u;
+        }
+        return;
+    }
+
+    const int src_row = src_row_offset + t;
+    const uint2 q2 = __ldg(reinterpret_cast<const uint2*>(src_x_e4m3 + static_cast<size_t>(src_row) * D) + tid);
+    const uint8_t src_sf_u8 = __ldg(src_x_sf + mxfp8_scale_offset(src_row, tid >> 2, K_BLOCKS));
+    const float src_sc = __uint_as_float(static_cast<uint32_t>(src_sf_u8) << 23);
+
+    const float2 f0 = detail_mxfp8::e4m3x2_to_f32x2(static_cast<uint16_t>(q2.x & 0xFFFFu));
+    const float2 f1 = detail_mxfp8::e4m3x2_to_f32x2(static_cast<uint16_t>(q2.x >> 16));
+    const float2 f2 = detail_mxfp8::e4m3x2_to_f32x2(static_cast<uint16_t>(q2.y & 0xFFFFu));
+    const float2 f3 = detail_mxfp8::e4m3x2_to_f32x2(static_cast<uint16_t>(q2.y >> 16));
+
+    const float x0 = f0.x * src_sc, x1 = f0.y * src_sc;
+    const float x2 = f1.x * src_sc, x3 = f1.y * src_sc;
+    const float x4 = f2.x * src_sc, x5 = f2.y * src_sc;
+    const float x6 = f3.x * src_sc, x7 = f3.y * src_sc;
+
+    __shared__ float s_red_m[NWARPS];
+    __shared__ float s_red_v[NWARPS];
+    const float inv_D = detail_mxfp8::fast_rcp_f32(static_cast<float>(D));
+    const float sum   = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+    const float mean  = detail_mxfp8::block_sum_f32<NWARPS>(sum, s_red_m) * inv_D;
+
+    const float d0 = x0 - mean, d1 = x1 - mean;
+    const float d2 = x2 - mean, d3 = x3 - mean;
+    const float d4 = x4 - mean, d5 = x5 - mean;
+    const float d6 = x6 - mean, d7 = x7 - mean;
+    const float var_sum = fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, fmaf(d3, d3,
+                          fmaf(d4, d4, fmaf(d5, d5, fmaf(d6, d6, d7 * d7)))))));
+    const float inv_std = rsqrtf(detail_mxfp8::block_sum_f32<NWARPS>(var_sum, s_red_v) * inv_D + eps);
+
+    float w0 = 1.0f, w1 = 1.0f, w2 = 1.0f, w3 = 1.0f;
+    float w4 = 1.0f, w5 = 1.0f, w6 = 1.0f, w7 = 1.0f;
+    if (ln_w) {
+        const uint4 wv = chonk::kernels::ld_nc_u4(reinterpret_cast<const uint4*>(ln_w) + tid);
+        const float2 fw0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
+        const float2 fw1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
+        const float2 fw2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
+        const float2 fw3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
+        w0 = fw0.x; w1 = fw0.y; w2 = fw1.x; w3 = fw1.y;
+        w4 = fw2.x; w5 = fw2.y; w6 = fw3.x; w7 = fw3.y;
+    }
+    float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+    float b4 = 0.0f, b5 = 0.0f, b6 = 0.0f, b7 = 0.0f;
+    if (ln_b) {
+        const uint4 bv = chonk::kernels::ld_nc_u4(reinterpret_cast<const uint4*>(ln_b) + tid);
+        const float2 fb0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bv.x));
+        const float2 fb1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bv.y));
+        const float2 fb2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bv.z));
+        const float2 fb3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bv.w));
+        b0 = fb0.x; b1 = fb0.y; b2 = fb1.x; b3 = fb1.y;
+        b4 = fb2.x; b5 = fb2.y; b6 = fb3.x; b7 = fb3.y;
+    }
+
+    const float2 y0 = __bfloat1622float2(__float22bfloat162_rn(make_float2(fmaf(d0 * inv_std, w0, b0), fmaf(d1 * inv_std, w1, b1))));
+    const float2 y1 = __bfloat1622float2(__float22bfloat162_rn(make_float2(fmaf(d2 * inv_std, w2, b2), fmaf(d3 * inv_std, w3, b3))));
+    const float2 y2 = __bfloat1622float2(__float22bfloat162_rn(make_float2(fmaf(d4 * inv_std, w4, b4), fmaf(d5 * inv_std, w5, b5))));
+    const float2 y3 = __bfloat1622float2(__float22bfloat162_rn(make_float2(fmaf(d6 * inv_std, w6, b6), fmaf(d7 * inv_std, w7, b7))));
+
+    float amax = fmaxf(fmaxf(fmaxf(fabsf(y0.x), fabsf(y0.y)), fmaxf(fabsf(y1.x), fabsf(y1.y))),
+                       fmaxf(fmaxf(fabsf(y2.x), fabsf(y2.y)), fmaxf(fabsf(y3.x), fabsf(y3.y))));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+
+    uint8_t sf  = 0u;
+    float inv_s = 0.0f;
+    if (amax > 0.0f) {
+        sf = detail_mxfp8::amax_to_ue8m0_div448(amax, inv_s);
+    }
+
+    reinterpret_cast<uint2*>(dst_x_e4m3 + static_cast<size_t>(t) * D)[tid] = make_uint2(
+        detail_mxfp8::f32x4_to_e4m3x4(y0.x * inv_s, y0.y * inv_s, y1.x * inv_s, y1.y * inv_s),
+        detail_mxfp8::f32x4_to_e4m3x4(y2.x * inv_s, y2.y * inv_s, y3.x * inv_s, y3.y * inv_s));
+
+    const uint32_t sf_u = static_cast<uint32_t>(sf);
+    const uint32_t sf01 = sf_u | (__shfl_xor_sync(0xFFFFFFFFu, sf_u, 4) << 8);
+    const uint32_t sf03 = sf01 | (__shfl_xor_sync(0xFFFFFFFFu, sf01, 8) << 16);
+    if ((tid & 15) == 0) {
+        const size_t off = mxfp8_scale_offset(t, tid >> 2, K_BLOCKS);
+        *reinterpret_cast<uint32_t*>(dst_x_sf + off) = sf03;
+    }
+}
+
+inline bool launch_layernorm_mxfp8_to_mxfp8_swiz(
+    const uint8_t* src_x_e4m3,
+    const uint8_t* src_x_sf,
+    const __nv_bfloat16* ln_w,
+    const __nv_bfloat16* ln_b,
+    uint8_t* dst_x_e4m3,
+    uint8_t* dst_x_sf,
+    int M,
+    int M_pad,
+    int K,
+    int src_row_offset,
+    float eps,
+    cudaStream_t stream) {
+    if (M <= 0 || K <= 0 || !src_x_e4m3 || !src_x_sf || !dst_x_e4m3 || !dst_x_sf) return false;
+    const int eff_pad    = (M_pad >= M) ? M_pad : M;
+    const int rows_alloc = static_cast<int>(mxfp8_pad128(eff_pad));
+    if (K == 3072) {
+        layernorm_mxfp8_to_mxfp8_swiz_1pass_kernel<12><<<rows_alloc, 384, 0, stream>>>(
+            src_x_e4m3, src_x_sf, ln_w, ln_b, dst_x_e4m3, dst_x_sf, M, eff_pad, src_row_offset, eps);
+        return true;
+    }
+    if (K == 2048) {
+        layernorm_mxfp8_to_mxfp8_swiz_1pass_kernel<8><<<rows_alloc, 256, 0, stream>>>(
+            src_x_e4m3, src_x_sf, ln_w, ln_b, dst_x_e4m3, dst_x_sf, M, eff_pad, src_row_offset, eps);
+        return true;
+    }
+    if (K == 4096) {
+        layernorm_mxfp8_to_mxfp8_swiz_1pass_kernel<16><<<rows_alloc, 512, 0, stream>>>(
+            src_x_e4m3, src_x_sf, ln_w, ln_b, dst_x_e4m3, dst_x_sf, M, eff_pad, src_row_offset, eps);
+        return true;
+    }
+    return false;
+}
+
+// ============================================================================
 // 5b. Single-Pass Fused RMSNorm -> MXFP8 (E4M3 + 128x4 Swizzled UE8M0)
 //     y = (x / sqrt(mean(x^2) + eps)) * norm_w  (BF16-rounded -> 0.0000 NLL drift)
 //     - Fast 1-pass path (`D = NWARPS * 256`):
@@ -1061,8 +1227,8 @@ public:
                     w_ptr, x_ptr, y_ptr, stream);
             }
         }
-        // V10.7: Also prewarm FP32-output MoE router plans (N=512, K=3072, kRouterTile=2048 + sub-2048 tails)
-        static constexpr int kRouterF32MBuckets[] = {2048, 1024, 512, 256, 128, 64};
+        // V10.7/V11: Also prewarm FP32-output MoE router plans (N=512, K=3072, kRouterTile=4096/2048 + tails)
+        static constexpr int kRouterF32MBuckets[] = {4096, 2048, 1024, 512, 256, 128, 64};
         for (int rmb : kRouterF32MBuckets) {
             if (rmb > eff_max_m || !can_run(rmb, 512, 3072)) continue;
             const size_t r_xb = static_cast<size_t>(rmb) * 3072ULL;
@@ -1224,6 +1390,47 @@ public:
         }
         return run_single_matmul(
             W_fp8, w_sf_ptr, x_e4m3, d_x_sf_swiz_, Y_bf16, eff_pad, N, K, N, stream);
+    }
+
+    // V11 Fused MXFP8-in -> LayerNorm -> MXFP8-out + Native cublasLtMatmul (disjoint dst_e4m3/dst_sf -> 0 aliasing!)
+    cublasStatus_t gemm_mxfp8_after_layernorm_mxfp8_to_bf16(
+        const uint8_t* W_fp8,
+        const uint8_t* W_sf_row,
+        const uint8_t* src_x_e4m3,
+        const uint8_t* src_x_sf,
+        int src_row_offset,
+        const __nv_bfloat16* ln_w,
+        const __nv_bfloat16* ln_b,
+        float eps,
+        uint8_t* dst_x_e4m3,
+        uint8_t* dst_x_sf,
+        __nv_bfloat16* Y_bf16,
+        int M,
+        int M_pad,
+        int N,
+        int K,
+        cudaStream_t stream,
+        const uint8_t* w_sf_preswiz = nullptr) {
+
+        if (M <= 0 || !W_fp8 || (!W_sf_row && !w_sf_preswiz) || !src_x_e4m3 || !src_x_sf ||
+            !dst_x_e4m3 || !dst_x_sf || !Y_bf16) {
+            return CUBLAS_STATUS_INVALID_VALUE;
+        }
+        const int eff_pad = (M_pad >= M) ? M_pad : ((M + 15) & ~15);
+        if (!can_run(eff_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+        if (!launch_layernorm_mxfp8_to_mxfp8_swiz(
+                src_x_e4m3, src_x_sf, ln_w, ln_b, dst_x_e4m3, dst_x_sf,
+                M, eff_pad, K, src_row_offset, eps, stream)) {
+            return CUBLAS_STATUS_NOT_SUPPORTED;
+        }
+        const uint8_t* w_sf_ptr = w_sf_preswiz;
+        if (!w_sf_ptr) {
+            if (!ensure_w_sf_cap(N, K)) return CUBLAS_STATUS_ALLOC_FAILED;
+            launch_swizzle_mxfp8_wsf(W_sf_row, d_w_sf_swiz_, N, K, stream);
+            w_sf_ptr = d_w_sf_swiz_;
+        }
+        return run_single_matmul(
+            W_fp8, w_sf_ptr, dst_x_e4m3, dst_x_sf, Y_bf16, eff_pad, N, K, N, stream);
     }
 
     // 1-Pass Fused RMSNorm -> 128x4 Swizzled MXFP8 + Native CUDA 13 cublasLtMatmul!
