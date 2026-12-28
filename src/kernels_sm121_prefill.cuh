@@ -6576,6 +6576,7 @@ __global__ void __launch_bounds__(256, 3) dsa_indexer_select_topk_fast_v107_kern
             }
             const uint32_t my_beg = w_incl - local_sum;
             const uint32_t rem_u = static_cast<uint32_t>(sh_rem);
+            __syncwarp();
             if (my_beg < rem_u && rem_u <= w_incl) {
                 uint32_t rem_cur = rem_u - my_beg;
                 int chosen = b_hi;

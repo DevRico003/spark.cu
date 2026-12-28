@@ -3417,7 +3417,9 @@ __device__ __forceinline__ float block_sum_256(float v, float* s_warp_red, int w
         if (lane == 0) s_warp_red[0] = s;
     }
     __syncthreads();
-    return s_warp_red[0];
+    const float total = s_warp_red[0];
+    __syncthreads();
+    return total;
 }
 
 // Exact 512-element SMEM Bitonic Sort (descending by logit, tie-break smaller vocab ID)
