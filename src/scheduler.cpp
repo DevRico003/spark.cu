@@ -1389,6 +1389,10 @@ void ContinuousBatchScheduler::scheduler_loop() {
                             slot.state->pending_tokens.push_back(batch_toks[k]);
                         }
                         slot.state->stats.completion_tokens = slot.desc.generated_tokens;
+                        if (slot.use_think_guard) {
+                            slot.state->stats.think_guard_closed = slot.think_guard.think_closed_by_guard();
+                            slot.state->stats.rep_guard_stopped = slot.think_guard.visible_rep_triggered();
+                        }
                     }
                 }
                 if (n_batch > 0 && finish_reason == nullptr) {
