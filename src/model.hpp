@@ -553,7 +553,7 @@ struct EngineOptions {
             //   - DFlash2 defaults to B=16 ({8, 12, 16} adaptive router ladder); 0 extra quant files!
             o = from_preset("v10-crown");
             o.cert_lm_head = false;
-            o.v11_pf_wht16_shadows = true;
+            o.v11_pf_wht16_shadows = false;
             o.dflash_block_size = 16;
         } else if (name == "v11-turbo") {
             // V11-Turbo NonMoE Hessian-FITQ + Native MXFP4 MoE Champion (1.15 GiB patch, 12/12 Quality, 20/20 Fidelity):
@@ -561,7 +561,7 @@ struct EngineOptions {
             //   - Includes edge-protected adaptive routing (k_min=6) + fitq_max_m=16 single-read + Prefill 12.2K+ WHT16 shadows + DoSA++ + DFlash2 B=16!
             o = from_preset("v10-fitq-turbo");
             o.cert_lm_head = false;
-            o.v11_pf_wht16_shadows = true;
+            o.v11_pf_wht16_shadows = false;
             o.dflash_block_size = 16;
             o.fitq_nonmoe = true;
             o.fitq_w1 = false;
