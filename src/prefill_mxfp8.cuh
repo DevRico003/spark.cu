@@ -1123,7 +1123,9 @@ public:
             {12288,  3072}, // Dense w1
             { 3072, 12288}, // Dense w2
         };
-        static constexpr int kMBuckets[] = {4096, 2048, 8192, 16384, 32768, 1024, 512, 256, 128};
+        // V11 Boost-Locked Order: tune Large-M (8192/16384/32768/4096) shapes FIRST while GB10
+        // is at settled peak boost clock before smaller buckets (1024..64) can let P-state droop!
+        static constexpr int kMBuckets[] = {8192, 16384, 32768, 4096, 2048, 1024, 512, 256, 128};
 
         // Determine maximum needed scratch sizes if any caller pointer is null
         const int eff_max_m = (max_prewarm_M < max_M_) ? max_prewarm_M : max_M_;
@@ -1149,21 +1151,47 @@ public:
         uint8_t* x_ptr = scratch_x;
         size_t   x_cap = scratch_x_bytes;
         if (!x_ptr) {
-            if (cudaMalloc(&tmp_x, need_x) != cudaSuccess) return;
-            x_ptr = tmp_x;
-            x_cap = need_x;
-            cudaMemsetAsync(tmp_x, 0x38, need_x, stream); // E4M3 +1.0
+            const size_t x_fallbacks[] = {
+                need_x,
+                32768ULL * 4096ULL,
+                8192ULL  * 12288ULL,
+                4096ULL  * 12288ULL,
+            };
+            for (size_t try_x : x_fallbacks) {
+                if (try_x > need_x) try_x = need_x;
+                if (try_x == 0) continue;
+                if (cudaMalloc(&tmp_x, try_x) == cudaSuccess) {
+                    x_ptr = tmp_x;
+                    x_cap = try_x;
+                    cudaMemsetAsync(tmp_x, 0x38, try_x, stream); // E4M3 +1.0
+                    break;
+                }
+            }
+            if (!x_ptr) return;
         }
 
         __nv_bfloat16* y_ptr = scratch_y;
         size_t         y_cap = scratch_y_elems;
         if (!y_ptr) {
-            if (cudaMalloc(&tmp_y, need_y * sizeof(__nv_bfloat16)) != cudaSuccess) {
+            const size_t y_fallbacks[] = {
+                need_y,
+                32768ULL * 4608ULL,
+                8192ULL  * 12288ULL,
+                4096ULL  * 12288ULL,
+            };
+            for (size_t try_y : y_fallbacks) {
+                if (try_y > need_y) try_y = need_y;
+                if (try_y == 0) continue;
+                if (cudaMalloc(&tmp_y, try_y * sizeof(__nv_bfloat16)) == cudaSuccess) {
+                    y_ptr = tmp_y;
+                    y_cap = try_y;
+                    break;
+                }
+            }
+            if (!y_ptr) {
                 if (tmp_x) cudaFree(tmp_x);
                 return;
             }
-            y_ptr = tmp_y;
-            y_cap = need_y;
         }
 
         const uint8_t* w_ptr = scratch_w;
@@ -1203,14 +1231,40 @@ public:
                     w_ptr, x_ptr, y_ptr, stream);
             }
         }
-        // Prewarm M=64 only for the tiled-tail BF16-out shapes reachable at sub_M <= 64:
-        //   - {3072, 4096}: Shared w2 / DSA wo tile_4k=4096 tail (M > 4096, M % 4096 <= 64)
-        //   - { 768, 3072}: MoE down_proj kRouterTile=2048 tail (T >= 1024, T % 2048 <= 64)
-        //   - {3072,  768}: MoE up_proj 8192-row L2 tile tail (T > 8192, T % 8192 <= 64)
+        // V11 Zero-Cold-Start: Prewarm exact DSA sparse-tail shapes (`T_sparse = T - 2048` when kv_pos == 0)
+        // for T = 8192 (6144), T = 16384 (14336), and T = 32768 (30720) so Trial 1 hits plan_cache_ directly
+        // even if cublasLtMatmulAlgoCheck rejects the power-of-2 bucket algo on non-power-of-2 M!
+        static constexpr struct { int M, N, K; } kDsaSparseTailShapes[] = {
+            { 6144, 512, 3072}, // DSA idx_wq_b at T=8192, kv_pos=0
+            { 6144,  16, 3072}, // DSA idx_w    at T=8192, kv_pos=0
+            {14336, 512, 3072}, // DSA idx_wq_b at T=16384, kv_pos=0
+            {14336,  16, 3072}, // DSA idx_w    at T=16384, kv_pos=0
+            {30720, 512, 3072}, // DSA idx_wq_b at T=32768, kv_pos=0
+            {30720,  16, 3072}, // DSA idx_w    at T=32768, kv_pos=0
+        };
+        for (const auto& s : kDsaSparseTailShapes) {
+            if (s.M > eff_max_m || !can_run(s.M, s.N, s.K)) continue;
+            const size_t xb = static_cast<size_t>(s.M) * static_cast<size_t>(s.K);
+            const size_t ye = static_cast<size_t>(s.M) * static_cast<size_t>(s.N);
+            const size_t wb = static_cast<size_t>(s.N) * static_cast<size_t>(s.K);
+            if (x_cap > 0 && xb > x_cap) continue;
+            if (y_cap > 0 && ye > y_cap) continue;
+            if (w_cap > 0 && wb > w_cap) continue;
+            (void)get_or_create_plan(
+                s.M, s.N, s.K, s.N,
+                d_w_sf_swiz_, d_x_sf_swiz_,
+                w_ptr, x_ptr, y_ptr, stream);
+        }
+        // Prewarm M=64 for ALL tiled-tail BF16-out shapes reachable at sub_M <= 64 (non-power-of-2 / chat-template prompts!):
         static constexpr struct { int N, K; } kTail64NK[] = {
-            {3072, 4096},
-            { 768, 3072},
-            {3072,  768},
+            {3072, 4096}, // Shared w2 / DSA wo 4K tile tail
+            {4096, 3072}, // Shared w1 tile_4k_reuse tail
+            { 768, 3072}, // MoE down_proj router tile tail
+            {3072,  768}, // MoE up_proj L2 tile tail
+            { 512, 3072}, // DSA idx_wq_b sparse tail
+            { 128, 3072}, // DSA idx_wk tail
+            {  16, 3072}, // DSA idx_w sparse tail
+            {3072, 1536}, // GDP wo tail
         };
         if (64 <= eff_max_m) {
             for (const auto& nk : kTail64NK) {
@@ -1227,8 +1281,8 @@ public:
                     w_ptr, x_ptr, y_ptr, stream);
             }
         }
-        // V10.7/V11: Also prewarm FP32-output MoE router plans (N=512, K=3072, kRouterTile=4096/2048 + tails)
-        static constexpr int kRouterF32MBuckets[] = {4096, 2048, 1024, 512, 256, 128, 64};
+        // V10.7/V11: Also prewarm FP32-output MoE router plans (N=512, K=3072, kRouterTile=8192/4096/2048 + tails)
+        static constexpr int kRouterF32MBuckets[] = {8192, 4096, 2048, 1024, 512, 256, 128, 64};
         for (int rmb : kRouterF32MBuckets) {
             if (rmb > eff_max_m || !can_run(rmb, 512, 3072)) continue;
             const size_t r_xb = static_cast<size_t>(rmb) * 3072ULL;
@@ -1543,14 +1597,16 @@ public:
 
 private:
     static int m_bucket(int M) {
-        if (M <= 64)   return 64;
-        if (M <= 128)  return 128;
-        if (M <= 256)  return 256;
-        if (M <= 512)  return 512;
-        if (M <= 1024) return 1024;
-        if (M <= 2048) return 2048;
-        if (M <= 4096) return 4096;
-        if (M <= 8192) return 8192;
+        if (M <= 64)    return 64;
+        if (M <= 128)   return 128;
+        if (M <= 256)   return 256;
+        if (M <= 512)   return 512;
+        if (M <= 1024)  return 1024;
+        if (M <= 2048)  return 2048;
+        if (M <= 4096)  return 4096;
+        if (M <= 8192)  return 8192;
+        if (M <= 16384) return 16384;
+        if (M <= 32768) return 32768;
         return ((M + 4095) / 4096) * 4096;
     }
 
@@ -1934,6 +1990,23 @@ private:
                 if (heurs[i].state == CUBLAS_STATUS_SUCCESS &&
                     heurs[i].workspaceSize <= workspace_bytes_) {
                     warm_gpu_clocks_to_boost(plan, heurs[i].algo, W_fp8, X_e4m3, Y_out, ev, stream);
+                    break;
+                }
+            }
+        } else {
+            // Short 4-launch boost keep-alive before screening candidate 0 so clocks never sag between shapes
+            for (int i = 0; i < limit; ++i) {
+                if (heurs[i].state == CUBLAS_STATUS_SUCCESS &&
+                    heurs[i].workspaceSize <= workspace_bytes_) {
+                    for (int w = 0; w < 4; ++w) {
+                        if (cublasLtMatmul(
+                                handle_, plan.op_desc, &alpha_,
+                                W_fp8, plan.a_desc, X_e4m3, plan.b_desc, &beta_,
+                                Y_out, plan.c_desc, Y_out, plan.c_desc,
+                                &heurs[i].algo, d_workspace_, workspace_bytes_, stream) != CUBLAS_STATUS_SUCCESS) {
+                            break;
+                        }
+                    }
                     break;
                 }
             }

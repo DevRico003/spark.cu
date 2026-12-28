@@ -1505,6 +1505,62 @@ static inline bool v107_wbd_nv4() {
     return en;
 }
 
+// V11 Prefill-Only 19-Step MSE WHT16-NVFP4 Shadow toggles (decode T<=64 stays 100% exact FP8!):
+//   - SPARK_V11_PF_WHT16_SHW2:  override 24/28 smooth shared_w2 shadow (default: opts_.v11_pf_wht16_shadows)
+//   - SPARK_V11_PF_WHT16_GDPWO: override 24/32 smooth GDP wo shadow    (default: opts_.v11_pf_wht16_shadows)
+//   - SPARK_V11_PF_SHW2_ALL28:  1 = also pack top-4 crest shared_w2 {9,45,64,66} for A/B (default 0)
+//   - SPARK_V11_PF_GDPWO_ALL32: 1 = also pack top-8 high-o_norm GDP wo {52,54,59,61,63,66,68,70} for A/B (default 0)
+static inline int v11_pf_wht16_shw2_env() {
+    static const int v = []() {
+        const char* e = std::getenv("SPARK_V11_PF_WHT16_SHW2");
+        return e ? (std::atoi(e) != 0 ? 1 : 0) : -1;
+    }();
+    return v;
+}
+
+static inline int v11_pf_wht16_gdpwo_env() {
+    static const int v = []() {
+        const char* e = std::getenv("SPARK_V11_PF_WHT16_GDPWO");
+        return e ? (std::atoi(e) != 0 ? 1 : 0) : -1;
+    }();
+    return v;
+}
+
+static inline bool v11_pf_shw2_all28() {
+    static const bool en = []() {
+        const char* e = std::getenv("SPARK_V11_PF_SHW2_ALL28");
+        return (e != nullptr) && (std::atoi(e) != 0);
+    }();
+    return en;
+}
+
+static inline bool v11_pf_gdpwo_all32() {
+    static const bool en = []() {
+        const char* e = std::getenv("SPARK_V11_PF_GDPWO_ALL32");
+        return (e != nullptr) && (std::atoi(e) != 0);
+    }();
+    return en;
+}
+
+static inline bool is_v11_protected_shw2_ckpt(int ckpt_idx) {
+    return ckpt_idx == 9 || ckpt_idx == 45 || ckpt_idx == 64 || ckpt_idx == 66;
+}
+
+static inline bool is_v11_protected_gdpwo_ckpt(int ckpt_idx) {
+    return ckpt_idx == 52 || ckpt_idx == 54 || ckpt_idx == 59 || ckpt_idx == 61 ||
+           ckpt_idx == 63 || ckpt_idx == 66 || ckpt_idx == 68 || ckpt_idx == 70;
+}
+
+bool NemoChonkEngine::use_v11_pf_wht16_shw2() const {
+    const int env = v11_pf_wht16_shw2_env();
+    return (env >= 0) ? (env != 0) : opts_.v11_pf_wht16_shadows;
+}
+
+bool NemoChonkEngine::use_v11_pf_wht16_gdpwo() const {
+    const int env = v11_pf_wht16_gdpwo_env();
+    return (env >= 0) ? (env != 0) : opts_.v11_pf_wht16_shadows;
+}
+
 static void free_moe_w(ShortcutMoeWeights& w) {
     if (w.shortcut_read_logit) cudaFree(w.shortcut_read_logit);
     if (w.shortcut_pre_norm) cudaFree(w.shortcut_pre_norm);
@@ -4269,8 +4325,8 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
             auto pack_nvfp4_lw = [&](LinearWeight& lw) {
                 if (lw.out_dim < 256 || (lw.out_dim & 15) != 0 || (lw.in_dim & 63) != 0) return;
                 if (lw.out_dim > kNvfp4MaxN || lw.in_dim > kNvfp4MaxK) return;
-                // V8: WHT16_NVFP4 already carries 128x4 swizzled s_ue4m3_swiz on its own w_e2m1 -> 0 duplicate VRAM!
-                if (lw.dtype == WeightDType::WHT16_NVFP4) return;
+                // V8: WHT16_NVFP4 (or V11 prefill-only WHT16 shadow) already carries 128x4 swizzled s_ue4m3_swiz -> 0 duplicate VRAM!
+                if (lw.dtype == WeightDType::WHT16_NVFP4 || lw.wht16.s_ue4m3_swiz != nullptr) return;
                 if (lw.nvfp4.w_e2m1 != nullptr) {
                     nv4_bytes += nvfp4_packed_alloc_bytes(lw.out_dim, lw.in_dim);
                     ++nv4_cnt;
@@ -4293,14 +4349,69 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
                     ++nv4_cnt;
                 }
             };
+            std::vector<int> gdp_slot_to_ckpt(gdp_w_.size(), -1);
+            std::vector<int> moe_slot_to_ckpt(moe_w_.size(), -1);
+            for (const auto& blk : cfg_.blocks) {
+                if (blk.gdp_slot >= 0 && static_cast<size_t>(blk.gdp_slot) < gdp_slot_to_ckpt.size()) {
+                    gdp_slot_to_ckpt[blk.gdp_slot] = blk.ckpt_layer_idx;
+                }
+                if (blk.moe_slot >= 0 && static_cast<size_t>(blk.moe_slot) < moe_slot_to_ckpt.size()) {
+                    moe_slot_to_ckpt[blk.moe_slot] = blk.ckpt_layer_idx;
+                }
+            }
+            const bool want_pf_shw2_wht16  = use_v11_pf_wht16_shw2();
+            const bool want_pf_gdpwo_wht16 = use_v11_pf_wht16_gdpwo();
+            const bool shw2_all28  = v11_pf_shw2_all28();
+            const bool gdpwo_all32 = v11_pf_gdpwo_all32();
+            __nv_bfloat16* d_shadow_bf16_tmp = nullptr;
+            size_t shadow_bf16_cap_elems = 0;
+            size_t shadow_vram_bytes = 0;
+            int shw2_shadow_cnt = 0;
+            int gdpwo_shadow_cnt = 0;
+            auto pack_fp8_wht16_pf_shadow = [&](LinearWeight& lw) -> bool {
+                // CRITICAL SAFETY INVARIANT: keep lw.dtype == WeightDType::FP8 untouched so ALL decode (T<=64) stays 100% exact FP8!
+                if (lw.dtype != WeightDType::FP8 || lw.w_fp8 == nullptr || lw.s_ue8m0 == nullptr) return false;
+                if (lw.wht16.w_e2m1 != nullptr) return false;
+                if (lw.out_dim < 256 || (lw.out_dim & 15) != 0 || (lw.in_dim & 63) != 0) return false;
+                if (lw.out_dim > kNvfp4MaxN || lw.in_dim > kNvfp4MaxK) return false;
+                const size_t elems = static_cast<size_t>(lw.out_dim) * static_cast<size_t>(lw.in_dim);
+                if (elems > shadow_bf16_cap_elems) {
+                    if (d_shadow_bf16_tmp) { cudaFree(d_shadow_bf16_tmp); d_shadow_bf16_tmp = nullptr; }
+                    CHONK_CUDA_CHECK(cudaMalloc(&d_shadow_bf16_tmp, elems * sizeof(__nv_bfloat16)));
+                    shadow_bf16_cap_elems = elems;
+                }
+                if (!alloc_wht16_nvfp4_weight(lw.out_dim, lw.in_dim, lw.wht16, /*pad_pf=*/true)) {
+                    return false;
+                }
+                const size_t total_blocks = elems >> 5;
+                const size_t threads_needed = total_blocks * 4;
+                dequant_fp8_ue8m0_to_bf16_kernel<<<static_cast<int>((threads_needed + 255) / 256), 256, 0, stream_>>>(
+                    lw.w_fp8, lw.s_ue8m0, d_shadow_bf16_tmp, total_blocks);
+                CHONK_CUDA_CHECK(quantize_bf16_to_wht16_nvfp4(
+                    d_shadow_bf16_tmp, lw.out_dim, lw.in_dim, lw.wht16, stream_));
+                const size_t wr = wht16_nvfp4_pad128(lw.out_dim);
+                const size_t sb =
+                    wht16_nvfp4_align256(wr * (static_cast<size_t>(lw.in_dim) >> 1)) +
+                    wht16_nvfp4_align256(static_cast<size_t>(lw.out_dim) * (static_cast<size_t>(lw.in_dim) >> 4)) +
+                    wht16_nvfp4_align256(wht16_nvfp4_pad128(lw.out_dim) * wht16_nvfp4_pad4(lw.in_dim >> 4)) +
+                    256ULL;
+                nv4_bytes += sb;
+                shadow_vram_bytes += sb;
+                ++nv4_cnt;
+                return true;
+            };
             uint32_t* d_gdp_bd_ovf = nullptr;
             int gdp_bd_fused_cnt = 0;
             int gdp_bd_fallback_cnt = 0;
             if (v11_pf_fused_gdp_bd() != 0) {
                 CHONK_CUDA_CHECK(cudaMalloc(&d_gdp_bd_ovf, sizeof(uint32_t)));
             }
-            for (auto& g : gdp_w_) {
+            for (size_t gi = 0; gi < gdp_w_.size(); ++gi) {
+                auto& g = gdp_w_[gi];
                 pack_nvfp4_lw(g.wqkv_gate);
+                if (want_pf_gdpwo_wht16 && (gdpwo_all32 || !is_v11_protected_gdpwo_ckpt(gdp_slot_to_ckpt[gi]))) {
+                    if (pack_fp8_wht16_pf_shadow(g.wo)) ++gdpwo_shadow_cnt;
+                }
                 pack_nvfp4_lw(g.wo);
                 g.wo.nv4_pf_group = 0x08;
                 // V10.7: Pre-pack WHT16-NVFP4 shadow for w_decay_beta [96, 3072] (6.4 MB total across 32L)
@@ -4365,6 +4476,9 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
             for (size_t mi = 0; mi < moe_w_.size(); ++mi) {
                 auto& m = moe_w_[mi];
                 pack_nvfp4_lw(m.shared_w1);
+                if (want_pf_shw2_wht16 && (shw2_all28 || !is_v11_protected_shw2_ckpt(moe_slot_to_ckpt[mi]))) {
+                    if (pack_fp8_wht16_pf_shadow(m.shared_w2)) ++shw2_shadow_cnt;
+                }
                 pack_nvfp4_lw(m.shared_w2);
                 pack_nvfp4_lw(m.down_proj);
                 pack_nvfp4_lw(m.up_proj);
@@ -4373,10 +4487,16 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
                 m.down_proj.nv4_pf_group = 0x20;
             }
             CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            if (d_shadow_bf16_tmp) { cudaFree(d_shadow_bf16_tmp); d_shadow_bf16_tmp = nullptr; }
             allocated_bytes_ += nv4_bytes;
             if (opts_.verbose) {
                 std::printf("  [NVFP4 Prefill] Pre-packed %d trunk dense projections (%.2f GiB VRAM -> 0 on-the-fly weight unpack!)\n",
                             nv4_cnt, static_cast<double>(nv4_bytes) / (1024.0 * 1024.0 * 1024.0));
+                if (shw2_shadow_cnt > 0 || gdpwo_shadow_cnt > 0) {
+                    std::printf("  [V11 Prefill WHT16 Shadows] Packed %d/%zu smooth shared_w2 + %d/%zu smooth GDP wo (%.1f MiB VRAM; decode T<=64 stays 100%% exact FP8!)\n",
+                                shw2_shadow_cnt, moe_w_.size(), gdpwo_shadow_cnt, gdp_w_.size(),
+                                static_cast<double>(shadow_vram_bytes) / (1024.0 * 1024.0));
+                }
             }
             // Wave 4C: Deterministic startup prewarm of canonical M=4096 NVFP4 shapes (eliminates Run-1 cold spike & boot variance!)
             nv4->prewarm_common_shapes(stream_);
@@ -4986,7 +5106,12 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
     // Allocate Global Paged DSA KV pools (Trunk: 528 B/tok FP8; MTP: FP8 or BF16) + FP8 Indexer K cache
     // V8: Demand-paged VmmSlab reserves contiguous VA upfront (CUDA Graph safe!) and commits 2 MiB granules on demand!
     const bool try_vmm = opts_.use_vmm_kv && VmmSlab::is_vmm_available(0);
-    const size_t vmm_init_toks = std::min<size_t>(pool_tokens, 4096ULL);
+    // V11 Zero-Cold-Start: commit up to 32K KV tokens (~197 MiB across 9 DSA layers) upfront when v8 prefill is enabled
+    // so cold Trial-1 8K/32K prefills incur zero VMM granule-commit stalls (while 32K..1M still demand-pages!).
+    const size_t vmm_init_target = opts_.use_prefill_v8
+        ? static_cast<size_t>(std::max(4096, std::min(opts_.max_seq_len, 32768)))
+        : 4096ULL;
+    const size_t vmm_init_toks = std::min<size_t>(pool_tokens, vmm_init_target);
     const size_t vmm_init_pages = (vmm_init_toks + kKvPageSize - 1) / kKvPageSize;
     auto alloc_dsa_pool = [&](DsaLayerState& ds, bool use_fp8, bool alloc_dosa) {
         ds.fp8_kv = use_fp8;
@@ -6655,9 +6780,14 @@ void NemoChonkEngine::run_linear_on_stream(
         const int M_pad = ((M + 15) & ~15);
         const bool can_pad_m = (M_pad <= max_batch_tokens_);
         const bool has_pf_wht16 = (lw.wht16.s_ue4m3_swiz != nullptr);
+        const bool v11_pf_wht16_shadow_active =
+            has_pf_wht16 && lw.dtype == WeightDType::FP8 &&
+            ((((lw.nv4_pf_group & 0x01) != 0) && use_v11_pf_wht16_shw2()) ||
+             (((lw.nv4_pf_group & 0x08) != 0) && use_v11_pf_wht16_gdpwo()));
         const bool prefer_nv4_fp8 = opts_.use_nvfp4_prefill && lw.dtype == WeightDType::FP8 &&
-                                    (has_pf_wht16 || (lw.nvfp4.w_e2m1 != nullptr && !lw.nvfp4.is_rotated)) &&
-                                    ((lw.nv4_pf_group & v107_nv4_pf_mask()) != 0);
+                                    (v11_pf_wht16_shadow_active ||
+                                     ((has_pf_wht16 || (lw.nvfp4.w_e2m1 != nullptr && !lw.nvfp4.is_rotated)) &&
+                                      ((lw.nv4_pf_group & v107_nv4_pf_mask()) != 0)));
         if (opts_.use_prefill_v8 && lw.dtype == WeightDType::FP8 && !prefer_nv4_fp8 &&
             M >= 64 && can_pad_m && (lw.out_dim & 15) == 0 && (lw.in_dim & 31) == 0 &&
             d_qmma_x_e4m3_ != nullptr) {
@@ -7067,8 +7197,13 @@ void NemoChonkEngine::run_ffn_pair(
             }
         }
     }
-    // V9 Wave A3 / V10.7: Fused Clamped-ReLU^2 + WHT-16 + NVFP4 Pack + cublasLt for WHT16_NVFP4 (or FP8 WHT16-prefill shadow) FFN w2 (M > 64)!
-    const bool allow_nv4_w2_fp8 = (w2.dtype == WeightDType::FP8 && ((w2.nv4_pf_group & v107_nv4_pf_mask()) != 0));
+    // V9 Wave A3 / V10.7 / V11: Fused Clamped-ReLU^2 + WHT-16 + NVFP4 Pack + cublasLt for WHT16_NVFP4 (or FP8 WHT16-prefill shadow) FFN w2 (M > 64)!
+    const bool v11_shw2_wht16_shadow = (w2.dtype == WeightDType::FP8 &&
+                                        w2.wht16.s_ue4m3_swiz != nullptr &&
+                                        ((w2.nv4_pf_group & 0x01) != 0) &&
+                                        use_v11_pf_wht16_shw2());
+    const bool allow_nv4_w2_fp8 = (w2.dtype == WeightDType::FP8 &&
+                                   (v11_shw2_wht16_shadow || ((w2.nv4_pf_group & v107_nv4_pf_mask()) != 0)));
     if (opts_.use_nvfp4_prefill && M > (opts_.use_prefill_v8 ? 64 : 31) &&
         (w2.is_wht16() || allow_nv4_w2_fp8) && w2.wht16.s_ue4m3_swiz != nullptr) {
         if (!nvfp4_prefill_ctx_) {
@@ -7100,9 +7235,17 @@ void NemoChonkEngine::run_ffn_pair(
                         run_linear(w1, X ? (X + static_cast<size_t>(off) * w1.in_dim) : nullptr,
                                    mid, sub_M, false, false, false, d_ext_wht16_amax, nullptr,
                                    slice_nv4_x(off), slice_nv4_sc(off), ext_nv4_gscale);
-                        ffn_st = nv4->gemm_nvfp4_clamped_relu2_wht16_fused_to_bf16(
-                            view, mid, Y + static_cast<size_t>(off) * w2.out_dim,
-                            sub_M, sub_pad, cfg_.squared_relu_tanh_clamp_scale, stream_);
+                        if (sub_pad < 32) {
+                            const size_t sub_numel = static_cast<size_t>(sub_M) * w1.out_dim;
+                            clamped_relu2_bf16_kernel<<<(sub_numel + 255) / 256, 256, 0, stream_>>>(
+                                mid, mid, sub_numel, cfg_.squared_relu_tanh_clamp_scale);
+                            run_linear(w2, mid, Y + static_cast<size_t>(off) * w2.out_dim, sub_M, false);
+                            ffn_st = CUBLAS_STATUS_SUCCESS;
+                        } else {
+                            ffn_st = nv4->gemm_nvfp4_clamped_relu2_wht16_fused_to_bf16(
+                                view, mid, Y + static_cast<size_t>(off) * w2.out_dim,
+                                sub_M, sub_pad, cfg_.squared_relu_tanh_clamp_scale, stream_);
+                        }
                         if (ffn_st != CUBLAS_STATUS_SUCCESS) break;
                     }
                 } else {
@@ -7112,11 +7255,19 @@ void NemoChonkEngine::run_ffn_pair(
                         for (int off = 0; off < M; off += 4096) {
                             const int sub_M = std::min(4096, M - off);
                             const int sub_pad = ((sub_M + 15) & ~15);
-                            ffn_st = nv4->gemm_nvfp4_clamped_relu2_wht16_fused_to_bf16(
-                                view,
-                                mid + static_cast<size_t>(off) * w2.in_dim,
-                                Y + static_cast<size_t>(off) * w2.out_dim,
-                                sub_M, sub_pad, cfg_.squared_relu_tanh_clamp_scale, stream_);
+                            __nv_bfloat16* mid_sub = mid + static_cast<size_t>(off) * w2.in_dim;
+                            __nv_bfloat16* y_sub   = Y + static_cast<size_t>(off) * w2.out_dim;
+                            if (sub_pad < 32) {
+                                const size_t sub_numel = static_cast<size_t>(sub_M) * w1.out_dim;
+                                clamped_relu2_bf16_kernel<<<(sub_numel + 255) / 256, 256, 0, stream_>>>(
+                                    mid_sub, mid_sub, sub_numel, cfg_.squared_relu_tanh_clamp_scale);
+                                run_linear(w2, mid_sub, y_sub, sub_M, false);
+                                ffn_st = CUBLAS_STATUS_SUCCESS;
+                            } else {
+                                ffn_st = nv4->gemm_nvfp4_clamped_relu2_wht16_fused_to_bf16(
+                                    view, mid_sub, y_sub,
+                                    sub_M, sub_pad, cfg_.squared_relu_tanh_clamp_scale, stream_);
+                            }
                             if (ffn_st != CUBLAS_STATUS_SUCCESS) break;
                         }
                     } else {
@@ -7607,9 +7758,13 @@ void NemoChonkEngine::run_gdp(int layer_slot, int seq_slot, const __nv_bfloat16*
                 }
             }
             const int M_pad = ((T + 15) & ~15);
+            const bool wo_v11_wht16_shadow = (w.wo.dtype == WeightDType::FP8) &&
+                                             (w.wo.wht16.s_ue4m3_swiz != nullptr) &&
+                                             use_v11_pf_wht16_gdpwo();
             const bool wo_nv4_override = opts_.use_nvfp4_prefill &&
-                                         (w.wo.wht16.s_ue4m3_swiz != nullptr || w.wo.nvfp4.w_e2m1 != nullptr) &&
-                                         ((w.wo.nv4_pf_group & v107_nv4_pf_mask()) != 0);
+                                         (wo_v11_wht16_shadow ||
+                                          ((w.wo.wht16.s_ue4m3_swiz != nullptr || w.wo.nvfp4.w_e2m1 != nullptr) &&
+                                           ((w.wo.nv4_pf_group & v107_nv4_pf_mask()) != 0)));
             // run_linear stays on decode/HMMA for M<=64, so fused quantized X is only valid for T>64.
             const bool fuse_wo_mxfp8 = opts_.use_prefill_v8 && !use_fitq_wo && !wo_nv4_override &&
                                        w.wo.dtype == WeightDType::FP8 && T > 64 &&

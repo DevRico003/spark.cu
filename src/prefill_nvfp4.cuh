@@ -1803,11 +1803,17 @@ public:
             { 3072,  9216,  3072}, // EAGLE-3 3-Tap fc_3tap (WHT16_NVFP4, M > 64)
         };
         static constexpr int kPrefillOnlyMBuckets[] = {4096, 2048, 1024, 512, 256, 128};
-        // Large-M (8192), contiguous/fused GDP, and DFlash2 shapes kept at their exact buckets
+        // Large-M (8192), contiguous/fused GDP, WHT16-shadow Shared/GDP, and DFlash2 shapes kept at their exact buckets
         static constexpr struct { int M, N, K, ldc; } kLargeAndSpecialShapes[] = {
             {4096,  9216,  3072,  9216}, // 32x GDP wqkv_gate (contiguous 2-split, ldc=9216)
             {8192,  9216,  3072,  9216}, // 32x GDP wqkv_gate M=8192 (contiguous 2-split, ldc=9216)
-            {8192,  3072,  1536,  3072}, // 32x GDP wo M=8192 (V11 SPARK_V11_PF_GDP_WO_8K)
+            {8192,  3072,  1536,  3072}, // 24x/32x GDP wo M=8192 (V11 WHT16-NVFP4 shadow + SPARK_V11_PF_GDP_WO_8K)
+            {8192,  3072,  4096,  3072}, // 24x/28x Shared w2 / 8x DSA wo M=8192 (V11 WHT16-NVFP4 shadow)
+            {8192,  4096,  3072,  4096}, // 24x/28x Shared w1 M=8192
+            {8192,  4608,  3072,  4608}, // 8x DSA wqkv M=8192
+            {8192,  3072,   768,  3072}, // 28x MoE up_proj M=8192
+            {8192,   768,  3072,   768}, // 28x MoE down_proj M=8192
+            {8192, 12288,  3072, 12288}, // 4x Dense w1 M=8192
             {8192, 18432,  3072, 18432}, // 32x GDP wqkv_gate M=8192 (single-call N=18432)
             {8192,  6144,  3072, 18432}, // 32x GDP wqkv_gate M=8192 (strided 3-split fallback)
             {8192,    96,  3072,    96}, // 32x GDP w_decay_beta WHT16-NVFP4 reuse_x M=8192
@@ -1816,7 +1822,7 @@ public:
             {2048,  3072, 15360,  3072}, // DFlash2 fc (5 * 3072 = 15360)
         };
         if (!ensure_w_cap(18560, 3072) || !ensure_w_cap(3072, 15360) ||
-            !ensure_x_cap(8192, 3072)  || !ensure_x_cap(4096, 15360)) {
+            !ensure_x_cap(8192, 4096)  || !ensure_x_cap(4096, 15360)) {
             return;
         }
         size_t need_y = 0;
@@ -1858,19 +1864,11 @@ public:
         // Populate non-zero finite E2M1 (0x22 = +1.0), UE4M3 (0x38 = +1.0) & d_alpha_ = 1.0f
         // so epilogue writes realistic finite BF16 values during boost-clock autotuning!
         static constexpr float kAlphaOne = 1.0f;
-        const size_t x_data_fill =
-            (nvfp4_data_bytes(8192, 3072) > nvfp4_data_bytes(4096, 12288))
-                ? nvfp4_data_bytes(8192, 3072)
-                : nvfp4_data_bytes(4096, 12288);
-        const size_t x_scale_fill =
-            (nvfp4_scale_bytes(8192, 3072) > nvfp4_scale_bytes(4096, 12288))
-                ? nvfp4_scale_bytes(8192, 3072)
-                : nvfp4_scale_bytes(4096, 12288);
         cudaMemcpyAsync(d_alpha_, &kAlphaOne, sizeof(float), cudaMemcpyHostToDevice, stream);
         cudaMemsetAsync(d_w_e2m1_,   0x22, w_data_cap_,  stream);
         cudaMemsetAsync(d_w_scales_, 0x38, w_scale_cap_, stream);
-        cudaMemsetAsync(d_x_e2m1_,   0x22, x_data_fill,  stream);
-        cudaMemsetAsync(d_x_scales_, 0x38, x_scale_fill, stream);
+        cudaMemsetAsync(d_x_e2m1_,   0x22, x_data_cap_,  stream);
+        cudaMemsetAsync(d_x_scales_, 0x38, x_scale_cap_, stream);
         // V11 Boost-Locked Order: tune Large-M (8192/4096) GDP/DFlash shapes FIRST while GB10
         // is at settled peak boost clock (NEVER after tiny M=64..128 shapes let P-state drop!),
         // eliminating the boot-to-boot 150 ms vs 216 ms (-61 ms!) 32x GDP Projections swing!
@@ -2367,14 +2365,16 @@ public:
 
 private:
     static int m_bucket(int M) {
-        if (M <= 64)   return 64;
-        if (M <= 128)  return 128;
-        if (M <= 256)  return 256;
-        if (M <= 512)  return 512;
-        if (M <= 1024) return 1024;
-        if (M <= 2048) return 2048;
-        if (M <= 4096) return 4096;
-        if (M <= 8192) return 8192;
+        if (M <= 64)    return 64;
+        if (M <= 128)   return 128;
+        if (M <= 256)   return 256;
+        if (M <= 512)   return 512;
+        if (M <= 1024)  return 1024;
+        if (M <= 2048)  return 2048;
+        if (M <= 4096)  return 4096;
+        if (M <= 8192)  return 8192;
+        if (M <= 16384) return 16384;
+        if (M <= 32768) return 32768;
         return ((M + 4095) / 4096) * 4096;
     }
 

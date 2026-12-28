@@ -3851,6 +3851,7 @@ int main(int argc, char** argv) {
     bool set_v10_dyn_morph_c11 = false; bool val_v10_dyn_morph_c11 = true;
     bool set_global_sam = false; bool val_global_sam = true;
     bool set_stoch_draft_t_scale = false; float val_stoch_draft_t_scale = 0.80f;
+    bool set_v11_pf_wht16_shadows = false; bool val_v11_pf_wht16_shadows = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -3984,6 +3985,7 @@ int main(int argc, char** argv) {
             if (set_v10_dyn_morph_c11) opts.v10_dyn_morph_c11 = val_v10_dyn_morph_c11;
             if (set_global_sam) opts.enable_global_sam = val_global_sam;
             if (set_stoch_draft_t_scale) opts.stoch_draft_temp_scale = val_stoch_draft_t_scale;
+            if (set_v11_pf_wht16_shadows) opts.v11_pf_wht16_shadows = val_v11_pf_wht16_shadows;
             if (set_v10_turbo_adaptive && val_v10_turbo_adaptive) {
                 if (!set_moe_k_min) opts.moe_k_min = 6;
                 if (!set_moe_k_sched) opts.moe_k_schedule = 6;
@@ -4012,6 +4014,8 @@ int main(int argc, char** argv) {
         else if (a == "--global-sam") { opts.enable_global_sam = true; set_global_sam = true; val_global_sam = true; }
         else if (a == "--no-global-sam") { opts.enable_global_sam = false; set_global_sam = true; val_global_sam = false; }
         else if (a == "--stoch-draft-temp-scale" && i + 1 < argc) { opts.stoch_draft_temp_scale = std::stof(argv[++i]); set_stoch_draft_t_scale = true; val_stoch_draft_t_scale = opts.stoch_draft_temp_scale; }
+        else if (a == "--v11-pf-wht16-shadows") { opts.v11_pf_wht16_shadows = true; set_v11_pf_wht16_shadows = true; val_v11_pf_wht16_shadows = true; }
+        else if (a == "--no-v11-pf-wht16-shadows") { opts.v11_pf_wht16_shadows = false; set_v11_pf_wht16_shadows = true; val_v11_pf_wht16_shadows = false; }
         else if (a == "--w1-bitplane-c" && i + 1 < argc) { opts.w1_bitplane_c = std::stof(argv[++i]); set_w1_bp_c = true; val_w1_bp_c = opts.w1_bitplane_c; }
         else if (a == "--w1-bitplane-csign" && i + 1 < argc) { opts.w1_bitplane_csign = std::stof(argv[++i]); set_w1_bp_csign = true; val_w1_bp_csign = opts.w1_bitplane_csign; }
         else if (a == "--w1-bitplane-inplace") { opts.w1_bitplane_inplace = true; set_w1_bp_inplace = true; val_w1_bp_inplace = true; }
@@ -4184,7 +4188,7 @@ int main(int argc, char** argv) {
                 "       [--dump-dflash2-5tap <tokens.bin> <out_5tap.bin>] [--dump-dflash2-topk 0..32]\n"
                 "       [--quant-{gdp,dsa,shared,dense,latent,lm-head} bf16|fp8|mxfp4|int4|nvfp4|w3|q3nl|q2nl] [--sym-int4|--no-sym-int4]\n"
                 "       [--quant-moe mxfp4|q3nl|q2nl] [--moe-wht64-file <path>] [--free-mxfp4-prefill]\n"
-                "       [--dflash <dir>] [--dflash-block 4..16] [--quant-dflash bf16|fp8|int4|q3nl]\n"
+                "       [--dflash <dir>] [--dflash-block 4..16 (default 8; 16 on v11-*)] [--quant-dflash bf16|fp8|int4|q3nl]\n"
                 "       [--verify-golden <dir>] [--verify-vision <png> <bin>] [--profile] [--profile-prefill]\n"
                 "       [--mtp 0|3|4|5|6] [--max-seq 16384..1048576] [--prompt \"Hello\"] [--max-tokens 64]\n", argv[0]);
             return is_help ? 0 : 1;

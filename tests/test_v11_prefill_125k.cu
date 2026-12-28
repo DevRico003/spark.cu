@@ -29,7 +29,9 @@
 #include "kernels_pdl_gdp_v8.cuh"
 #include "kernels_prefill_v8.cuh"
 #include "kernels_sm121_prefill.cuh"
+#include "kernels_nvfp4_wht16.cuh"
 #include "prefill_mxfp8.cuh"
+#include "prefill_nvfp4.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -917,6 +919,139 @@ bool run_test4_layernorm_mxfp8_to_mxfp8() {
     return all_ok;
 }
 
+// ============================================================================
+// TEST 5: Prefill-Only 19-Step MSE WHT16-NVFP4 Shadow Parity vs Exact MXFP8
+//         Verifies BOTH:
+//           (a) shared_w2 [N=3072, K=4096]: dequant_fp8_ue8m0_to_bf16_kernel ->
+//               quantize_bf16_to_wht16_nvfp4 -> gemm_nvfp4_clamped_relu2_wht16_fused_to_bf16
+//               vs CublasLtMxfp8Context::gemm_mxfp8_after_clamped_relu2_to_bf16
+//           (b) GDP wo    [N=3072, K=1536]: dequant_fp8_ue8m0_to_bf16_kernel ->
+//               quantize_bf16_to_wht16_nvfp4 -> gemm_nvfp4_wht16_fused_to_bf16
+//               vs CublasLtMxfp8Context::gemm_mxfp8_to_bf16
+//         Gate: cosine >= 0.995 on both projections + zero NaN/Inf!
+// ============================================================================
+bool run_test5_wht16_shadow_parity() {
+    std::printf("\n====================================================================\n");
+    std::printf("[TEST 5] Prefill-Only 19-Step MSE WHT16-NVFP4 Shadows vs Exact MXFP8\n");
+    std::printf("====================================================================\n");
+
+    CublasLtMxfp8Context mxfp8;
+    CublasLtNvfp4Context nv4;
+    if (!mxfp8.init(8192, 4096, 4096) || !nv4.init(4096, 4096, 8192, 4096)) {
+        std::fprintf(stderr, "  FAIL: failed to init CublasLtMxfp8Context / CublasLtNvfp4Context\n");
+        return false;
+    }
+    mxfp8.set_autotune_enabled(false);
+    nv4.set_autotune_enabled(false);
+
+    std::mt19937 rng(0x55667788u);
+    auto test_proj = [&](const char* label, int M, int N, int K, bool clamped_relu2) -> bool {
+        const int M_pad = (M + 15) & ~15;
+        const size_t x_elems = static_cast<size_t>(M) * K;
+        const size_t w_elems = static_cast<size_t>(N) * K;
+        const size_t y_elems = static_cast<size_t>(M) * N;
+
+        std::normal_distribution<float> dist_w(0.0f, 0.04f);
+        std::normal_distribution<float> dist_x(0.0f, 1.0f);
+        std::vector<__nv_bfloat16> h_W(w_elems), h_X(x_elems);
+        for (auto& v : h_W) v = __float2bfloat16_rn(dist_w(rng));
+        for (auto& v : h_X) v = __float2bfloat16_rn(dist_x(rng));
+
+        __nv_bfloat16 *d_W_bf16 = nullptr, *d_W_deq = nullptr, *d_X = nullptr;
+        __nv_bfloat16 *d_Y_ref = nullptr, *d_Y_got = nullptr;
+        uint8_t *d_W_fp8 = nullptr, *d_S_ue8m0 = nullptr, *d_X_e4m3 = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_W_bf16,  w_elems * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_W_deq,   w_elems * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_X,       x_elems * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_Y_ref,   static_cast<size_t>(M_pad) * N * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_Y_got,   static_cast<size_t>(M_pad) * N * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_W_fp8,   w_elems));
+        CHECK_CUDA(cudaMalloc(&d_S_ue8m0, w_elems >> 5));
+        CHECK_CUDA(cudaMalloc(&d_X_e4m3,  static_cast<size_t>(M_pad) * K));
+
+        CHECK_CUDA(cudaMemcpy(d_W_bf16, h_W.data(), w_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_X,      h_X.data(), x_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+
+        // 1) Quantize BF16 -> exact checkpoint MXFP8 (w_fp8 + s_ue8m0 + pre-swizzled scales)
+        const size_t total_blocks = w_elems >> 5;
+        quantize_bf16_online_to_mxfp8_kernel<<<static_cast<int>((total_blocks + 7) / 8), 256>>>(
+            d_W_bf16, d_W_fp8, d_S_ue8m0, N, K);
+        uint8_t* d_W_sf_swiz = mxfp8_preswizzle_wsf_alloc(d_S_ue8m0, N, K, nullptr);
+
+        // 2) Pack prefill-only 19-step MSE WHT16-NVFP4 shadow via exact model.cu load path:
+        //    dequant_fp8_ue8m0_to_bf16_kernel -> quantize_bf16_to_wht16_nvfp4
+        Wht16Nvfp4Weight wht16{};
+        if (!alloc_wht16_nvfp4_weight(N, K, wht16, /*pad_pf=*/true)) {
+            std::fprintf(stderr, "  FAIL [%s]: alloc_wht16_nvfp4_weight\n", label);
+            if (d_W_sf_swiz) cudaFree(d_W_sf_swiz);
+            cudaFree(d_W_bf16); cudaFree(d_W_deq); cudaFree(d_X);
+            cudaFree(d_Y_ref);  cudaFree(d_Y_got);
+            cudaFree(d_W_fp8);  cudaFree(d_S_ue8m0); cudaFree(d_X_e4m3);
+            return false;
+        }
+        const size_t deq_thds = total_blocks * 4;
+        dequant_fp8_ue8m0_to_bf16_kernel<<<static_cast<int>((deq_thds + 255) / 256), 256>>>(
+            d_W_fp8, d_S_ue8m0, d_W_deq, total_blocks);
+        CHECK_CUDA(quantize_bf16_to_wht16_nvfp4(d_W_deq, N, K, wht16, nullptr));
+
+        Nvfp4PackedWeight view{};
+        view.w_e2m1         = wht16.w_e2m1;
+        view.s_ue4m3        = wht16.s_ue4m3_swiz;
+        view.d_global_scale = wht16.d_global_scale;
+        view.N              = N;
+        view.K              = K;
+        view.is_rotated     = false;
+
+        // 3) Run exact MXFP8 reference vs WHT16-NVFP4 prefill shadow
+        cublasStatus_t st_ref = CUBLAS_STATUS_SUCCESS;
+        cublasStatus_t st_got = CUBLAS_STATUS_SUCCESS;
+        if (clamped_relu2) {
+            st_ref = mxfp8.gemm_mxfp8_after_clamped_relu2_to_bf16(
+                d_W_fp8, d_S_ue8m0, d_X, d_X_e4m3, d_Y_ref, M, M_pad, N, K, 16.0f, nullptr, d_W_sf_swiz);
+            st_got = nv4.gemm_nvfp4_clamped_relu2_wht16_fused_to_bf16(
+                view, d_X, d_Y_got, M, M_pad, 16.0f, nullptr);
+        } else {
+            st_ref = mxfp8.gemm_mxfp8_to_bf16(
+                d_W_fp8, d_S_ue8m0, d_X, d_X_e4m3, d_Y_ref, M, M_pad, N, K, nullptr, false, nullptr, d_W_sf_swiz);
+            st_got = nv4.gemm_nvfp4_wht16_fused_to_bf16(
+                view, d_X, d_Y_got, M, M_pad, nullptr, false, 256.0f, nullptr, 1.0f, true);
+        }
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        std::vector<__nv_bfloat16> hy_ref(y_elems), hy_got(y_elems);
+        CHECK_CUDA(cudaMemcpy(hy_ref.data(), d_Y_ref, y_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hy_got.data(), d_Y_got, y_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+
+        double dot = 0.0, nr = 0.0, ng = 0.0;
+        size_t nan_inf = 0;
+        for (size_t i = 0; i < y_elems; ++i) {
+            const float a = __bfloat162float(hy_ref[i]);
+            const float b = __bfloat162float(hy_got[i]);
+            if (!std::isfinite(a) || !std::isfinite(b)) { ++nan_inf; continue; }
+            dot += static_cast<double>(a) * static_cast<double>(b);
+            nr  += static_cast<double>(a) * static_cast<double>(a);
+            ng  += static_cast<double>(b) * static_cast<double>(b);
+        }
+        const double cosine = (nr > 0.0 && ng > 0.0) ? (dot / (std::sqrt(nr) * std::sqrt(ng))) : 0.0;
+        const bool ok = (st_ref == CUBLAS_STATUS_SUCCESS && st_got == CUBLAS_STATUS_SUCCESS &&
+                         nan_inf == 0 && cosine >= 0.995);
+        std::printf("  %-18s [M=%4d N=%4d K=%4d]: cos=%.6f nan=%zu st=(%d,%d) -> %s\n",
+                    label, M, N, K, cosine, nan_inf, int(st_ref), int(st_got), ok ? "PASS" : "FAIL");
+
+        free_wht16_nvfp4_weight(wht16);
+        if (d_W_sf_swiz) cudaFree(d_W_sf_swiz);
+        cudaFree(d_W_bf16); cudaFree(d_W_deq); cudaFree(d_X);
+        cudaFree(d_Y_ref);  cudaFree(d_Y_got);
+        cudaFree(d_W_fp8);  cudaFree(d_S_ue8m0); cudaFree(d_X_e4m3);
+        return ok;
+    };
+
+    bool all_ok = true;
+    all_ok &= test_proj("shared_w2_relu2", 1024, 3072, 4096, true);
+    all_ok &= test_proj("gdp_wo_wht16",    1024, 3072, 1536, false);
+    return all_ok;
+}
+
 } // namespace
 
 int main() {
@@ -925,6 +1060,7 @@ int main() {
     ok &= run_test2_dsa_g2_mxfp8();
     ok &= run_test3_gdp_wy_no_hint();
     ok &= run_test4_layernorm_mxfp8_to_mxfp8();
+    ok &= run_test5_wht16_shadow_parity();
     std::printf("\n====================================================================\n");
     std::printf("test_v11_prefill_125k OVERALL: %s\n", ok ? "PASS" : "FAIL");
     std::printf("====================================================================\n");

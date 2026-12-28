@@ -223,7 +223,7 @@ struct EngineOptions {
     std::string nonmoe_wht64_file;   // V5: path to offline Hessian-LDLQ nonmoe_wht64_ldlq.bin (SNM1 format!)
     bool keep_mxfp4_prefill = true;  // Keep MXFP4 slabs for T>16 W4A4 prefill (false frees ~46 GiB VRAM!)
     std::string dflash_dir;          // V5/V10.4: optional DFlash2 parallel block-diffusion drafter directory (--dflash)
-    int dflash_block_size = 8;       // V5/V10.4: DFlash2 verify block size in 4..16 (--dflash-block, default 8)
+    int dflash_block_size = 8;       // V5/V10.4: DFlash2 verify block size in 4..16 (--dflash-block, default 8; 16 on v11-*)
     WeightDType quant_dflash = WeightDType::WHT16_NVFP4; // V10.4: Blackwell NVFP4 DFlash2 layer quant (--quant-dflash bf16|fp8|int4|nvfp4|q3nl)
     std::string eagle3_mtp_patch;    // V7: optional --eagle3-mtp <patch.safetensors> overlay for mtp_* + mtp_fc_3tap!
     // V8 Blackwell SM121a Architecture Flags (all default OFF for 100% v7 backward compatibility; ON in v8-lossless!)
@@ -285,6 +285,7 @@ struct EngineOptions {
     float stoch_draft_temp_scale = 0.80f; // Decoupled draft temp T_d = scale * T for Wave 5C Block/Tree5 exact T>0 verify (0.0000 KL!)
     bool  use_int8_wideres_prefill = true;  // Group-32 INT8 wide residual for T >= 1024 (-41.5 ms at 8K, verified 0.657 NLL!)
     bool  cert_lm_head = false;             // V11 Wave 2A: Bijective 0-ULP Certified AffQ4 LM Head (default ON for v11-lossless)
+    bool  v11_pf_wht16_shadows = false;     // V11 Prefill-Only 19-step MSE WHT16-NVFP4 shadows on 24/28 shared_w2 + 24/32 smooth GDP wo (T<=64 stays exact FP8!)
     bool verbose = true;
 
     // Convenience preset factory: "exact" | "fp8" | "turbo" | "e32" | "ultra" | "hyper"
@@ -538,22 +539,30 @@ struct EngineOptions {
         } else if (name == "v11-lossless") {
             // V11 Certified True-Lossless Frontier Champion:
             //   - Exact k=10 routing + 0-ULP Certified Bijective AffQ4 LM Head (with DFlash2 top-4 seeds + early-reject)
+            //   - Keeps shared_w2 and GDP wo in 100% exact MXFP8 (v11_pf_wht16_shadows=false); DFlash2 defaults to B=16 ladder!
             //   - All verified V11 GB10 winners: PR #22/#23, Issue #21 fixes, Prefill 12K+ (Split-2 GDP + M=8K wo +
             //     Direct WideResid->WHT16-NVFP4 + scMXFP8 + DSA-MQA-MXFP8 + up_proj L2), DoSA++ Super-Box (>= 8192).
             o = from_preset("v10-lossless");
             o.cert_lm_head = true;
+            o.v11_pf_wht16_shadows = false;
+            o.dflash_block_size = 16;
         } else if (name == "v11-crown") {
             // V11-Crown Zero-Extra-File Frontier Champion:
             //   - Edge-protected adaptive routing (k_min=6, sched=6) + fast W2 3-tier shortlist LM head
-            //   - All verified V11 GB10 Prefill 12K+ & DoSA++ Super-Box (>= 8192) winners; 0 extra quant files!
+            //   - Prefill-only 19-step MSE WHT16-NVFP4 shadows on 24/28 smooth shared_w2 + 24/32 smooth GDP wo (decode T<=64 stays 100% exact FP8!)
+            //   - DFlash2 defaults to B=16 ({8, 12, 16} adaptive router ladder); 0 extra quant files!
             o = from_preset("v10-crown");
             o.cert_lm_head = false;
+            o.v11_pf_wht16_shadows = true;
+            o.dflash_block_size = 16;
         } else if (name == "v11-turbo") {
             // V11-Turbo NonMoE Hessian-FITQ + Native MXFP4 MoE Champion (1.15 GiB patch, 12/12 Quality, 20/20 Fidelity):
             //   - Pair with --fitq-eora v11_fitq_nonmoe_hessian_patch.bin (only 1.15 GiB VRAM; MoE stays native MXFP4!)
-            //   - Includes edge-protected adaptive routing (k_min=6) + fitq_max_m=16 single-read + Prefill 12K+ + DoSA++!
+            //   - Includes edge-protected adaptive routing (k_min=6) + fitq_max_m=16 single-read + Prefill 12.2K+ WHT16 shadows + DoSA++ + DFlash2 B=16!
             o = from_preset("v10-fitq-turbo");
             o.cert_lm_head = false;
+            o.v11_pf_wht16_shadows = true;
+            o.dflash_block_size = 16;
             o.fitq_nonmoe = true;
             o.fitq_w1 = false;
             o.fitq_w2 = false;
@@ -1815,6 +1824,8 @@ private:
     uint32_t* d_wr_wht16_amax_ = nullptr;       // [1] V10.4 exact 0-ULP post-WHT16 amax emitted by WideResid
     float* d_wr_nv4_gscale_ = nullptr;          // [1] V11 WideResid direct WHT16-NVFP4 global scale (fixed_amax/2688)
     void* ensure_mxfp8_prefill_ctx();
+    bool use_v11_pf_wht16_shw2() const;
+    bool use_v11_pf_wht16_gdpwo() const;
     __nv_bfloat16* d_prefill_w_bf16_ = nullptr; // [18432 * 3072] reusable dequant buf for cuBLAS prefill GEMM
     int32_t* d_moe_pf_offsets_ = nullptr;       // [513] GPU CSR offsets for E=512 MoE prefill
     uint32_t* d_moe_pf_tile_offsets_ = nullptr; // [513] GPU tile offsets per expert for zero-sync L2-wave slicing
