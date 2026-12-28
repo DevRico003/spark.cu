@@ -259,6 +259,26 @@ public:
     void free_slot(int32_t) override {}
 };
 
+// Backend whose prefill actually takes wall time (50 ms sleep), so a queue_ms
+// recorded after prefill would be >=50 ms while admission-time queue_ms stays ~0.
+class PrefillSleepBackend : public IBatchBackend {
+public:
+    int32_t max_batch_size() const override { return 1; }
+    PrefillResult prefill_slot(int32_t, const std::vector<int32_t>&, const SamplingParams&,
+                               const std::vector<ImageAttachment>&) override {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        PrefillResult pr;
+        pr.first_token = 2; // EOS: request finishes on first token
+        pr.prefill_ms = 50.0;
+        pr.ok = true;
+        return pr;
+    }
+    std::vector<BatchStepOutput> step_batch(const std::vector<SlotDescriptor>& s) override {
+        BatchStepOutput o; o.slot_id = s[0].slot_id; o.token_id = 2; return {o};
+    }
+    void free_slot(int32_t) override {}
+};
+
 static std::string raw_http_call(int port, const std::string& raw_req) {
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return {};
@@ -843,6 +863,28 @@ int main(int argc, char** argv) {
         CHECK(st2.completion_tokens > 0);
         sched.stop();
         std::printf("[PASS] step_batch exception fails the request and keeps the scheduler alive (#3)\n");
+    }
+
+    // 10. queue_ms is enqueue->admission only: with a 50 ms prefill, queue_ms
+    //     must stay well below the prefill duration (old code recorded it after
+    //     prefill and inflated queue time by the full prefill).
+    {
+        PrefillSleepBackend backend;
+        SchedulerConfig cfg;
+        cfg.max_batch = 1;
+        ContinuousBatchScheduler sched(backend, cfg);
+        sched.start();
+        ScheduledRequest req;
+        req.request_id = "queue-timing";
+        req.prompt_ids = {1, 2, 3};
+        req.sampling.max_tokens = 10;
+        GenerationStats st;
+        sched.submit_and_stream(std::move(req), [](int32_t) { return true; }, st);
+        sched.stop();
+        CHECK(st.prefill_ms >= 49.0);
+        CHECK(st.queue_ms < 25.0);
+        std::printf("[PASS] queue_ms excludes prefill time (queue_ms=%.2f < prefill_ms=%.2f)\n",
+                    st.queue_ms, st.prefill_ms);
     }
 
     std::printf("ALL CONTINUOUS BATCHING SCHEDULER TESTS PASSED!\n");

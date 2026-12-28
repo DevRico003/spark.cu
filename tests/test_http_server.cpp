@@ -143,6 +143,26 @@ int main(int argc, char** argv) {
         std::printf("[PASS] GET /v1/models\n");
     }
 
+    // 2b. GET /metrics before any traffic: histograms must already expose all
+    //     buckets at count 0 (initialized in the constructor, not lazily).
+    {
+        auto r = raw_http_call(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(r.find("200 OK") != std::string::npos);
+        CHECK(r.find("spark_cu_requests_total 0") != std::string::npos);
+        CHECK(r.find("vllm:request_success{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 0") != std::string::npos);
+        CHECK(r.find("vllm:time_to_first_token_seconds_bucket{le=\"0.005\",model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 0") != std::string::npos);
+        CHECK(r.find("vllm:time_to_first_token_seconds_bucket{le=\"300\",model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 0") != std::string::npos);
+        CHECK(r.find("vllm:time_to_first_token_seconds_bucket{le=\"+Inf\",model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 0") != std::string::npos);
+        CHECK(r.find("vllm:time_to_first_token_seconds_count{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 0") != std::string::npos);
+        CHECK(r.find("vllm:e2e_request_latency_seconds_bucket{le=\"0.005\",model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 0") != std::string::npos);
+        CHECK(r.find("vllm:request_queue_time_seconds_bucket{le=\"300\",model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 0") != std::string::npos);
+        CHECK(r.find("vllm:request_prompt_tokens_bucket{le=\"1\",model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 0") != std::string::npos);
+        CHECK(r.find("vllm:request_prompt_tokens_bucket{le=\"1048576\",model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 0") != std::string::npos);
+        CHECK(r.find("vllm:request_prompt_tokens_count{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 0") != std::string::npos);
+        CHECK(r.find("vllm:request_generation_tokens_bucket{le=\"1048576\",model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 0") != std::string::npos);
+        std::printf("[PASS] GET /metrics pre-traffic: all histogram buckets exposed at count 0\n");
+    }
+
     // 3. POST /v1/chat/completions (non-streaming + reasoning_effort + tools)
     {
         const std::string body =

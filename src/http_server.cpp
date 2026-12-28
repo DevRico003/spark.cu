@@ -1155,7 +1155,7 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
         oss << "# HELP " << name << " " << help << "\n# TYPE " << name << " histogram\n";
         char le_buf[32];
         for (size_t i = 0; i < h.buckets.size(); ++i) {
-            std::snprintf(le_buf, sizeof(le_buf), "%.17g", h.buckets[i]);
+            std::snprintf(le_buf, sizeof(le_buf), "%.10g", h.buckets[i]);
             oss << name << "_bucket{le=\"" << le_buf << "\",model_name=\"" << cfg_.model_id
                 << "\"} " << h.counts[i] << "\n";
         }
