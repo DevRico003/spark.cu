@@ -6720,6 +6720,7 @@ __global__ void __launch_bounds__(256, 3) dsa_indexer_select_topk_fast_v107_kern
                 if (sh_chosen_cnt == 1u && sh_rem == 1) {
                     const uint32_t pfx = sh_pfx;
                     const uint32_t pm  = kPfxMasks[pass];
+                    __syncthreads();
                     for (int i = tid; i < n_m; i += 256) {
                         const uint32_t key = s_mid_key[i];
                         if ((key & pm) == pfx) sh_pfx = key;
@@ -6751,6 +6752,7 @@ __global__ void __launch_bounds__(256, 3) dsa_indexer_select_topk_fast_v107_kern
 
         uint32_t thresh_idx = 0xFFFFFFFFu;
         if (has_ties) {
+            __syncthreads();
             const bool fit21 = (seq_len <= (1 << 21));
             if (tid == 0) {
                 sh_pfx = fit21 ? 0xFFE00000u : 0u;
