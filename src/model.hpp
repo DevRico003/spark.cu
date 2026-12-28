@@ -1832,7 +1832,8 @@ private:
     int       dosa_max_cands_stride_ = 0;
     bool      dosa_dpos_v11_ = false;
     bool      dosa_superbox_v11_ = false;
-    int       dosa_min_seq_v11_ = 4096;
+    bool      dosa_long_ctx_active_ = true;
+    int       dosa_min_seq_v11_ = 8192;
     // V10 2L Pretrained-DFlash-MTP (mtp_layers.0 + layers.64) + 9.85 MiB L2 DSpark state
     struct DFlashV10State {
         bool loaded = false;

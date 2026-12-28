@@ -4881,9 +4881,9 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
     }();
     dosa_min_seq_v11_ = []() {
         const char* e = std::getenv("SPARK_V11_DOSA_MIN_SEQ");
-        if (!e) return 4096;
+        if (!e) return 8192;
         const int v = std::atoi(e);
-        return (v >= 2048) ? v : 4096;
+        return (v >= 2048) ? v : 8192;
     }();
     const int max_sb_per_seq = (max_pages_per_seq_ + kDosaSuperBoxPages - 1) / kDosaSuperBoxPages;
 
@@ -8493,7 +8493,7 @@ void NemoChonkEngine::run_dsa(
                         max_pages_per_seq_, st.dosa_superbox_stride);
                 }
             }
-            if (opts_.dosa_v10 && dosa_dpos_v11_ && st.dosa_page_minmax != nullptr &&
+            if (opts_.dosa_v10 && dosa_dpos_v11_ && dosa_long_ctx_active_ && st.dosa_page_minmax != nullptr &&
                 d_dosa_page_ub_ != nullptr && T <= 16) {
                 if (dosa_superbox_v11_ && st.dosa_slot_superbox(seq_slot) != nullptr) {
                     launch_dosa_superbox_topk2048_48sm_v11(
@@ -16291,8 +16291,10 @@ void NemoChonkEngine::step_dflash_fused_c1(
     const int Vd_df = mtp_w2_scan_rows(allow_shortlist, slot);
     const bool lat_tier = (allow_shortlist && slot_use_latin_tier_[slot]);
     const bool b1_tier  = (allow_shortlist && slot_use_band1_tier_[slot]);
-    const int key = (slot << 6) | (allow_shortlist ? 1 : 0) | (use_shortlist_lm ? 2 : 0) |
-                    (fast_lm ? 4 : 0) | (lat_tier ? 8 : 0) | (b1_tier ? 16 : 0) | (need_sample ? 32 : 0);
+    const bool use_dosa_long = dosa_dpos_v11_ && ((kv_pos + B) >= dosa_min_seq_v11_);
+    const int key = (slot << 7) | (allow_shortlist ? 1 : 0) | (use_shortlist_lm ? 2 : 0) |
+                    (fast_lm ? 4 : 0) | (lat_tier ? 8 : 0) | (b1_tier ? 16 : 0) | (need_sample ? 32 : 0) |
+                    (use_dosa_long ? 64 : 0);
 
     auto run_dflash_linear = [&](const LinearWeight& lw, const __nv_bfloat16* X, __nv_bfloat16* Y, int M_rows) {
         if (v11_dflash_fused_nv4_enabled() &&
@@ -16406,7 +16408,9 @@ void NemoChonkEngine::step_dflash_fused_c1(
 
         // 5. Immediately run Full 40-Block Trunk Verify on d_token_ids_[0..B-1] (captures new taps into d_dflash_taps_!)
         dflash_capture_taps_ = true;
+        dosa_long_ctx_active_ = use_dosa_long;
         run_trunk_body_on_stream(B, 0, slot, d_kv_pos_, /*save_gdp_verify_ckpts=*/true, nullptr);
+        dosa_long_ctx_active_ = true;
         dflash_capture_taps_ = false;
 
         // Save verify hidden states (+ EAGLE-3 taps) into slot verify pool for seamless fallback/re-promotion!
