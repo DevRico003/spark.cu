@@ -10813,14 +10813,18 @@ void NemoChonkEngine::run_moe(
                         w.w1_bp_is_split_plane, w.d_n_mid_alive, d_moe_h_nz_mask_, opts_.enable_pdl));
                 }
                 wrote_nz_mask = (d_moe_h_nz_mask_ != nullptr);
-            } else if (T <= 16 && K_lat == 768) {
+            } else if (T <= 32 && K_lat == 768) {
+                const bool w2_uses_nz_mask = (T <= 16) ||
+                    (T <= kMaxVerifySlots && T >= 24 && opts_.w2_mlp768_det && !w.has_w2_col_t128 &&
+                     d_moe_w2_det_partials_ != nullptr && opts_.relu2_tau == 0.0f);
+                uint32_t* nz_mask_ptr = w2_uses_nz_mask ? d_moe_h_nz_mask_ : nullptr;
                 CHONK_CUDA_CHECK(launch_moe_w1_mxfp4_v10_m9_16_list(
                     w.d_w1_ptrs, w.d_s1_ptrs,
                     d_moe_num_unique_, d_moe_unique_exp_, d_moe_u_cnt_, d_moe_u_toks_, d_moe_u_slots_,
                     d_lat_in_h_, d_moe_h_mid_h_,
                     N_mid, K_lat, w.d_s1_s2_ptrs, max_cnt_stride, w.w1_alive_mask,
-                    d_moe_h_nz_mask_, cfg_.squared_relu_tanh_clamp_scale, opts_.enable_pdl, strm));
-                wrote_nz_mask = (d_moe_h_nz_mask_ != nullptr);
+                    nz_mask_ptr, cfg_.squared_relu_tanh_clamp_scale, opts_.enable_pdl, strm));
+                wrote_nz_mask = (nz_mask_ptr != nullptr);
             } else {
                 moe_mxfp4_w1_dedup_m16_light_kernel<8, 2, T1><<<384, T1, 0, strm>>>(
                     w.d_w1_ptrs, w.d_s1_ptrs, d_moe_num_unique_, d_moe_unique_exp_, d_moe_u_cnt_, d_moe_u_toks_, d_moe_u_slots_,
@@ -10846,7 +10850,8 @@ void NemoChonkEngine::run_moe(
                     d_moe_num_unique_, d_moe_unique_exp_, d_moe_u_cnt_, d_moe_u_slots_, d_moe_u_rws_,
                     d_moe_h_mid_h_, d_moe_w2_det_partials_, d_lat_out_f32_,
                     T, max_cnt_stride, K_lat, N_mid, TOP_K, opts_.relu2_tau, 4.0f, true,
-                    adaptive_moe ? nullptr : d_topk_ids_, opts_.enable_pdl, strm));
+                    adaptive_moe ? nullptr : d_topk_ids_, opts_.enable_pdl, strm,
+                    wrote_nz_mask ? d_moe_h_nz_mask_ : nullptr));
             } else if (opts_.w2_mlp768 && T >= 32) {
                 launch_moe_w2_sparse_mlp_768_v2<__half>(
                     w.exp_w2_slab, w.s2_col_s2,
@@ -15560,13 +15565,19 @@ void NemoChonkEngine::emit_fast_trunk_lm_head_on_stream(
     if (use_draft && d_draft_w2_w_ != nullptr) {
         const int grid = (Vd + 7) / 8;
         const int grid_hmma = (Vd + 63) / 64;
-        for (int off = 0; off < M; off += 16) {
-            const int chunk = std::min(16, M - off);
+        const int vper_step = std::max(1, V_per);
+        // Keep chunk sizes aligned to V_per when Think-Guard bias is active (e.g., 30 for V_per=3)
+        // so M > 32 tail chunks stay >= 2 on fused HMMA (e.g., 30+3 instead of 32+1) and never split a batch slot.
+        const int max_chunk = (has_bias_ptrs && vper_step > 1 && vper_step <= 32 && (32 % vper_step) != 0)
+            ? ((32 / vper_step) * vper_step)
+            : 32;
+        for (int off = 0; off < M; off += max_chunk) {
+            const int chunk = std::min(max_chunk, M - off);
             const __nv_bfloat16* h_sub = d_h_rows + static_cast<size_t>(off) * D;
             bf16_to_half_div16_and_gsum64_batch_kernel<<<dim3(D / 64, chunk), 32, 0, stream_>>>(
                 h_sub, d_fp8_x_h_, d_draft_gsum_, chunk, D);
-            if (chunk >= 2 && chunk <= 16) {
-                // Wave 5B/V10.4: Fused W2 HMMA + 48-Bucket Mod-256 Top-2 (eliminates d_logits_ round-trip + pass1!)
+            if (chunk >= 2 && chunk <= 32) {
+                // Wave 5B/V10.4+: Fused W2 HMMA + 48-Bucket Mod-256 Top-2 (single W2 read up to M=32!)
                 CHONK_CUDA_CHECK(launch_gemm_w2_g64_lm_head_hmma_mod256_v10(
                     d_draft_w2_w_, d_draft_w2_sm_, d_fp8_x_h_, d_draft_gsum_,
                     d_draft_tmp_v1_, d_draft_tmp_i1_, d_draft_tmp_v2_, d_draft_tmp_i2_,
@@ -15734,8 +15745,8 @@ void NemoChonkEngine::emit_fast_trunk_lm_head_top512_on_stream(
     };
 
     if (use_draft && d_draft_w2_w_ != nullptr) {
-        if (M >= 2 && M <= 16) {
-            // Wave 5B/V10.4: Fused W2 HMMA + 48-Bucket Mod-256 Top-2 (eliminates d_logits_ round-trip + pass1!)
+        if (M >= 2 && M <= 32) {
+            // Wave 5B/V10.4+: Fused W2 HMMA + 48-Bucket Mod-256 Top-2 (single W2 read up to M=32, 0 d_logits_ write!)
             bf16_to_half_div16_and_gsum64_batch_kernel<<<dim3(D / 64, M), 32, 0, stream_>>>(
                 d_h_rows, d_fp8_x_h_, d_draft_gsum_, M, D);
             CHONK_CUDA_CHECK(launch_gemm_w2_g64_lm_head_hmma_mod256_v10(
@@ -15994,16 +16005,16 @@ void NemoChonkEngine::emit_draft_head_batch_on_stream(
     };
 
     if (draft_usable && opts_.draft_head == DraftHeadMode::W2 && d_draft_w2_w_ != nullptr) {
-        // V6/V8 Single-Pass Tiered Multilingual W2 Draft Head (chunked <=16 for B up to 32!)
+        // V6/V8 Single-Pass Tiered Multilingual W2 Draft Head (single pass up to B=32!)
         const int Vd_mtp = mtp_w2_scan_rows(allow_shortlist);
         const int grid = (Vd_mtp + 7) / 8;
-        for (int off = 0; off < B; off += 16) {
-            const int chunk = std::min(16, B - off);
+        for (int off = 0; off < B; off += 32) {
+            const int chunk = std::min(32, B - off);
             const __nv_bfloat16* h_sub = d_h_rows + static_cast<size_t>(off) * D;
             bf16_to_half_div16_and_gsum64_batch_kernel<<<dim3(D / 64, chunk), 32, 0, stream_>>>(
                 h_sub, d_fp8_x_h_, d_draft_gsum_, chunk, D);
-            if (chunk >= 2 && chunk <= 16) {
-                // Wave 5B/5E/V10.4: Fused W2 HMMA + 48-Bucket Mod-256 Top-2 (10x faster than scalar dyn_kernel, 0 d_logits_ write!)
+            if (chunk >= 2 && chunk <= 32) {
+                // Wave 5B/5E/V10.4+: Fused W2 HMMA + 48-Bucket Mod-256 Top-2 (single W2 read up to B=32, 0 d_logits_ write!)
                 CHONK_CUDA_CHECK(launch_gemm_w2_g64_lm_head_hmma_mod256_v10(
                     d_draft_w2_w_, d_draft_w2_sm_, d_fp8_x_h_, d_draft_gsum_,
                     d_draft_tmp_v1_, d_draft_tmp_i1_, d_draft_tmp_v2_, d_draft_tmp_i2_,
@@ -20842,14 +20853,15 @@ void NemoChonkEngine::run_profile_breakdown(const std::vector<int32_t>& prompt_i
                                     mw.w1_bp_is_split_plane, mw.d_n_mid_alive, d_moe_h_nz_mask_, opts_.enable_pdl));
                             }
                             wrote_nz_m16 = (d_moe_h_nz_mask_ != nullptr);
-                        } else if (T <= 16 && K_lat == 768) {
+                        } else if (T <= 32 && K_lat == 768) {
+                            uint32_t* nz_mask_ptr = (T <= 16) ? d_moe_h_nz_mask_ : nullptr;
                             CHONK_CUDA_CHECK(launch_moe_w1_mxfp4_v10_m9_16_list(
                                 mw.d_w1_ptrs, mw.d_s1_ptrs,
                                 d_moe_num_unique_, d_moe_unique_exp_, d_moe_u_cnt_, d_moe_u_toks_, d_moe_u_slots_,
                                 d_lat_in_h_, d_moe_h_mid_h_,
                                 N_mid, K_lat, mw.d_s1_s2_ptrs, max_cnt_stride, mw.w1_alive_mask,
-                                d_moe_h_nz_mask_, cfg_.squared_relu_tanh_clamp_scale, opts_.enable_pdl, stream_));
-                            wrote_nz_m16 = (d_moe_h_nz_mask_ != nullptr);
+                                nz_mask_ptr, cfg_.squared_relu_tanh_clamp_scale, opts_.enable_pdl, stream_));
+                            wrote_nz_m16 = (nz_mask_ptr != nullptr);
                         } else {
                             moe_mxfp4_w1_dedup_m16_light_kernel<8, 2, 128><<<384, 128, 0, stream_>>>(
                                 mw.d_w1_ptrs, mw.d_s1_ptrs, d_moe_num_unique_, d_moe_unique_exp_, d_moe_u_cnt_, d_moe_u_toks_, d_moe_u_slots_,

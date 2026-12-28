@@ -2337,12 +2337,14 @@ __global__ void __launch_bounds__(128, 6) moe_w1_mxfp4_v10_m9_16_list_kernel(
     const int t     = wlane & 3;                     // 0..3 (TC col/k lane)
     const int sh    = t << 3;                        // 0, 8, 16, 24
 
-    static constexpr int kMaxW1Chunks = 256;
+    static constexpr int kMaxW1Unique = 512; // Full 512-expert table (supports T up to 32..64 without truncation)
+    static constexpr int kMaxW1Chunks = 544; // >= max sum_u ceil(c_u/8) for T<=32 (<=320 at k=10, <=512 at k=16) & T<=64 (<=528)
     static constexpr int kHalf        = 384;
     static constexpr int kBlocks      = 24;
 
-    __shared__ uint8_t  s_u_cnt[kMaxW1Chunks];
-    __shared__ uint8_t  s_ch_u[kMaxW1Chunks];
+    // Total static SMEM = 15,312 B (15,360 B HW-aligned -> 6 CTAs/SM = 96 KiB incl. 1 KiB/CTA reserve <= 100 KiB on GB10!)
+    __shared__ uint16_t s_ch_u[kMaxW1Chunks];
+    __shared__ uint8_t  s_u_cnt[kMaxW1Unique];
     __shared__ uint8_t  s_ch_off[kMaxW1Chunks];
     __shared__ uint8_t  s_ch_cnt[kMaxW1Chunks];
     __shared__ int32_t  s_num_ch;
@@ -2353,7 +2355,7 @@ __global__ void __launch_bounds__(128, 6) moe_w1_mxfp4_v10_m9_16_list_kernel(
     __shared__ uint32_t s_nz_part[8][4];
 
     // Step 0: Parallel coalesced preload of d_u_cnt + LPT chunking (max 8 tokens/chunk: TC first, then SIMT 4..1!)
-    const int u_lim = (U < kMaxW1Chunks) ? U : kMaxW1Chunks;
+    const int u_lim = (U < kMaxW1Unique) ? U : kMaxW1Unique;
     for (int u = tid; u < u_lim; u += 128) {
         const int cv = ld_coh_i32_v10f(d_u_cnt + u);
         s_u_cnt[u] = static_cast<uint8_t>((cv > 255) ? 255 : ((cv < 0) ? 0 : cv));
@@ -2369,7 +2371,7 @@ __global__ void __launch_bounds__(128, 6) moe_w1_mxfp4_v10_m9_16_list_kernel(
                 for (int c_off = 0; c_off < cnt_tot && n < kMaxW1Chunks; c_off += 8) {
                     const int c_cnt = (cnt_tot - c_off < 8) ? (cnt_tot - c_off) : 8;
                     if (c_cnt == target) {
-                        s_ch_u[n]   = static_cast<uint8_t>(u);
+                        s_ch_u[n]   = static_cast<uint16_t>(u);
                         s_ch_off[n] = static_cast<uint8_t>(c_off);
                         s_ch_cnt[n] = static_cast<uint8_t>(c_cnt);
                         ++n;
