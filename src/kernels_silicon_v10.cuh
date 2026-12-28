@@ -1158,7 +1158,7 @@ inline cudaError_t launch_gdp_v10_fp16_rne_decode(
         constexpr bool SC = decltype(cache_tag)::value;
         constexpr bool FN = decltype(fuse_tag)::value;
         if constexpr (TM) {
-            if (dyn_smem > 49152u) detail_v10_gdp::ensure_tree_smem_attr<true, false, SC, FN>();
+            if (dyn_smem > 32768u) detail_v10_gdp::ensure_tree_smem_attr<true, false, SC, FN>();
         }
         if constexpr (FN) {
             return launch_pdl_cluster2(enable_pdl, grid, block, TM ? dyn_smem : 0u, stream,
@@ -1249,7 +1249,7 @@ inline cudaError_t launch_gdp_v10_fp16_rne_decode_devmask(
     cudaError_t err = cudaSuccess;
     if (do_fuse) {
         if (has_cache) {
-            if (dyn_smem > 49152u) detail_v10_gdp::ensure_tree_smem_attr<false, true, true, true>();
+            if (dyn_smem > 32768u) detail_v10_gdp::ensure_tree_smem_attr<false, true, true, true>();
             err = launch_pdl_cluster2(enable_pdl, grid, block, dyn_smem, stream,
                 gdp_v10_fp16_rne_decode_48cta_kernel<false, true, true, true>,
                 qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
@@ -1258,7 +1258,7 @@ inline cudaError_t launch_gdp_v10_fp16_rne_decode_devmask(
                 y_out, cache_val, T, 0ULL, 0xFFFFFFFFFFFFFFFFULL, d_packed_parents,
                 qkvz_stride, ab_stride, pdl_mode);
         } else {
-            if (dyn_smem > 49152u) detail_v10_gdp::ensure_tree_smem_attr<false, true, false, true>();
+            if (dyn_smem > 32768u) detail_v10_gdp::ensure_tree_smem_attr<false, true, false, true>();
             err = launch_pdl_cluster2(enable_pdl, grid, block, dyn_smem, stream,
                 gdp_v10_fp16_rne_decode_48cta_kernel<false, true, false, true>,
                 qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
@@ -1271,7 +1271,7 @@ inline cudaError_t launch_gdp_v10_fp16_rne_decode_devmask(
     }
 
     if (has_cache) {
-        if (dyn_smem > 49152u) detail_v10_gdp::ensure_tree_smem_attr<false, true, true, false>();
+        if (dyn_smem > 32768u) detail_v10_gdp::ensure_tree_smem_attr<false, true, true, false>();
         err = launch_pdl(enable_pdl, grid, block, dyn_smem, stream,
             gdp_v10_fp16_rne_decode_48cta_kernel<false, true, true, false>,
             qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
@@ -1280,7 +1280,7 @@ inline cudaError_t launch_gdp_v10_fp16_rne_decode_devmask(
             y_out, cache_val, T, 0ULL, 0xFFFFFFFFFFFFFFFFULL, d_packed_parents,
             qkvz_stride, ab_stride, pdl_mode);
     } else {
-        if (dyn_smem > 49152u) detail_v10_gdp::ensure_tree_smem_attr<false, true, false, false>();
+        if (dyn_smem > 32768u) detail_v10_gdp::ensure_tree_smem_attr<false, true, false, false>();
         err = launch_pdl(enable_pdl, grid, block, dyn_smem, stream,
             gdp_v10_fp16_rne_decode_48cta_kernel<false, true, false, false>,
             qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,

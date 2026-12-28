@@ -4000,15 +4000,19 @@ inline cudaError_t launch_dsa_tree_mqa_devmask(
 //   When `d_anc_masks_16 == nullptr` or `d_anc_masks_16[t] == 0u`, falls back to exact causal chain.
 // ============================================================================
 __device__ __forceinline__ uint32_t dsa_load_tree_mask16_t(
-    const uint16_t* __restrict__ d_anc_masks_16, int t) {
+    const uint16_t* d_anc_masks_16, int t) {
+    const uint32_t causal = (1u << (t + 1)) - 1u;
     if (d_anc_masks_16 == nullptr) {
-        return (1u << (t + 1)) - 1u;
+        return causal;
     }
-    const uint32_t m = static_cast<uint32_t>(d_anc_masks_16[t]);
-    if (m == 0u) {
-        return (1u << (t + 1)) - 1u;
-    }
-    return m;
+    uint16_t raw = 0u;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    asm volatile("ld.global.ca.u16 %0, [%1];" : "=h"(raw) : "l"(d_anc_masks_16 + t));
+#else
+    raw = d_anc_masks_16[t];
+#endif
+    const uint32_t m = static_cast<uint32_t>(raw) & causal;
+    return (m != 0u) ? m : causal;
 }
 
 __global__ void __launch_bounds__(128, 4) dsa_indexer_score_tree16_dpos_devmask_kernel(

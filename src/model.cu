@@ -136,14 +136,15 @@ __global__ static void v10_u32_to_u64_kernel(const uint32_t* __restrict__ src, u
 
 // V10 Helper: CUDA-Graph-safe dpos DoSA++ per-page bounds updater (handles up to 2 touched pages for T <= 64)
 __global__ static void dosa_update_page_bounds_dpos_v10_kernel(
-    const uint8_t* __restrict__ k_cache_fp8,
-    const float*   __restrict__ k_cache_scale,
-    __half2*       __restrict__ page_minmax,
-    const int32_t* __restrict__ d_pos_start,
+    const uint8_t* k_cache_fp8,
+    const float*   k_cache_scale,
+    __half2*       page_minmax,
+    const int32_t* d_pos_start,
     int T,
-    const int32_t* __restrict__ page_table) {
+    const int32_t* page_table) {
 
-    const int pos_start = *d_pos_start;
+    const int pos_start = chonk::kernels::detail_dosa_v11::ld_coh_i32(d_pos_start);
+    if (pos_start < 0 || T <= 0) return;
     const int page_lo = pos_start >> 6;
     const int page_hi = (pos_start + T - 1) >> 6;
     const int log_page = page_lo + static_cast<int>(blockIdx.x);
@@ -152,7 +153,8 @@ __global__ static void dosa_update_page_bounds_dpos_v10_kernel(
     const int d = static_cast<int>(threadIdx.x);
     if (d >= 128) return;
 
-    const int phys_page = (page_table == nullptr) ? log_page : __ldg(page_table + log_page);
+    const int phys_page = (page_table == nullptr) ? log_page : chonk::kernels::detail_dosa_v11::ld_coh_i32(page_table + log_page);
+    if (phys_page < 0) return;
     const int page_base = log_page << 6;
     const int phys_base = phys_page << 6;
     const int t0 = max(pos_start, page_base);
@@ -163,18 +165,21 @@ __global__ static void dosa_update_page_bounds_dpos_v10_kernel(
     float cur_min = FLT_MAX;
     float cur_max = -FLT_MAX;
     if (off0 > 0) {
-        const __half2 prev = page_minmax[static_cast<size_t>(phys_page) * 128 + d];
-        cur_min = __low2float(prev);
-        cur_max = __high2float(prev);
+        const uint32_t raw_prev = chonk::kernels::detail_dosa_v11::ld_coh_u32(
+            page_minmax + static_cast<size_t>(phys_page) * 128 + d);
+        const float2 prev = __half22float2(*reinterpret_cast<const __half2*>(&raw_prev));
+        cur_min = prev.x;
+        cur_max = prev.y;
     }
     for (int off = off0; off < off1; ++off) {
         const int phys_s = phys_base + off;
-        const float sc = __ldg(k_cache_scale + phys_s);
-        const float kv = chonk::kernels::detail_dosa_v10::fp8_e4m3_to_f32_scalar(
-            __ldg(k_cache_fp8 + static_cast<size_t>(phys_s) * 128 + d)) * sc;
+        const float sc = chonk::kernels::detail_dosa_v11::ld_coh_f32(k_cache_scale + phys_s);
+        const uint8_t qb = chonk::kernels::detail_dosa_v11::ld_coh_u8(k_cache_fp8 + static_cast<size_t>(phys_s) * 128 + d);
+        const float kv = chonk::kernels::detail_dosa_v10::fp8_e4m3_to_f32_scalar(qb) * sc;
         cur_min = fminf(cur_min, kv);
         cur_max = fmaxf(cur_max, kv);
     }
+    if (cur_min > cur_max) { cur_min = 0.0f; cur_max = 0.0f; }
     page_minmax[static_cast<size_t>(phys_page) * 128 + d] = __halves2half2(
         chonk::kernels::detail_dosa_v10::f32_to_f16_rd(cur_min),
         chonk::kernels::detail_dosa_v10::f32_to_f16_ru(cur_max));
@@ -4807,6 +4812,7 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
                 const size_t sb_bytes = static_cast<size_t>(kMaxBatchSlots) *
                                         static_cast<size_t>(max_sb_per_seq) * 128ULL * sizeof(__half2);
                 ds.dosa_superbox_minmax = static_cast<__half2*>(gpu_alloc(sb_bytes));
+                CHONK_CUDA_CHECK(cudaMemset(ds.dosa_superbox_minmax, 0, sb_bytes));
             }
         };
         if (try_vmm && ds.fp8_kv) {
@@ -5205,6 +5211,10 @@ void NemoChonkEngine::ensure_fixed_scratch() {
     alloc_t(d_morph_packed_parents_, 1);
     alloc_t(d_morph_packed_parents_u64_, 1);
     alloc_t(d_morph_packed_anc_masks_, 1);
+    CHONK_CUDA_CHECK(cudaMemset(d_morph_mode_, 0, sizeof(uint32_t)));
+    CHONK_CUDA_CHECK(cudaMemset(d_morph_packed_parents_, 0, sizeof(uint32_t)));
+    CHONK_CUDA_CHECK(cudaMemset(d_morph_packed_parents_u64_, 0, sizeof(uint64_t)));
+    CHONK_CUDA_CHECK(cudaMemset(d_morph_packed_anc_masks_, 0, sizeof(uint64_t)));
     alloc_t(d_morph_top4_toks_, 4);
     CHONK_CUDA_CHECK(cudaMalloc(&d_morph_top4_out_, sizeof(DraftTop4ConfOut)));
     alloc_t(d_while_p_cum_, 1);
@@ -5255,6 +5265,7 @@ void NemoChonkEngine::ensure_fixed_scratch() {
         alloc_t(d_dosa_cand_keys_,   kDosaMaxT * static_cast<size_t>(dosa_max_cands_stride_));
         alloc_t(d_dosa_cand_idx_,    kDosaMaxT * static_cast<size_t>(dosa_max_cands_stride_));
         CHONK_CUDA_CHECK(cudaMalloc(&d_dosa_state_, kDosaMaxT * sizeof(DosaMultiCtaStateV10)));
+        CHONK_CUDA_CHECK(cudaMemset(d_dosa_state_, 0, kDosaMaxT * sizeof(DosaMultiCtaStateV10)));
     }
     alloc_t(d_draft_gsum_, static_cast<size_t>(kMaxBatchSlots) * 64);
     alloc_t(d_draft_tmp_v1_, static_cast<size_t>(kMaxBatchSlots) * 48 * 256);
@@ -6347,7 +6358,8 @@ int NemoChonkEngine::try_restore_prefix_snapshot_for_slot(
             if (ds.dosa_page_minmax != nullptr && ds.dosa_slot_superbox(slot) != nullptr) {
                 launch_dosa_update_superbox_bounds_v11(
                     ds.dosa_page_minmax, ds.dosa_slot_superbox(slot),
-                    0, static_cast<int>(best_P), static_cast<int>(best_P), pt_gpu, stream_);
+                    0, static_cast<int>(best_P), static_cast<int>(best_P), pt_gpu, stream_,
+                    max_pages_per_seq_, ds.dosa_superbox_stride);
             }
         }
     }
@@ -8160,7 +8172,8 @@ void NemoChonkEngine::run_dsa(
                 if (dosa_superbox_v11_ && st.dosa_slot_superbox(seq_slot) != nullptr) {
                     launch_dosa_update_superbox_bounds_v11(
                         st.dosa_page_minmax, st.dosa_slot_superbox(seq_slot),
-                        kv_pos, T, kv_pos + T, pt_gpu, stream_);
+                        kv_pos, T, kv_pos + T, pt_gpu, stream_,
+                        max_pages_per_seq_, st.dosa_superbox_stride);
                 }
             }
             if (T_dense > 0) {
@@ -8283,7 +8296,8 @@ void NemoChonkEngine::run_dsa(
                 if (dosa_superbox_v11_ && st.dosa_slot_superbox(seq_slot) != nullptr) {
                     launch_dosa_update_superbox_bounds_dpos_v11(
                         st.dosa_page_minmax, st.dosa_slot_superbox(seq_slot),
-                        d_kv_pos_ptr, T, pt_gpu, stream_);
+                        d_kv_pos_ptr, T, pt_gpu, stream_,
+                        max_pages_per_seq_, st.dosa_superbox_stride);
                 }
             }
             if (opts_.dosa_v10 && dosa_dpos_v11_ && st.dosa_page_minmax != nullptr &&
@@ -8341,7 +8355,8 @@ void NemoChonkEngine::run_dsa(
                 if (dosa_superbox_v11_ && st.dosa_slot_superbox(seq_slot) != nullptr) {
                     launch_dosa_update_superbox_bounds_v11(
                         st.dosa_page_minmax, st.dosa_slot_superbox(seq_slot),
-                        kv_pos, T, kv_pos + T, pt_gpu, stream_);
+                        kv_pos, T, kv_pos + T, pt_gpu, stream_,
+                        max_pages_per_seq_, st.dosa_superbox_stride);
                 }
             }
             const int max_pos_end_all = kv_pos + T;
@@ -8532,7 +8547,8 @@ void NemoChonkEngine::run_dsa_prefill_attn_on_stream(
         if (dosa_superbox_v11_ && st.dosa_slot_superbox(seq_slot) != nullptr) {
             launch_dosa_update_superbox_bounds_v11(
                 st.dosa_page_minmax, st.dosa_slot_superbox(seq_slot),
-                kv_pos, T, kv_pos + T, pt_gpu, s);
+                kv_pos, T, kv_pos + T, pt_gpu, s,
+                max_pages_per_seq_, st.dosa_superbox_stride);
         }
     }
     if (identity_paged) {
@@ -8639,7 +8655,8 @@ void NemoChonkEngine::run_dsa_tree(
         if (dosa_superbox_v11_ && st.dosa_slot_superbox(seq_slot) != nullptr) {
             launch_dosa_update_superbox_bounds_dpos_v11(
                 st.dosa_page_minmax, st.dosa_slot_superbox(seq_slot),
-                d_kv_pos_ptr, T, pt_gpu, stream_);
+                d_kv_pos_ptr, T, pt_gpu, stream_,
+                max_pages_per_seq_, st.dosa_superbox_stride);
         }
     }
     dsa_indexer_score_tree_dpos_kernel<<<dim3(128, T), 128, 0, stream_>>>(
@@ -8728,7 +8745,8 @@ void NemoChonkEngine::run_dsa_tree_devmask(
         if (dosa_superbox_v11_ && st.dosa_slot_superbox(seq_slot) != nullptr) {
             launch_dosa_update_superbox_bounds_dpos_v11(
                 st.dosa_page_minmax, st.dosa_slot_superbox(seq_slot),
-                d_kv_pos_ptr, T, pt_gpu, stream_);
+                d_kv_pos_ptr, T, pt_gpu, stream_,
+                max_pages_per_seq_, st.dosa_superbox_stride);
         }
     }
 
@@ -8851,7 +8869,8 @@ void NemoChonkEngine::run_dsa_tree16_devmask(
         if (dosa_superbox_v11_ && st.dosa_slot_superbox(seq_slot) != nullptr) {
             launch_dosa_update_superbox_bounds_dpos_v11(
                 st.dosa_page_minmax, st.dosa_slot_superbox(seq_slot),
-                d_kv_pos_ptr, T, pt_gpu, stream_);
+                d_kv_pos_ptr, T, pt_gpu, stream_,
+                max_pages_per_seq_, st.dosa_superbox_stride);
         }
     }
 
@@ -9002,6 +9021,14 @@ void NemoChonkEngine::run_dsa_batch(
             d_idx_q_, d_idx_k_, d_idx_w_, d_idx_q_fp8_, d_idx_w_tilde_,
             st.idx_k_fp8, st.idx_k_scale, d_batch_pos_ptr, d_batch_slots_, d_page_tables_,
             max_pages_per_seq_, T_per_seq, d_valid_lens);
+        if (opts_.dosa_v10 && dosa_dpos_v11_ && st.dosa_page_minmax != nullptr) {
+            launch_dosa_update_page_and_superbox_batch_v11(
+                st.idx_k_fp8, st.idx_k_scale, st.dosa_page_minmax,
+                dosa_superbox_v11_ ? st.dosa_superbox_minmax : nullptr,
+                dosa_superbox_v11_ ? st.dosa_superbox_stride : 0,
+                d_batch_pos_ptr, d_batch_slots_, d_page_tables_, max_pages_per_seq_,
+                B, T_per_seq, d_valid_lens, stream_);
+        }
         if (use_cascade) {
             launch_dsa_cascade_shared_indexer_v10(
                 d_idx_q_, d_idx_w_, st.idx_k_fp8, st.idx_k_scale,
@@ -12417,7 +12444,8 @@ void NemoChonkEngine::run_trunk_packed_prefill_on_stream(
                 if (dosa_superbox_v11_ && st.dosa_slot_superbox(s) != nullptr) {
                     launch_dosa_update_superbox_bounds_v11(
                         st.dosa_page_minmax, st.dosa_slot_superbox(s),
-                        0, L, L, pt_gpu, stream_);
+                        0, L, L, pt_gpu, stream_,
+                        max_pages_per_seq_, st.dosa_superbox_stride);
                 }
             }
             // All packed prompts have L <= 1024 <= topk(2048) -> exact dense causal attention!
@@ -16319,6 +16347,17 @@ void NemoChonkEngine::step_dflash_tree_fused_c1(
     };
 
     const int ea_idx = run_eagle ? 1 : 0;
+    if (opts_.use_gdp_v8) {
+        detail_v9_gdp::check_cluster2_supported();
+        detail_v9_gdp::ensure_tree_smem_attr<false, true, true, true, true>();
+        detail_v9_gdp::ensure_tree_smem_attr<false, true, true, true, false>();
+        detail_v9_gdp::ensure_tree_smem_attr<true,  true, true, true, true>();
+        detail_v9_gdp::ensure_tree_smem_attr<true,  true, true, true, false>();
+        detail_v10_gdp::ensure_tree_smem_attr<false, true, true, true>();
+        detail_v10_gdp::ensure_tree_smem_attr<false, true, false, true>();
+        detail_v10_gdp::ensure_tree_smem_attr<false, true, true, false>();
+        detail_v10_gdp::ensure_tree_smem_attr<false, true, false, false>();
+    }
     if (!opts_.enable_cuda_graph) {
         emit_tree_dflash_body();
     } else {
@@ -16329,7 +16368,14 @@ void NemoChonkEngine::step_dflash_tree_fused_c1(
             CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
             cudaGraph_t graph = nullptr;
             CHONK_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
-            emit_tree_dflash_body();
+            try {
+                emit_tree_dflash_body();
+            } catch (...) {
+                cudaGraph_t dummy = nullptr;
+                cudaStreamEndCapture(stream_, &dummy);
+                if (dummy) cudaGraphDestroy(dummy);
+                throw;
+            }
             CHONK_CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
             CHONK_CUDA_CHECK(cudaGraphInstantiate(&g_ref, graph, nullptr, nullptr, 0));
             cudaGraphDestroy(graph);
@@ -17791,6 +17837,10 @@ void NemoChonkEngine::step_mtp_morph_c1(
         detail_v9_gdp::ensure_tree_smem_attr<false, true, true, true, false>();
         detail_v9_gdp::ensure_tree_smem_attr<true,  true, true, true, true>();
         detail_v9_gdp::ensure_tree_smem_attr<true,  true, true, true, false>();
+        detail_v10_gdp::ensure_tree_smem_attr<false, true, true, true>();
+        detail_v10_gdp::ensure_tree_smem_attr<false, true, false, true>();
+        detail_v10_gdp::ensure_tree_smem_attr<false, true, true, false>();
+        detail_v10_gdp::ensure_tree_smem_attr<false, true, false, false>();
     }
 
     auto emit_d0_rescore = [&]() -> int {
@@ -18529,7 +18579,8 @@ void NemoChonkEngine::compact_tree_alt_branch_slot(int slot, int kv_pos, int n_c
             if (dosa_superbox_v11_ && st.dosa_slot_superbox(slot) != nullptr) {
                 launch_dosa_update_superbox_bounds_v11(
                     st.dosa_page_minmax, st.dosa_slot_superbox(slot),
-                    kv_pos + dst_node_idx, n_copy, kv_pos + dst_node_idx + n_copy, pt_gpu, stream_);
+                    kv_pos + dst_node_idx, n_copy, kv_pos + dst_node_idx + n_copy, pt_gpu, stream_,
+                    max_pages_per_seq_, st.dosa_superbox_stride);
             }
         }
     }
@@ -18579,7 +18630,8 @@ void NemoChonkEngine::compact_tree_path_slot(
             if (dosa_superbox_v11_ && st.dosa_slot_superbox(slot) != nullptr) {
                 launch_dosa_update_superbox_bounds_v11(
                     st.dosa_page_minmax, st.dosa_slot_superbox(slot),
-                    kv_pos + first_diff, n_emit - first_diff, kv_pos + n_emit, pt_gpu, stream_);
+                    kv_pos + first_diff, n_emit - first_diff, kv_pos + n_emit, pt_gpu, stream_,
+                    max_pages_per_seq_, st.dosa_superbox_stride);
             }
         }
     }
@@ -21160,6 +21212,10 @@ void NemoChonkEngine::step_mtp_dyn_morph_c1(
         detail_v9_gdp::ensure_tree_smem_attr<false, true, true, true, false>();
         detail_v9_gdp::ensure_tree_smem_attr<true,  true, true, true, true>();
         detail_v9_gdp::ensure_tree_smem_attr<true,  true, true, true, false>();
+        detail_v10_gdp::ensure_tree_smem_attr<false, true, true, true>();
+        detail_v10_gdp::ensure_tree_smem_attr<false, true, false, true>();
+        detail_v10_gdp::ensure_tree_smem_attr<false, true, true, false>();
+        detail_v10_gdp::ensure_tree_smem_attr<false, true, false, false>();
     }
 
     auto emit_d0_rescore = [&]() -> int {
