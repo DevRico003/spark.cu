@@ -269,6 +269,7 @@ private:
     bool dispatch_prompt_logprobs(const std::vector<int32_t>& prompt_ids,
                                   PromptLogprobsResult& out);
 
+    void init_histograms();
     void record_metrics(const GenerationStats& st, const std::string& request_id = "");
 
     HttpServerConfig cfg_;

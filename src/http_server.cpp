@@ -603,7 +603,9 @@ HttpServer::HttpServer(const HttpServerConfig& cfg,
       tokenizer_(tokenizer),
       generate_fn_(std::move(generate_fn)),
       scheduler_(nullptr),
-      start_time_ms_(now_steady_ms()) {}
+      start_time_ms_(now_steady_ms()) {
+    init_histograms();
+}
 
 HttpServer::HttpServer(const HttpServerConfig& cfg,
                        const TekkenTokenizer& tokenizer,
@@ -614,6 +616,7 @@ HttpServer::HttpServer(const HttpServerConfig& cfg,
       scheduler_(&scheduler),
       start_time_ms_(now_steady_ms()) {
     cfg_.serialize_generation = false;
+    init_histograms();
 }
 
 HttpServer::~HttpServer() {
@@ -752,34 +755,39 @@ double TokenCounters::record_prefill(int32_t prompt, int32_t cached, double ms) 
     return (prompt - cached) * 1000.0 / ms;
 }
 
+void HttpServer::init_histograms() {
+    const std::vector<double> lat = {0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0,
+                                     5.0, 10.0, 30.0, 60.0, 120.0, 300.0};
+    const std::vector<double> toks = {1, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096,
+                                      8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576};
+    ttft_seconds_.reset(lat);
+    e2e_seconds_.reset(lat);
+    queue_seconds_.reset(lat);
+    prefill_seconds_.reset(lat);
+    decode_seconds_.reset(lat);
+    request_prompt_tokens_.reset(toks);
+    request_generation_tokens_.reset(toks);
+}
+
 void HttpServer::record_metrics(const GenerationStats& st, const std::string& request_id) {
+    const char* finish_reason = st.finish_reason.empty() ? "stop" : st.finish_reason.c_str();
+    const int32_t prompt = std::max(0, st.prompt_tokens);
+    const int32_t cached = std::min(prompt, std::max(0, st.cached_prefix_tokens));
+    const int32_t completion = std::max(0, st.completion_tokens);
     std::fprintf(stderr,
                  "[spark.cu] req %s finish=%s prompt=%d completion=%d cached=%d "
                  "prefill_ms=%.2f decode_ms=%.2f ttft_ms=%.2f e2e_ms=%.2f queue_ms=%.2f "
                  "mtp_accepted=%d/%d%s\n",
                  request_id.empty() ? "-" : request_id.c_str(),
-                 st.finish_reason.c_str(), st.prompt_tokens, st.completion_tokens,
-                 st.cached_prefix_tokens, st.prefill_ms, st.decode_ms, st.ttft_ms,
+                 finish_reason, prompt, completion, cached,
+                 st.prefill_ms, st.decode_ms, st.ttft_ms,
                  st.e2e_ms, st.queue_ms, st.mtp_accepted, st.mtp_proposed,
                  st.error.empty() ? "" : " error");
     std::lock_guard<std::mutex> lk(metrics_mutex_);
-    if (ttft_seconds_.buckets.empty()) {
-        const std::vector<double> lat = {0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0,
-                                         5.0, 10.0, 30.0, 60.0, 120.0, 300.0};
-        const std::vector<double> toks = {1, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096,
-                                          8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576};
-        ttft_seconds_.reset(lat);
-        e2e_seconds_.reset(lat);
-        queue_seconds_.reset(lat);
-        prefill_seconds_.reset(lat);
-        decode_seconds_.reset(lat);
-        request_prompt_tokens_.reset(toks);
-        request_generation_tokens_.reset(toks);
-    }
     total_requests_ += 1;
     const bool ok = st.error.empty() && st.finish_reason != "error";
     if (ok) ++request_success_total_;
-    ++finish_reason_counts_[st.finish_reason.empty() ? "stop" : st.finish_reason];
+    ++finish_reason_counts_[finish_reason];
     const double pf_tok_s = completed_tokens_.record_prefill(st.prompt_tokens, st.cached_prefix_tokens, st.prefill_ms);
     if (st.prompt_tokens > 0 && st.prefill_ms > 0.0 && std::isfinite(st.prefill_ms)) {
         last_prefill_tok_s_ = pf_tok_s;
@@ -791,16 +799,16 @@ void HttpServer::record_metrics(const GenerationStats& st, const std::string& re
     // _sum/_count (the timed-only summary lines were dropped in reconciliation);
     // observe every request, including measured-zero 0.0.
     prefill_seconds_.observe(st.prefill_ms / 1000.0);
-    if (st.decode_ms > 0.0 && st.completion_tokens > 0) {
+    if (st.decode_ms > 0.0 && completion > 0) {
         total_decode_ms_ += st.decode_ms;
         decode_seconds_.observe(st.decode_ms / 1000.0);
-        last_decode_tok_s_ = static_cast<double>(st.completion_tokens) / (st.decode_ms / 1000.0);
+        last_decode_tok_s_ = static_cast<double>(completion) / (st.decode_ms / 1000.0);
     }
     if (st.ttft_ms > 0.0) ttft_seconds_.observe(st.ttft_ms / 1000.0);
     if (st.e2e_ms > 0.0) e2e_seconds_.observe(st.e2e_ms / 1000.0);
     if (st.queue_ms > 0.0) queue_seconds_.observe(st.queue_ms / 1000.0);
-    if (st.prompt_tokens > 0) request_prompt_tokens_.observe(static_cast<double>(st.prompt_tokens));
-    if (st.completion_tokens > 0) request_generation_tokens_.observe(static_cast<double>(st.completion_tokens));
+    if (prompt > 0) request_prompt_tokens_.observe(static_cast<double>(prompt));
+    if (completion > 0) request_generation_tokens_.observe(static_cast<double>(completion));
 }
 
 MetricsSnapshot HttpServer::metrics_snapshot() const {
@@ -1114,8 +1122,9 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
     for (const auto& [reason, count] : m.finish_reason_counts) {
         oss << "spark_cu_requests_by_finish_reason{finish_reason=\"" << reason << "\"} " << count << "\n";
     }
-    // Scheduler engine truth (active_slots, not HTTP handler count).
-    const uint64_t running = scheduler_ ? m.scheduler.active_slots : m.active_requests;
+    // Scheduler engine truth (active + prefilling slots, not HTTP handler count).
+    const uint64_t running =
+        scheduler_ ? (m.scheduler.active_slots + m.scheduler.prefilling_slots) : m.active_requests;
     oss << "# HELP spark_cu_scheduler_active_slots Scheduler slots currently decoding\n"
         << "# TYPE spark_cu_scheduler_active_slots gauge\n"
         << "spark_cu_scheduler_active_slots " << m.scheduler.active_slots << "\n"
