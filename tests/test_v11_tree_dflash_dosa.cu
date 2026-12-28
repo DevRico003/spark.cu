@@ -732,6 +732,296 @@ static bool run_test_dosa_v11(int seq_len, bool shuffled_pages, bool test_tree16
     return ok;
 }
 
+// ============================================================================
+// TEST 3: CUDA 13 Conditional Graph (`step_mtp_dyn_morph_c1` Parity) + Poisoned
+//         Scratch + Dynamic `d_packed_anc_masks_8` Flip + Regime Transitions +
+//         `launch_dosa_update_page_and_superbox_batch_v11`
+// ============================================================================
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ >= 12)
+__global__ static void test3_morph_gate_kernel(
+    const int32_t* d_mode_in,
+    uint64_t*      d_packed_anc_masks,
+    cudaGraphConditionalHandle h_m5,
+    cudaGraphConditionalHandle h_m7,
+    cudaGraphConditionalHandle h_m12) {
+    if (threadIdx.x != 0) return;
+    const int32_t mode = chonk::kernels::detail_dosa_v11::ld_coh_i32(d_mode_in);
+    // mode 0 = Chain-4 (M=5), mode 1 = Tree-5 (M=5), mode 2 = Chain-6 (M=7), mode 3 = Chain-11 (M=12)
+    *d_packed_anc_masks = (mode == 1) ? 0x000000110F070301ULL : 0x0000001F0F070301ULL;
+    cudaGraphSetConditional(h_m5,  (mode == 0 || mode == 1) ? 1u : 0u);
+    cudaGraphSetConditional(h_m7,  (mode == 2) ? 1u : 0u);
+    cudaGraphSetConditional(h_m12, (mode == 3) ? 1u : 0u);
+}
+#endif
+
+static bool run_test_dosa_cond_graph_and_batch_regression() {
+    std::printf("\n[TEST 3] CUDA 13 Conditional Graph (`dyn_morph` M=5/7/12) + Poisoned Scratch + Batch Update\n");
+    constexpr int D = 128;
+    constexpr int TOPK = 2048;
+    constexpr int MAX_T = 12;
+    constexpr int MAX_SEQ = 8192;
+    constexpr int MAX_PAGES = MAX_SEQ / kDosaPageSize; // 128
+    constexpr int MAX_SB = (MAX_PAGES + kDosaSuperBoxPages - 1) / kDosaSuperBoxPages; // 8
+    constexpr int MAX_CANDS = 16384;
+
+    std::mt19937 rng(0x5A11D05Au);
+    std::normal_distribution<float> n01(0.0f, 1.0f);
+
+    std::vector<uint8_t> h_q(static_cast<size_t>(MAX_T) * 4 * D);
+    std::vector<float>   h_w(static_cast<size_t>(MAX_T) * 4);
+    const float wb[4] = {1.1f, 0.7f, -0.35f, 0.9f};
+    for (int t = 0; t < MAX_T; ++t) {
+        for (int h = 0; h < 4; ++h) {
+            h_w[t * 4 + h] = wb[h];
+            for (int d = 0; d < D; ++d) {
+                __nv_fp8_e4m3 qv(fminf(fmaxf(n01(rng) * 0.8f, -448.0f), 448.0f));
+                h_q[(t * 4 + h) * D + d] = qv.__x;
+            }
+        }
+    }
+
+    // Two slots sharing a physical page pool (2 * MAX_PAGES) with shuffled pages
+    std::vector<int32_t> h_pt0(MAX_PAGES);
+    std::vector<int32_t> h_pt1(MAX_PAGES);
+    for (int p = 0; p < MAX_PAGES; ++p) {
+        h_pt0[p] = p;
+        h_pt1[p] = MAX_PAGES + p;
+    }
+    std::shuffle(h_pt0.begin(), h_pt0.end(), rng);
+    std::shuffle(h_pt1.begin(), h_pt1.end(), rng);
+
+    const int pool_pages = 2 * MAX_PAGES;
+    std::vector<uint8_t> h_k(static_cast<size_t>(pool_pages) * kDosaPageSize * D, 0u);
+    std::vector<float>   h_ks(static_cast<size_t>(pool_pages) * kDosaPageSize, 1.0f);
+    for (int s = 0; s < pool_pages * kDosaPageSize; ++s) {
+        const float sc = 0.05f + 0.01f * static_cast<float>(s % 13);
+        h_ks[s] = sc;
+        for (int d = 0; d < D; ++d) {
+            __nv_fp8_e4m3 kv(fminf(fmaxf(n01(rng) * 1.2f, -448.0f), 448.0f));
+            h_k[static_cast<size_t>(s) * D + d] = kv.__x;
+        }
+    }
+
+    uint8_t *d_q = nullptr, *d_k = nullptr;
+    float *d_w = nullptr, *d_ks = nullptr, *d_scores = nullptr, *d_ub = nullptr;
+    int32_t *d_pts = nullptr, *d_pos = nullptr, *d_mode = nullptr;
+    int32_t *d_ord = nullptr, *d_surv = nullptr, *d_ci = nullptr;
+    uint32_t *d_ck = nullptr;
+    uint64_t *d_anc8 = nullptr;
+    int32_t *d_ref_topk = nullptr, *d_ref_len = nullptr, *d_out_topk = nullptr, *d_out_len = nullptr;
+    __half2 *d_page_mm = nullptr, *d_sb_mm = nullptr, *d_page_mm_ref = nullptr, *d_sb_mm_ref = nullptr;
+    DosaMultiCtaStateV10 *d_state = nullptr;
+
+    CUDA_CHECK(cudaMalloc(&d_q, h_q.size()));
+    CUDA_CHECK(cudaMalloc(&d_w, h_w.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_k, h_k.size()));
+    CUDA_CHECK(cudaMalloc(&d_ks, h_ks.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_pts, static_cast<size_t>(2) * MAX_PAGES * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_pos, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_mode, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_anc8, sizeof(uint64_t)));
+    CUDA_CHECK(cudaMalloc(&d_scores, static_cast<size_t>(MAX_T) * MAX_SEQ * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_page_mm, static_cast<size_t>(pool_pages) * D * sizeof(__half2)));
+    CUDA_CHECK(cudaMalloc(&d_sb_mm, static_cast<size_t>(2) * MAX_SB * D * sizeof(__half2)));
+    CUDA_CHECK(cudaMalloc(&d_page_mm_ref, static_cast<size_t>(pool_pages) * D * sizeof(__half2)));
+    CUDA_CHECK(cudaMalloc(&d_sb_mm_ref, static_cast<size_t>(2) * MAX_SB * D * sizeof(__half2)));
+    CUDA_CHECK(cudaMalloc(&d_ub, static_cast<size_t>(MAX_T) * MAX_PAGES * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_ord, static_cast<size_t>(MAX_T) * MAX_PAGES * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_surv, static_cast<size_t>(MAX_T) * MAX_PAGES * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_ck, static_cast<size_t>(MAX_T) * MAX_CANDS * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&d_ci, static_cast<size_t>(MAX_T) * MAX_CANDS * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_state, MAX_T * sizeof(DosaMultiCtaStateV10)));
+    CUDA_CHECK(cudaMalloc(&d_ref_topk, static_cast<size_t>(MAX_T) * TOPK * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_ref_len, MAX_T * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_out_topk, static_cast<size_t>(MAX_T) * TOPK * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_out_len, MAX_T * sizeof(int32_t)));
+
+    CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_k, h_k.data(), h_k.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_ks, h_ks.data(), h_ks.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_pts, h_pt0.data(), MAX_PAGES * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_pts + MAX_PAGES, h_pt1.data(), MAX_PAGES * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(d_page_mm, 0, static_cast<size_t>(pool_pages) * D * sizeof(__half2)));
+    CUDA_CHECK(cudaMemset(d_sb_mm, 0, static_cast<size_t>(2) * MAX_SB * D * sizeof(__half2)));
+    CUDA_CHECK(cudaMemset(d_page_mm_ref, 0, static_cast<size_t>(pool_pages) * D * sizeof(__half2)));
+    CUDA_CHECK(cudaMemset(d_sb_mm_ref, 0, static_cast<size_t>(2) * MAX_SB * D * sizeof(__half2)));
+
+    // 3A. Verify `launch_dosa_update_page_and_superbox_batch_v11` across B=2 slots (with page-boundary straddle!)
+    bool ok = true;
+    {
+        const int32_t h_slots[2] = {0, 1};
+        const int32_t h_pos0[2]  = {62, 1022}; // straddles L1 page boundary (slot 0) and L2 super-box boundary (slot 1)!
+        const int32_t h_vlen[2]  = {3, 4};
+        // Prefill up to h_pos0[b] first on both test & reference
+        for (int b = 0; b < 2; ++b) {
+            const int32_t* pt_b = d_pts + static_cast<size_t>(b) * MAX_PAGES;
+            __half2* sb_b = d_sb_mm + static_cast<size_t>(b) * MAX_SB * D;
+            __half2* sb_ref_b = d_sb_mm_ref + static_cast<size_t>(b) * MAX_SB * D;
+            launch_dosa_update_page_bounds_v10(d_k, d_ks, d_page_mm, 0, h_pos0[b], true, pt_b, nullptr);
+            launch_dosa_update_superbox_bounds_v11(d_page_mm, sb_b, 0, h_pos0[b], h_pos0[b], pt_b, nullptr, MAX_PAGES, MAX_SB);
+            launch_dosa_update_page_bounds_v10(d_k, d_ks, d_page_mm_ref, 0, h_pos0[b] + h_vlen[b], true, pt_b, nullptr);
+            launch_dosa_update_superbox_bounds_v11(
+                d_page_mm_ref, sb_ref_b, 0, h_pos0[b] + h_vlen[b], h_pos0[b] + h_vlen[b], pt_b, nullptr, MAX_PAGES, MAX_SB);
+        }
+        int32_t *d_bslots = nullptr, *d_bpos = nullptr, *d_bvlen = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_bslots, 2 * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_bpos, 2 * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_bvlen, 2 * sizeof(int32_t)));
+        CUDA_CHECK(cudaMemcpy(d_bslots, h_slots, 2 * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_bpos, h_pos0, 2 * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_bvlen, h_vlen, 2 * sizeof(int32_t), cudaMemcpyHostToDevice));
+        launch_dosa_update_page_and_superbox_batch_v11(
+            d_k, d_ks, d_page_mm, d_sb_mm, MAX_SB,
+            d_bpos, d_bslots, d_pts, MAX_PAGES, 2, 4, d_bvlen, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<uint32_t> h_sb_got(static_cast<size_t>(2) * MAX_SB * D);
+        std::vector<uint32_t> h_sb_ref(static_cast<size_t>(2) * MAX_SB * D);
+        CUDA_CHECK(cudaMemcpy(h_sb_got.data(), d_sb_mm, h_sb_got.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_sb_ref.data(), d_sb_mm_ref, h_sb_ref.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        int batch_mis = 0;
+        for (size_t i = 0; i < h_sb_got.size(); ++i) {
+            if (h_sb_got[i] != h_sb_ref[i]) ++batch_mis;
+        }
+        if (batch_mis != 0) ok = false;
+        std::printf("  Batched L1+L2 bounds update (page & super-box straddle): mismatches=%d %s\n",
+                    batch_mis, (batch_mis == 0) ? "[PASS]" : "[FAIL]");
+        cudaFree(d_bslots); cudaFree(d_bpos); cudaFree(d_bvlen);
+    }
+
+    // 3B. Build full bounds for slot 0 up to MAX_SEQ, then test CUDA 13 Conditional Graph with poisoned scratch!
+    launch_dosa_update_page_bounds_v10(d_k, d_ks, d_page_mm, 0, MAX_SEQ, true, d_pts, nullptr);
+    launch_dosa_update_superbox_bounds_v11(d_page_mm, d_sb_mm, 0, MAX_SEQ, MAX_SEQ, d_pts, nullptr, MAX_PAGES, MAX_SB);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ >= 12)
+    cudaStream_t st = nullptr;
+    CUDA_CHECK(cudaStreamCreate(&st));
+
+    cudaGraph_t main_g = nullptr;
+    CUDA_CHECK(cudaGraphCreate(&main_g, 0));
+    cudaGraphConditionalHandle h_m5{}, h_m7{}, h_m12{};
+    CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_m5,  main_g, 0u, cudaGraphCondAssignDefault));
+    CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_m7,  main_g, 0u, cudaGraphCondAssignDefault));
+    CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_m12, main_g, 0u, cudaGraphCondAssignDefault));
+
+    cudaGraph_t gate_g = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    test3_morph_gate_kernel<<<1, 1, 0, st>>>(d_mode, d_anc8, h_m5, h_m7, h_m12);
+    CUDA_CHECK(cudaStreamEndCapture(st, &gate_g));
+    cudaGraphNode_t n_gate = nullptr;
+    CUDA_CHECK(cudaGraphAddChildGraphNode(&n_gate, main_g, nullptr, 0, gate_g));
+
+    auto add_branch = [&](cudaGraphConditionalHandle h_cond, int T_br, bool use_anc8) {
+        cudaGraphNodeParams p{};
+        p.type = cudaGraphNodeTypeConditional;
+        p.conditional.handle = h_cond;
+        p.conditional.type   = cudaGraphCondTypeIf;
+        p.conditional.size   = 1;
+        cudaGraphNode_t n_br = nullptr;
+        CUDA_CHECK(cudaGraphAddNode(&n_br, main_g, &n_gate, nullptr, 1, &p));
+        cudaGraph_t g_br = p.conditional.phGraph_out[0];
+        CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g_br, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+        launch_dosa_update_superbox_bounds_dpos_v11(
+            d_page_mm, d_sb_mm, d_pos, T_br, d_pts, st, MAX_PAGES, MAX_SB);
+        launch_dosa_superbox_topk2048_48sm_v11(
+            d_q, d_w, d_k, d_ks, d_page_mm, d_sb_mm,
+            d_ub, d_ord, d_surv, d_ck, d_ci, d_state,
+            d_out_topk, d_out_len,
+            0, d_pos, MAX_PAGES, MAX_CANDS, TOPK, 4096, T_br,
+            d_pts, nullptr, st, nullptr, use_anc8 ? d_anc8 : nullptr);
+        CUDA_CHECK(cudaStreamEndCapture(st, &g_br));
+    };
+    add_branch(h_m5,  5,  true);
+    add_branch(h_m7,  7,  false);
+    add_branch(h_m12, 12, false);
+
+    cudaGraphExec_t gexec = nullptr;
+    CUDA_CHECK(cudaGraphInstantiate(&gexec, main_g, nullptr, nullptr, 0));
+    cudaGraphDestroy(gate_g);
+    cudaGraphDestroy(main_g);
+
+    struct StepCase { int pos_start; int mode; int T; };
+    const StepCase cases[] = {
+        {1,    1, 5},  // Regime A (prewarm_batch_graphs, Tree-5)
+        {50,   1, 5},  // Regime A (decode, Tree-5)
+        {50,   0, 5},  // Regime A (dynamic flip to Chain-4 in SAME graph!)
+        {50,   2, 7},  // Regime A (Chain-6 M=7)
+        {50,   3, 12}, // Regime A (Chain-11 M=12)
+        {3060, 1, 5},  // Regime B (2048 < valid_cnt < 4096, Tree-5)
+        {8180, 1, 5},  // Regime C (valid_cnt >= 4096, Super-Box Tree-5)
+        {8180, 3, 12}, // Regime C (valid_cnt >= 4096, Super-Box Chain-11)
+        {50,   1, 5},  // Regime C -> Regime A transition!
+    };
+
+    int total_mis = 0;
+    std::vector<int32_t> h_ref(static_cast<size_t>(MAX_T) * TOPK), h_got(static_cast<size_t>(MAX_T) * TOPK);
+    std::vector<int32_t> h_rlen(MAX_T), h_glen(MAX_T);
+
+    for (const auto& tc : cases) {
+        // Poison ALL scratch + state with 0xCD before launching conditional graph!
+        CUDA_CHECK(cudaMemsetAsync(d_state, 0xCD, MAX_T * sizeof(DosaMultiCtaStateV10), st));
+        CUDA_CHECK(cudaMemsetAsync(d_ub,    0xCD, static_cast<size_t>(MAX_T) * MAX_PAGES * sizeof(float), st));
+        CUDA_CHECK(cudaMemsetAsync(d_ord,   0xCD, static_cast<size_t>(MAX_T) * MAX_PAGES * sizeof(int32_t), st));
+        CUDA_CHECK(cudaMemsetAsync(d_surv,  0xCD, static_cast<size_t>(MAX_T) * MAX_PAGES * sizeof(int32_t), st));
+        CUDA_CHECK(cudaMemsetAsync(d_ck,    0xCD, static_cast<size_t>(MAX_T) * MAX_CANDS * sizeof(uint32_t), st));
+        CUDA_CHECK(cudaMemsetAsync(d_ci,    0xCD, static_cast<size_t>(MAX_T) * MAX_CANDS * sizeof(int32_t), st));
+        CUDA_CHECK(cudaMemcpyAsync(d_pos,  &tc.pos_start, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_mode, &tc.mode,      sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaGraphLaunch(gexec, st));
+
+        // Exact reference on same stream
+        if (tc.mode == 0 || tc.mode == 1) {
+            CUDA_CHECK(launch_dsa_tree_mqa_devmask<true>(
+                d_q, d_w, d_k, d_ks, d_scores, d_ref_topk, d_ref_len,
+                nullptr, nullptr, nullptr, nullptr, nullptr,
+                d_pos, d_anc8, MAX_SEQ, TOPK, tc.T, d_pts, st));
+        } else {
+            dsa_indexer_score_dpos_kernel<<<dim3(128, tc.T), 128, 0, st>>>(
+                d_q, d_w, d_k, d_ks, d_scores, d_pos, MAX_SEQ, TOPK, tc.T, d_pts);
+            dsa_indexer_select_topk_dpos_kernel<<<tc.T, 256, 0, st>>>(
+                d_scores, d_ref_topk, d_ref_len, d_pos, MAX_SEQ, TOPK, tc.T);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(st));
+
+        CUDA_CHECK(cudaMemcpy(h_ref.data(), d_ref_topk, static_cast<size_t>(tc.T) * TOPK * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_got.data(), d_out_topk, static_cast<size_t>(tc.T) * TOPK * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_rlen.data(), d_ref_len, tc.T * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_glen.data(), d_out_len, tc.T * sizeof(int32_t), cudaMemcpyDeviceToHost));
+
+        for (int t = 0; t < tc.T; ++t) {
+            if (h_glen[t] != h_rlen[t]) {
+                ++total_mis;
+                continue;
+            }
+            const int n = h_rlen[t];
+            std::sort(h_ref.begin() + static_cast<size_t>(t) * TOPK,
+                      h_ref.begin() + static_cast<size_t>(t) * TOPK + n);
+            for (int i = 0; i < n; ++i) {
+                if (h_got[static_cast<size_t>(t) * TOPK + i] != h_ref[static_cast<size_t>(t) * TOPK + i]) ++total_mis;
+            }
+        }
+    }
+    if (total_mis != 0) ok = false;
+    std::printf("  CUDA 13 Conditional Graph (9 regime/mode transitions, poisoned scratch): mismatches=%d %s\n",
+                total_mis, (total_mis == 0) ? "[PASS]" : "[FAIL]");
+
+    cudaGraphExecDestroy(gexec);
+    cudaStreamDestroy(st);
+#endif
+
+    cudaFree(d_q); cudaFree(d_w); cudaFree(d_k); cudaFree(d_ks);
+    cudaFree(d_pts); cudaFree(d_pos); cudaFree(d_mode); cudaFree(d_anc8);
+    cudaFree(d_scores); cudaFree(d_page_mm); cudaFree(d_sb_mm);
+    cudaFree(d_page_mm_ref); cudaFree(d_sb_mm_ref);
+    cudaFree(d_ub); cudaFree(d_ord); cudaFree(d_surv);
+    cudaFree(d_ck); cudaFree(d_ci); cudaFree(d_state);
+    cudaFree(d_ref_topk); cudaFree(d_ref_len);
+    cudaFree(d_out_topk); cudaFree(d_out_len);
+    return ok;
+}
+
 int main() {
     bool all_ok = true;
     all_ok &= run_test_tree_dflash_builder();
@@ -741,6 +1031,7 @@ int main() {
     all_ok &= run_test_dosa_v11(32768,  /*shuffled_pages=*/true,  /*test_tree16=*/true,  /*inject_noisy_distractors=*/false);
     all_ok &= run_test_dosa_v11(131072, /*shuffled_pages=*/false, /*test_tree16=*/false, /*inject_noisy_distractors=*/false);
     all_ok &= run_test_dosa_v11(131072, /*shuffled_pages=*/true,  /*test_tree16=*/false, /*inject_noisy_distractors=*/true);
+    all_ok &= run_test_dosa_cond_graph_and_batch_regression();
 
     std::printf("\n========================================================================\n");
     std::printf("OVERALL V11 TREE-DFLASH2 + DoSA++ SUPER-BOX SUITE: %s\n",
