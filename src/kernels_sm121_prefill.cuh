@@ -5212,16 +5212,15 @@ __global__ void __launch_bounds__(256, 4) dsa_indexer_select_topk_u8_v107_kernel
         return;
     }
 
-    // 16 half-warp SMEM histograms (16 KiB -> max occupancy, 16x less atomic contention!)
-    __shared__ alignas(16) uint32_t s_hist[16][256]; // 16,384 B
+    // 16 half-warp SMEM histograms padded to stride 257 (16,448 B -> zero 32-bank conflicts between half-warps!)
+    __shared__ uint32_t s_hist[16][257];
     __shared__ uint32_t s_warp_sum[8];               //     32 B
     __shared__ uint32_t sh_thr;
     __shared__ uint32_t sh_eq_need;
 
-    uint4* h4 = reinterpret_cast<uint4*>(&s_hist[0][0]);
-#pragma unroll
-    for (int i = tid; i < 1024; i += 256) {
-        h4[i] = make_uint4(0u, 0u, 0u, 0u);
+    uint32_t* h_flat = &s_hist[0][0];
+    for (int i = tid; i < 16 * 257; i += 256) {
+        h_flat[i] = 0u;
     }
     __syncthreads();
 

@@ -52,9 +52,15 @@ namespace chonk {
 // Indexer pipeline switch. The streaming pipeline (no score row) is the default:
 // measured faster at long context (2774 vs 2656 tok/s at 280K). SPARK_LEGACY_INDEXER=1
 // restores the row-based score+fast-select path. Exactness: tests/test_topk_equiv.cu.
-static const bool g_stream_idx = (std::getenv("SPARK_LEGACY_INDEXER") == nullptr);
+static const bool g_stream_idx = []() {
+    const char* e = std::getenv("SPARK_LEGACY_INDEXER");
+    return (e == nullptr) || (std::atoi(e) == 0);
+}();
 // Row-based path only: use the block-bound shortlist select instead of the fast select.
-static const bool g_use_shortlist = (std::getenv("SPARK_SHORTLIST") != nullptr);
+static const bool g_use_shortlist = []() {
+    const char* e = std::getenv("SPARK_SHORTLIST");
+    return (e != nullptr) && (std::atoi(e) != 0);
+}();
 
 using namespace chonk::kernels;
 
