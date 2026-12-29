@@ -798,6 +798,8 @@ void HttpServer::init_histograms() {
 
 void HttpServer::record_metrics(const GenerationStats& st, const std::string& request_id) {
     const char* finish_reason = st.finish_reason.empty() ? "stop" : st.finish_reason.c_str();
+    const char* metric_finish_reason =
+        (st.cancelled && std::string_view(finish_reason) == "stop") ? "cancelled" : finish_reason;
     const int32_t prompt = std::max(0, st.prompt_tokens);
     const int32_t cached = std::min(prompt, std::max(0, st.cached_prefix_tokens));
     const int32_t completion = std::max(0, st.completion_tokens);
@@ -807,7 +809,7 @@ void HttpServer::record_metrics(const GenerationStats& st, const std::string& re
                     "prefill_ms=%.2f decode_ms=%.2f ttft_ms=%.2f e2e_ms=%.2f queue_ms=%.2f "
                     "mtp_accepted=%d/%d%s\n",
                     request_id.empty() ? "-" : request_id.c_str(),
-                    finish_reason, prompt, completion, cached,
+                    metric_finish_reason, prompt, completion, cached,
                     std::max(0.0, st.prefill_ms), std::max(0.0, st.decode_ms),
                     std::max(0.0, st.ttft_ms), std::max(0.0, st.e2e_ms), std::max(0.0, st.queue_ms),
                     st.mtp_accepted, st.mtp_proposed,
@@ -815,9 +817,9 @@ void HttpServer::record_metrics(const GenerationStats& st, const std::string& re
     }
     std::lock_guard<std::mutex> lk(metrics_mutex_);
     total_requests_ += 1;
-    const bool ok = st.error.empty() && st.finish_reason != "error";
+    const bool ok = st.error.empty() && st.finish_reason != "error" && !st.cancelled;
     if (ok) ++request_success_total_;
-    ++finish_reason_counts_[finish_reason];
+    ++finish_reason_counts_[metric_finish_reason];
     const double pf_tok_s = completed_tokens_.record_prefill(st.prompt_tokens, st.cached_prefix_tokens, st.prefill_ms);
     if (st.prompt_tokens > 0 && st.prefill_ms > 0.0 && std::isfinite(st.prefill_ms)) {
         last_prefill_tok_s_ = pf_tok_s;
@@ -839,6 +841,7 @@ void HttpServer::record_metrics(const GenerationStats& st, const std::string& re
     decode_seconds_.observe(decode_ms / 1000.0);
     if (decode_ms > 0.0 && completion > 0) {
         total_decode_ms_ += decode_ms;
+        decode_completion_tokens_ += static_cast<uint64_t>(completion);
         last_decode_tok_s_ = static_cast<double>(completion) / (decode_ms / 1000.0);
     }
     // TTFT/e2e are a paired latency view: observe both only for successful
@@ -873,7 +876,7 @@ MetricsSnapshot HttpServer::metrics_snapshot() const {
         s.last_decode_tok_s = last_decode_tok_s_;
         s.last_prefill_tok_s = last_prefill_tok_s_;
         s.avg_decode_tok_s = (total_decode_ms_ > 0.0)
-                                 ? (static_cast<double>(s.total_completion_tokens) / (total_decode_ms_ / 1000.0))
+                                 ? (static_cast<double>(decode_completion_tokens_) / (total_decode_ms_ / 1000.0))
                                  : 0.0;
         s.mtp_acceptance_rate = (total_mtp_proposed_ > 0)
                                     ? (static_cast<double>(total_mtp_accepted_) / static_cast<double>(total_mtp_proposed_))
@@ -1029,50 +1032,42 @@ void HttpServer::handle_models(int fd) {
 
 void HttpServer::handle_metrics(int fd, bool want_json) {
     MetricsSnapshot m = metrics_snapshot();
-    char buf[4096];
     if (want_json) {
-        std::snprintf(
-            buf, sizeof(buf),
-            "{\"model\":%s,\"active_requests\":%llu,\"waiting_requests\":%llu,\"total_requests\":%llu,"
-            "\"request_success_total\":%llu,"
-            "\"total_prompt_tokens\":%llu,\"total_cached_prefix_tokens\":%llu,\"total_completion_tokens\":%llu,"
-            "\"total_prefill_seconds\":%.3f,\"total_decode_seconds\":%.3f,"
-            "\"kv_pool_used_tokens\":%lld,\"kv_pool_total_tokens\":%lld,\"prefix_cache_entries\":%lld,"
-            "\"decode_tok_s\":%.3f,\"prefill_tok_s\":%.3f,"
-            "\"avg_decode_tok_s\":%.3f,\"avg_prefill_tok_s\":%.3f,"
-            "\"mtp_acceptance_rate\":%.4f,\"mtp_accepted_tokens\":%llu,"
-            "\"mtp_proposed_tokens\":%llu,\"uptime_seconds\":%.2f,"
-            "\"scheduler_active_slots\":%llu,\"scheduler_prefilling_slots\":%llu,"
-            "\"scheduler_total_completed\":%llu,\"scheduler_total_failed\":%llu,"
-            "\"scheduler_total_cancelled\":%llu,\"scheduler_total_admitted\":%llu,"
-            "\"scheduler_total_batch_steps\":%llu,\"scheduler_max_concurrent_batch\":%llu}",
-            json_quote(cfg_.model_id).c_str(),
-            static_cast<unsigned long long>(m.active_requests),
-            static_cast<unsigned long long>(m.waiting_requests),
-            static_cast<unsigned long long>(m.total_requests),
-            static_cast<unsigned long long>(m.request_success_total),
-            static_cast<unsigned long long>(m.total_prompt_tokens),
-            static_cast<unsigned long long>(m.total_cached_prefix_tokens),
-            static_cast<unsigned long long>(m.total_completion_tokens),
-            m.total_prefill_seconds, m.total_decode_seconds,
-            static_cast<long long>(m.kv_pool_used_tokens),
-            static_cast<long long>(m.kv_pool_total_tokens),
-            static_cast<long long>(m.prefix_cache_entries),
-            m.last_decode_tok_s, m.last_prefill_tok_s,
-            m.avg_decode_tok_s, m.avg_prefill_tok_s,
-            m.mtp_acceptance_rate,
-            static_cast<unsigned long long>(m.total_mtp_accepted),
-            static_cast<unsigned long long>(m.total_mtp_proposed),
-            m.uptime_seconds,
-            static_cast<unsigned long long>(m.scheduler.active_slots),
-            static_cast<unsigned long long>(m.scheduler.prefilling_slots),
-            static_cast<unsigned long long>(m.scheduler.total_completed),
-            static_cast<unsigned long long>(m.scheduler.total_failed),
-            static_cast<unsigned long long>(m.scheduler.total_cancelled),
-            static_cast<unsigned long long>(m.scheduler.total_admitted),
-            static_cast<unsigned long long>(m.scheduler.total_batch_steps),
-            static_cast<unsigned long long>(m.scheduler.max_concurrent_batch_observed));
-        send_http_response(fd, 200, "OK", "application/json", buf);
+        std::ostringstream js;
+        js << "{\"model\":" << json_quote(cfg_.model_id)
+           << ",\"active_requests\":" << m.active_requests
+           << ",\"waiting_requests\":" << m.waiting_requests
+           << ",\"total_requests\":" << m.total_requests
+           << ",\"request_success_total\":" << m.request_success_total
+           << ",\"total_prompt_tokens\":" << m.total_prompt_tokens
+           << ",\"total_cached_prefix_tokens\":" << m.total_cached_prefix_tokens
+           << ",\"total_completion_tokens\":" << m.total_completion_tokens
+           << std::fixed << std::setprecision(3)
+           << ",\"total_prefill_seconds\":" << m.total_prefill_seconds
+           << ",\"total_decode_seconds\":" << m.total_decode_seconds
+           << ",\"kv_pool_used_tokens\":" << m.kv_pool_used_tokens
+           << ",\"kv_pool_total_tokens\":" << m.kv_pool_total_tokens
+           << ",\"prefix_cache_entries\":" << m.prefix_cache_entries
+           << ",\"decode_tok_s\":" << m.last_decode_tok_s
+           << ",\"prefill_tok_s\":" << m.last_prefill_tok_s
+           << ",\"avg_decode_tok_s\":" << m.avg_decode_tok_s
+           << ",\"avg_prefill_tok_s\":" << m.avg_prefill_tok_s
+           << std::setprecision(4)
+           << ",\"mtp_acceptance_rate\":" << m.mtp_acceptance_rate
+           << ",\"mtp_accepted_tokens\":" << m.total_mtp_accepted
+           << ",\"mtp_proposed_tokens\":" << m.total_mtp_proposed
+           << std::setprecision(2)
+           << ",\"uptime_seconds\":" << m.uptime_seconds
+           << ",\"scheduler_active_slots\":" << m.scheduler.active_slots
+           << ",\"scheduler_prefilling_slots\":" << m.scheduler.prefilling_slots
+           << ",\"scheduler_total_completed\":" << m.scheduler.total_completed
+           << ",\"scheduler_total_failed\":" << m.scheduler.total_failed
+           << ",\"scheduler_total_cancelled\":" << m.scheduler.total_cancelled
+           << ",\"scheduler_total_admitted\":" << m.scheduler.total_admitted
+           << ",\"scheduler_total_batch_steps\":" << m.scheduler.total_batch_steps
+           << ",\"scheduler_max_concurrent_batch\":" << m.scheduler.max_concurrent_batch_observed
+           << "}";
+        send_http_response(fd, 200, "OK", "application/json", js.str());
         return;
     }
 
@@ -1145,10 +1140,14 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
     oss << "# HELP " << ns << "_decode_tokens_per_second Latest request decode throughput (tok/s)\n"
         << "# TYPE " << ns << "_decode_tokens_per_second gauge\n"
         << ns << "_decode_tokens_per_second " << m.last_decode_tok_s << "\n"
+        << "# HELP " << ns << "_avg_decode_tokens_per_second Average decode throughput over measured decode requests (tok/s)\n"
+        << "# TYPE " << ns << "_avg_decode_tokens_per_second gauge\n"
         << ns << "_avg_decode_tokens_per_second " << m.avg_decode_tok_s << "\n"
         << "# HELP " << ns << "_prefill_tokens_per_second Latest completed request uncached prefill throughput (tok/s)\n"
         << "# TYPE " << ns << "_prefill_tokens_per_second gauge\n"
         << ns << "_prefill_tokens_per_second " << m.last_prefill_tok_s << "\n"
+        << "# HELP " << ns << "_avg_prefill_tokens_per_second Average uncached prefill throughput over measured prefills (tok/s)\n"
+        << "# TYPE " << ns << "_avg_prefill_tokens_per_second gauge\n"
         << ns << "_avg_prefill_tokens_per_second " << m.avg_prefill_tok_s << "\n"
         << "# HELP " << ns << "_mtp_acceptance_rate MTP speculative decoding draft acceptance rate\n"
         << "# TYPE " << ns << "_mtp_acceptance_rate gauge\n"

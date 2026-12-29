@@ -357,6 +357,7 @@ void ContinuousBatchScheduler::finish_slot(ActiveSlot& slot, const char* reason,
         st->stats.completion_tokens = slot.desc.generated_tokens;
         st->stats.decode_ms = decode_ms;
         st->stats.finish_reason = reason;
+        st->stats.cancelled = cancelled;
         if (slot.use_think_guard) {
             st->stats.think_guard_closed = slot.think_guard.think_closed_by_guard();
             st->stats.rep_guard_stopped = slot.think_guard.visible_rep_triggered();
