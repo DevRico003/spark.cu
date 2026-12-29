@@ -5602,7 +5602,7 @@ __device__ __forceinline__ __half dosa_v12_f32_to_f16_ru(float v) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     uint16_t hbits;
     asm("cvt.rp.f16.f32 %0, %1;" : "=h"(hbits) : "f"(v));
-    return *reinterpret_cast<const __half*>(&hbits);
+    return __ushort_as_half(hbits);
 #else
     return __float2half_ru(v);
 #endif
@@ -14604,7 +14604,6 @@ __global__ void __launch_bounds__(512, 1) dsa_sparse_mqa_fp8_g4_union_v12_kernel
 
                 // Zero 2048 B s_key_qmask_u32 (512t x 4B = 1 single store/thread!)
                 reinterpret_cast<uint32_t*>(sm.u.build.s_key_qmask_u32)[tid] = 0u;
-                if (tid == 0u) sm.s_batch_cnt = 0u;
                 __syncthreads();
 
                 for (uint32_t i = tid128; i < my_len; i += 128u) {
@@ -14624,40 +14623,54 @@ __global__ void __launch_bounds__(512, 1) dsa_sparse_mqa_fp8_g4_union_v12_kernel
                 }
                 __syncthreads();
 
-                // Compact non-zero keys in ascending physical (page, off) order -> s_union_packed[0..n_union-1]
+                // Deterministic strictly-ascending compaction (ZERO atomicAdd contention!)
+                // -> s_union_packed[0..n_union-1] in ascending (logical page, offset) order!
                 const uint32_t total_slots = pb_cnt << 6;
-                for (uint32_t k_idx = tid; k_idx < total_slots; k_idx += 512u) {
-                    const uint32_t rp    = k_idx >> 6;
-                    const uint32_t off   = k_idx & 63u;
-                    const uint32_t qmask = (sm.u.build.s_key_qmask_u32[rp][off >> 2] >> ((off & 3u) << 3)) & 0xFu;
+                uint32_t batch_off = 0u;
+                for (uint32_t base_k = 0u; base_k < total_slots; base_k += 512u) {
+                    const uint32_t k_idx = base_k + tid;
                     uint32_t packed = 0u;
-                    bool emit = (qmask != 0u);
-                    if (emit) {
-                        const uint32_t log_p = win_p0 + static_cast<uint32_t>(sm.s_active_pages[pb + rp]);
-                        const int32_t phys_p = (page_table == nullptr) ? static_cast<int32_t>(log_p) : __ldg(page_table + log_p);
-                        if (phys_p >= 0 && static_cast<uint32_t>(phys_p) < 0x00FFFFFFu) {
-                            const uint32_t phys_slot = (static_cast<uint32_t>(phys_p) << 6) | off;
-                            packed = (phys_slot << 4) | qmask;
-                        } else {
-                            emit = false;
+                    bool emit = false;
+                    if (k_idx < total_slots) {
+                        const uint32_t rp    = k_idx >> 6;
+                        const uint32_t off   = k_idx & 63u;
+                        const uint32_t qmask = (sm.u.build.s_key_qmask_u32[rp][off >> 2] >> ((off & 3u) << 3)) & 0xFu;
+                        if (qmask != 0u) {
+                            const uint32_t log_p = win_p0 + static_cast<uint32_t>(sm.s_active_pages[pb + rp]);
+                            const int32_t phys_p = (page_table == nullptr) ? static_cast<int32_t>(log_p) : __ldg(page_table + log_p);
+                            // phys_slot = (phys_p << 6) | off; packed = (phys_slot << 4) | qmask -> phys_p < 2^22
+                            if (phys_p >= 0 && static_cast<uint32_t>(phys_p) < 0x00400000u) {
+                                const uint32_t phys_slot = (static_cast<uint32_t>(phys_p) << 6) | off;
+                                packed = (phys_slot << 4) | qmask;
+                                emit   = true;
+                            }
                         }
                     }
                     const uint32_t m = __ballot_sync(0xFFFFFFFFu, emit);
-                    if (m != 0u) {
-                        uint32_t base = 0u;
-                        const int ldr = __ffs(static_cast<int>(m)) - 1;
-                        if (lane == static_cast<uint32_t>(ldr)) {
-                            base = atomicAdd(&sm.s_batch_cnt, static_cast<uint32_t>(__popc(m)));
-                        }
-                        base = __shfl_sync(0xFFFFFFFFu, base, ldr);
-                        if (emit) {
-                            sm.s_union_packed[base + static_cast<uint32_t>(__popc(m & lt_mask))] = packed;
-                        }
-                    }
-                }
-                __syncthreads(); // u.build is dead -> u.mqa is 100% free!
+                    if (lane == 0u) sm.s_warp_cnt[warp_id] = static_cast<uint32_t>(__popc(m));
+                    __syncthreads();
 
-                const uint32_t n_union = sm.s_batch_cnt;
+                    if (warp_id == 0u) {
+                        const uint32_t wc = (lane < 16u) ? sm.s_warp_cnt[lane] : 0u;
+                        uint32_t incl = wc;
+#pragma unroll
+                        for (int off = 1; off < 16; off <<= 1) {
+                            const uint32_t up = __shfl_up_sync(0xFFFFFFFFu, incl, off);
+                            if (lane >= static_cast<uint32_t>(off)) incl += up;
+                        }
+                        if (lane < 16u) sm.s_warp_cnt[lane] = batch_off + (incl - wc);
+                        if (lane == 15u) sm.s_batch_cnt = batch_off + incl;
+                    }
+                    __syncthreads();
+
+                    if (emit) {
+                        sm.s_union_packed[sm.s_warp_cnt[warp_id] + static_cast<uint32_t>(__popc(m & lt_mask))] = packed;
+                    }
+                    batch_off = sm.s_batch_cnt;
+                    __syncthreads();
+                } // u.build is dead -> u.mqa is 100% free!
+
+                const uint32_t n_union = batch_off;
                 if (n_union == 0u) continue;
 
                 // 3. Shared KV 1-to-1 2-Stage cp.async + G=4 Parallel FP8 QMMA!
@@ -14692,7 +14705,7 @@ __global__ void __launch_bounds__(512, 1) dsa_sparse_mqa_fp8_g4_union_v12_kernel
                                          (((sm.s_union_packed[tile_base + lane] >> q) & 1u) != 0u);
                     const uint32_t my_tile_mask = __ballot_sync(0xFFFFFFFFu, k_for_q);
 
-                    float p[4][4];
+                    float p[4][4] = {};
                     if (my_tile_mask != 0u) {
                         w12_fp8_g4_qk_softmax(sm, Q_reg, q_sc_lo, q_sc_hi, O_reg, m_lo, m_hi, l_lo, l_hi,
                                               q, warp_d, d_half, d_sub, lane, tid4, 0u, my_tile_mask, p);
