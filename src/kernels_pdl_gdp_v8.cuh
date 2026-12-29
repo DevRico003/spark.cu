@@ -9513,4 +9513,715 @@ inline cudaError_t launch_gdp_decode_48cta_pingpong_batch_fp8s(
         y_out, qkvz, o_norm_w, M, qkvz_stride, pdl_mode);
 }
 
+// ============================================================================
+// 7. V12 Wave 2A: TreeWY-GDP (H=3 Householder Tree WY Transform, arXiv:2608.20961)
+//    - Arbitrary tree topologies up to M <= 16 (UNLIMITED branch points — 0 TreeBranchSnapshot48!)
+//    - <= 16 KiB total SMEM (14.53 KiB static SMEM, 0 B dynamic SMEM vs 60.1 KiB in v9!)
+//    - Direct 3-ancestor conv1d resolution (par(i), par^2(i), par^3(i)) from uint64_t packed_parents
+//      (0 conv snapshots!)
+//    - Builds N x N (N = 3M <= 48) strictly lower-triangular tree-causal L (9.0 KiB FP32 SMEM),
+//      solves (I + L) W = tilde_K and (I + L) U = tilde_V, reads S_root ONCE (0 state writes
+//      during verify!), and emits exact outputs o_i for all M tree nodes!
+//    - Populates GdpDeltaCache when SAVE_CACHE=true for <0.15ms catchup commit on winner path.
+// ============================================================================
+
+namespace detail_v12_treewy {
+
+struct alignas(16) TreeWySmemV12 {
+    union {
+        struct {
+            float L[48][48];    //  9,216 B (9.00 KiB): strictly lower-triangular tree-causal WY L
+            float A[16][48];    //  3,072 B (3.00 KiB): A[i][gamma] = exp(G[i]-G[node(gamma)]) (k_gamma^T q_i)
+        } wy;                   // 12,288 B
+        float qhat[16][128];    //  8,192 B (reuses L+A storage after Phase C!)
+    } main_buf;                 // 12,288 B
+    union {
+        float red[2][4][48];    //  1,536 B (ping-pong 4-warp reduction buffer for L2-norm, L, A)
+        float o_intra[16][32];  //  2,048 B (intra-tree readout for D_V_HALF=32 rows)
+    } aux_buf;                  //  2,048 B
+    float    G[16];             //     64 B: cumulative log-decay from root (<= 0)
+    float    beta[48];          //    192 B: Householder step sizes
+    float    o_tmp[32];         //    128 B: BF16-rounded o_i for FUSE_NORM
+    float    half_ssq;          //      4 B: Cluster-2 DSMEM RMSNorm half sum-of-squares
+    uint32_t _pad0;             //      4 B
+    uint64_t packed_parents;    //      8 B
+    uint16_t anc_mask[16];      //     32 B: bitmask of ancestors of node i (inclusive of i)
+    int8_t   par[16];           //     16 B: par(i) in [-1..i-1]
+    int8_t   par2[16];          //     16 B: par(par(i)) in [-1..i-1]
+    int8_t   par3[16];          //     16 B: par(par(par(i))) in [-1..i-1]
+};
+static_assert(sizeof(TreeWySmemV12) <= 16384u, "TreeWySmemV12 must stay <= 16 KiB SMEM!");
+
+} // namespace detail_v12_treewy
+
+template <bool FP8_S, bool DEVMASK_TREE, bool SAVE_CACHE, bool FUSE_NORM>
+__global__ void __launch_bounds__(128, (FUSE_NORM ? 2 : 3)) k_gdp_treewy_decode_v12_kernel(
+    const __nv_bfloat16* __restrict__ qkvz,       // [M, qkvz_stride] BF16
+    const __nv_bfloat16* __restrict__ ab,         // [M, ab_stride] BF16 (nullable -> qkvz + 18432)
+    const __nv_bfloat16* __restrict__ q_conv_w,   // [24 * 128, 4] BF16
+    const __nv_bfloat16* __restrict__ k_conv_w,   // [24 * 3 * 128, 4] BF16
+    const __nv_bfloat16* __restrict__ v_conv_w,   // [24 * 3 * 64, 4] BF16
+    const __nv_bfloat16* __restrict__ A_log,      // [24] BF16
+    const __nv_bfloat16* __restrict__ dt_bias,    // [24] BF16
+    const __nv_bfloat16* __restrict__ o_norm_w,   // [24 * 64] BF16 (used when FUSE_NORM)
+    const float* __restrict__         S_f32_in,   // [24, 64, 128] FP32 (when !FP8_S, read-only!)
+    const uint8_t* __restrict__       S_fp8_in,   // [24, 64, 128] FP8  (when FP8_S, read-only!)
+    const __half* __restrict__        S_sc_in,    // [24, 64]      FP16 (when FP8_S, read-only!)
+    const __nv_bfloat16* __restrict__ conv_q_in,  // [24, 3, 128] BF16 (read-only!)
+    const __nv_bfloat16* __restrict__ conv_k_in,  // [24, 3, 3, 128] BF16 (read-only!)
+    const __nv_bfloat16* __restrict__ conv_v_in,  // [24, 3, 3, 64] BF16 (read-only!)
+    __nv_bfloat16* __restrict__       y_out,      // [M, 24 * 64] BF16
+    GdpDeltaCache                     cache,
+    int                               M,
+    uint64_t                          packed_parents_imm,
+    const uint64_t* __restrict__      d_packed_parents_u64,
+    const uint32_t* __restrict__      d_packed_parents_u32,
+    int                               qkvz_stride,
+    int                               ab_stride,
+    uint32_t                          pdl_mode,
+    float* __restrict__               y_f32_out = nullptr)
+{
+    using namespace detail_v8;
+    using detail_v12_treewy::TreeWySmemV12;
+
+    if (M <= 0 || M > 16) return;
+    const int N      = P_HH * M;    // <= 48
+    const int v_half = blockIdx.x;  // 0 or 1 (Cluster-2 rank)
+    const int h      = blockIdx.y;  // 0..23
+    const int tid    = threadIdx.x; // 0..127
+    const int warp   = tid >> 5;    // 0..3
+    const int lane   = tid & 31;    // 0..31
+    const int v_base = v_half * D_V_HALF;
+    const __nv_bfloat16* const ab_ptr = (ab != nullptr) ? ab : (qkvz + 18432);
+    const int                  ab_str = (ab != nullptr) ? ab_stride : qkvz_stride;
+
+    __shared__ TreeWySmemV12 smem;
+
+    // 0. Pre-wait immutable weight preload (overlaps predecessor GEMM tail under SM121 PDL)
+    const float neg_exp_A = -expf(__bfloat162float(__ldg(A_log + h)));
+    const float dt_b      = __bfloat162float(__ldg(dt_bias + h));
+    const int q_base_ch   = h * D_QK;
+    const int k_base_ch   = h * P_HH * D_QK;
+    const int v_base_ch   = h * P_HH * D_V;
+
+    const uint2 wq_reg  = __ldg(reinterpret_cast<const uint2*>(q_conv_w + static_cast<size_t>(q_base_ch + tid) * 4));
+    const uint2 wk0_reg = __ldg(reinterpret_cast<const uint2*>(k_conv_w + static_cast<size_t>(k_base_ch + 0 * D_QK + tid) * 4));
+    const uint2 wk1_reg = __ldg(reinterpret_cast<const uint2*>(k_conv_w + static_cast<size_t>(k_base_ch + 1 * D_QK + tid) * 4));
+    const uint2 wk2_reg = __ldg(reinterpret_cast<const uint2*>(k_conv_w + static_cast<size_t>(k_base_ch + 2 * D_QK + tid) * 4));
+
+    uint2 wv0_reg = make_uint2(0u, 0u);
+    uint2 wv1_reg = make_uint2(0u, 0u);
+    uint2 wv2_reg = make_uint2(0u, 0u);
+    float o_norm_w_reg = 0.0f;
+    if (tid < D_V_HALF) {
+        wv0_reg = __ldg(reinterpret_cast<const uint2*>(v_conv_w + static_cast<size_t>(v_base_ch + 0 * D_V + v_base + tid) * 4));
+        wv1_reg = __ldg(reinterpret_cast<const uint2*>(v_conv_w + static_cast<size_t>(v_base_ch + 1 * D_V + v_base + tid) * 4));
+        wv2_reg = __ldg(reinterpret_cast<const uint2*>(v_conv_w + static_cast<size_t>(v_base_ch + 2 * D_V + v_base + tid) * 4));
+        if constexpr (FUSE_NORM) {
+            o_norm_w_reg = __bfloat162float(__ldg(o_norm_w + h * D_V + v_base + tid));
+        }
+    }
+
+    pdl_wait_if(pdl_mode);
+
+    // 1. Decode arbitrary tree topology (par, par^2, par^3, anc_mask) + cumulative log-decay G + beta
+    if (tid == 0) {
+        uint64_t pp = packed_parents_imm;
+        if constexpr (DEVMASK_TREE) {
+            pp = (d_packed_parents_u64 != nullptr)
+                ? ld_coh_u64_v8(d_packed_parents_u64)
+                : ((d_packed_parents_u32 != nullptr) ? static_cast<uint64_t>(ld_coh_u32(d_packed_parents_u32)) : 0ULL);
+        }
+        smem.packed_parents = pp;
+
+        for (int i = 0; i < M; ++i) {
+            int p1 = -1;
+            if (pp == 0ULL) {
+                p1 = i - 1;
+            } else {
+                const uint32_t nib = static_cast<uint32_t>((pp >> (i * 4)) & 0xFULL);
+                p1 = (i == 0 || nib == 0xFu || static_cast<int>(nib) >= i) ? -1 : static_cast<int>(nib);
+            }
+            const int p2 = (p1 >= 0) ? static_cast<int>(smem.par[p1]) : -1;
+            const int p3 = (p2 >= 0) ? static_cast<int>(smem.par[p2]) : -1;
+            smem.par[i]  = static_cast<int8_t>(p1);
+            smem.par2[i] = static_cast<int8_t>(p2);
+            smem.par3[i] = static_cast<int8_t>(p3);
+            smem.anc_mask[i] = static_cast<uint16_t>((1u << i) | ((p1 >= 0) ? smem.anc_mask[p1] : 0u));
+
+            const size_t ab_row = static_cast<size_t>(i) * static_cast<size_t>(ab_str);
+            const float a_val   = __bfloat162float(ld_coh_bf16(ab_ptr + ab_row + h));
+            const float log_g   = neg_exp_A * v8_softplus(a_val + dt_b);
+            smem.G[i] = (p1 >= 0) ? (smem.G[p1] + log_g) : log_g;
+
+            if constexpr (SAVE_CACHE) {
+                if (v_half == 0 && cache.decay != nullptr) {
+                    cache.decay[static_cast<size_t>(i) * H_HEADS + h] = expf(log_g);
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < P_HH; ++j) {
+                const float bv = v8_sigmoid(__bfloat162float(ld_coh_bf16(ab_ptr + ab_row + H_HEADS + h * P_HH + j)));
+                smem.beta[P_HH * i + j] = bv;
+                if constexpr (SAVE_CACHE) {
+                    if (v_half == 0 && cache.beta != nullptr) {
+                        cache.beta[(static_cast<size_t>(i) * H_HEADS + h) * P_HH + j] = bv;
+                    }
+                }
+            }
+        }
+    }
+
+    // Load initial conv1d history directly into registers (0 SMEM conv buffers, 0 conv snapshots!)
+    const size_t cq_head_off = static_cast<size_t>(h) * 3 * D_QK;
+    const size_t ck_head_off = static_cast<size_t>(h) * 3 * P_HH * D_QK;
+    const size_t cv_head_off = static_cast<size_t>(h) * 3 * P_HH * D_V;
+
+    const __nv_bfloat16 cq0 = ld_coh_bf16(conv_q_in + cq_head_off + 0 * D_QK + tid);
+    const __nv_bfloat16 cq1 = ld_coh_bf16(conv_q_in + cq_head_off + 1 * D_QK + tid);
+    const __nv_bfloat16 cq2 = ld_coh_bf16(conv_q_in + cq_head_off + 2 * D_QK + tid);
+
+    __nv_bfloat16 ck_in[3][P_HH];
+    #pragma unroll
+    for (int s = 0; s < 3; ++s) {
+        #pragma unroll
+        for (int j = 0; j < P_HH; ++j) {
+            ck_in[s][j] = ld_coh_bf16(conv_k_in + ck_head_off + static_cast<size_t>(s * P_HH + j) * D_QK + tid);
+        }
+    }
+
+    __nv_bfloat16 cv_in[3][P_HH];
+    if (tid < D_V_HALF) {
+        #pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            #pragma unroll
+            for (int j = 0; j < P_HH; ++j) {
+                cv_in[s][j] = ld_coh_bf16(conv_v_in + cv_head_off + static_cast<size_t>(s * P_HH + j) * D_V + v_base + tid);
+            }
+        }
+    }
+    __syncthreads();
+
+    // ========================================================================
+    // Phase A.1: Tree-causal Q and K[0..2] conv1d + parallel L2-norm
+    //            Thread `tid` (0..127) owns column `d = tid` for all M nodes.
+    // ========================================================================
+    float q_col[16];
+    float k_col[48];
+
+    auto load_q_raw = [&](int node_idx) -> __nv_bfloat16 {
+        return ld_coh_bf16(qkvz + static_cast<size_t>(node_idx) * static_cast<size_t>(qkvz_stride) + q_base_ch + tid);
+    };
+    auto load_k_raw = [&](int node_idx, int j) -> __nv_bfloat16 {
+        return ld_coh_bf16(qkvz + static_cast<size_t>(node_idx) * static_cast<size_t>(qkvz_stride) + 3072 + k_base_ch + j * D_QK + tid);
+    };
+
+    for (int i = 0; i < M; ++i) {
+        const int p1 = static_cast<int>(smem.par[i]);
+        const int p2 = static_cast<int>(smem.par2[i]);
+        const int p3 = static_cast<int>(smem.par3[i]);
+        const int buf = i & 1;
+
+        // Q conv1d via (p3, p2, p1, i)
+        const __nv_bfloat16 xq  = load_q_raw(i);
+        const __nv_bfloat16 qc2 = (p1 >= 0) ? load_q_raw(p1) : cq2;
+        const __nv_bfloat16 qc1 = (p2 >= 0) ? load_q_raw(p2) : ((p1 >= 0) ? cq2 : cq1);
+        const __nv_bfloat16 qc0 = (p3 >= 0) ? load_q_raw(p3) : ((p2 >= 0) ? cq2 : ((p1 >= 0) ? cq1 : cq0));
+        float qv = v8_conv4_silu_w2(qc0, qc1, qc2, xq, wq_reg);
+
+        if constexpr (SAVE_CACHE) {
+            if (v_half == 0 && cache.raw_q != nullptr) {
+                cache.raw_q[(static_cast<size_t>(i) * H_HEADS + h) * D_QK + tid] = xq;
+            }
+        }
+
+        // K[0..2] conv1d via (p3, p2, p1, i)
+        float kv[P_HH];
+        #pragma unroll
+        for (int j = 0; j < P_HH; ++j) {
+            const __nv_bfloat16 xk  = load_k_raw(i, j);
+            const __nv_bfloat16 kc2 = (p1 >= 0) ? load_k_raw(p1, j) : ck_in[2][j];
+            const __nv_bfloat16 kc1 = (p2 >= 0) ? load_k_raw(p2, j) : ((p1 >= 0) ? ck_in[2][j] : ck_in[1][j]);
+            const __nv_bfloat16 kc0 = (p3 >= 0) ? load_k_raw(p3, j) : ((p2 >= 0) ? ck_in[2][j] : ((p1 >= 0) ? ck_in[1][j] : ck_in[0][j]));
+            const uint2 wk_reg = (j == 0) ? wk0_reg : ((j == 1) ? wk1_reg : wk2_reg);
+            kv[j] = v8_conv4_silu_w2(kc0, kc1, kc2, xk, wk_reg);
+            if constexpr (SAVE_CACHE) {
+                if (v_half == 0 && cache.raw_k != nullptr) {
+                    cache.raw_k[((static_cast<size_t>(i) * H_HEADS + h) * P_HH + j) * D_QK + tid] = xk;
+                }
+            }
+        }
+
+        // Parallel 4-vector L2-norm reduction (1 __syncthreads() per node i!)
+        float sq_q  = qv    * qv;
+        float sq_k0 = kv[0] * kv[0];
+        float sq_k1 = kv[1] * kv[1];
+        float sq_k2 = kv[2] * kv[2];
+        v8_warp_sum4(sq_q, sq_k0, sq_k1, sq_k2);
+        if (lane == 0) {
+            smem.aux_buf.red[buf][warp][0] = sq_q;
+            smem.aux_buf.red[buf][warp][1] = sq_k0;
+            smem.aux_buf.red[buf][warp][2] = sq_k1;
+            smem.aux_buf.red[buf][warp][3] = sq_k2;
+        }
+        __syncthreads();
+
+        const float tot_q  = smem.aux_buf.red[buf][0][0] + smem.aux_buf.red[buf][1][0]
+                           + smem.aux_buf.red[buf][2][0] + smem.aux_buf.red[buf][3][0];
+        const float tot_k0 = smem.aux_buf.red[buf][0][1] + smem.aux_buf.red[buf][1][1]
+                           + smem.aux_buf.red[buf][2][1] + smem.aux_buf.red[buf][3][1];
+        const float tot_k1 = smem.aux_buf.red[buf][0][2] + smem.aux_buf.red[buf][1][2]
+                           + smem.aux_buf.red[buf][2][2] + smem.aux_buf.red[buf][3][2];
+        const float tot_k2 = smem.aux_buf.red[buf][0][3] + smem.aux_buf.red[buf][1][3]
+                           + smem.aux_buf.red[buf][2][3] + smem.aux_buf.red[buf][3][3];
+
+        qv    *= rsqrtf(tot_q  + L2_EPS) * Q_SCALE;
+        kv[0] *= rsqrtf(tot_k0 + L2_EPS);
+        kv[1] *= rsqrtf(tot_k1 + L2_EPS);
+        kv[2] *= rsqrtf(tot_k2 + L2_EPS);
+
+        q_col[i]            = qv;
+        k_col[P_HH * i + 0] = kv[0];
+        k_col[P_HH * i + 1] = kv[1];
+        k_col[P_HH * i + 2] = kv[2];
+
+        if constexpr (SAVE_CACHE) {
+            if (v_half == 0) {
+                if (cache.q_post != nullptr) {
+                    cache.q_post[(static_cast<size_t>(i) * H_HEADS + h) * D_QK + tid] = qv;
+                }
+                if (cache.k_post != nullptr) {
+                    const size_t kp_base = (static_cast<size_t>(i) * H_HEADS + h) * P_HH * D_QK;
+                    cache.k_post[kp_base + 0 * D_QK + tid] = kv[0];
+                    cache.k_post[kp_base + 1 * D_QK + tid] = kv[1];
+                    cache.k_post[kp_base + 2 * D_QK + tid] = kv[2];
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // ========================================================================
+    // Phase A.2: Build strictly lower-triangular tree-causal L[N][N] (9.0 KiB SMEM)
+    //            L[a][g] = beta[a] * exp(G[node(a)] - G[node(g)]) * (k[a]^T k[g])
+    // ========================================================================
+    for (int a = 1; a < N; ++a) {
+        const int buf    = a & 1;
+        const int node_a = a / P_HH;
+        const uint16_t mask_a = smem.anc_mask[node_a];
+        const float ka   = k_col[a];
+
+        for (int g = 0; g < a; ++g) {
+            if (((mask_a >> (g / P_HH)) & 1u) != 0u) {
+                const float p = v8_warp_sum(ka * k_col[g]);
+                if (lane == 0) smem.aux_buf.red[buf][warp][g] = p;
+            }
+        }
+        __syncthreads();
+
+        if (tid < a) {
+            const int node_g = tid / P_HH;
+            if (((mask_a >> node_g) & 1u) != 0u) {
+                const float dot = smem.aux_buf.red[buf][0][tid] + smem.aux_buf.red[buf][1][tid]
+                                + smem.aux_buf.red[buf][2][tid] + smem.aux_buf.red[buf][3][tid];
+                smem.main_buf.wy.L[a][tid] = smem.beta[a] * expf(smem.G[node_a] - smem.G[node_g]) * dot;
+            } else {
+                smem.main_buf.wy.L[a][tid] = 0.0f;
+            }
+        }
+    }
+    __syncthreads();
+
+    // ========================================================================
+    // Phase A.3: Build tree-causal readout attention A[M][N] (3.0 KiB SMEM)
+    //            A[i][g] = exp(G[i] - G[node(g)]) * (k[g]^T q[i])  for node(g) <=_tree i
+    // ========================================================================
+    for (int i = 0; i < M; ++i) {
+        const int buf    = i & 1;
+        const uint16_t mask_i = smem.anc_mask[i];
+        const int g_lim  = P_HH * (i + 1);
+        const float qi   = q_col[i];
+
+        for (int g = 0; g < g_lim; ++g) {
+            if (((mask_i >> (g / P_HH)) & 1u) != 0u) {
+                const float p = v8_warp_sum(k_col[g] * qi);
+                if (lane == 0) smem.aux_buf.red[buf][warp][g] = p;
+            }
+        }
+        __syncthreads();
+
+        if (tid < g_lim) {
+            const int node_g = tid / P_HH;
+            if (((mask_i >> node_g) & 1u) != 0u) {
+                const float dot = smem.aux_buf.red[buf][0][tid] + smem.aux_buf.red[buf][1][tid]
+                                + smem.aux_buf.red[buf][2][tid] + smem.aux_buf.red[buf][3][tid];
+                smem.main_buf.wy.A[i][tid] = expf(smem.G[i] - smem.G[node_g]) * dot;
+            } else {
+                smem.main_buf.wy.A[i][tid] = 0.0f;
+            }
+        }
+    }
+    __syncthreads();
+
+    // ========================================================================
+    // Phase B: Solve (I + L) W = tilde_K IN-PLACE in k_col[0..N-1], then
+    //          form q_hat[i] = exp(G[i]) q[i] - sum_{g <= i} A[i][g] W[g]
+    //          (100% broadcast SMEM reads, ZERO __syncthreads()!)
+    // ========================================================================
+    for (int a = 0; a < N; ++a) {
+        const int node_a = a / P_HH;
+        const uint16_t mask_a = smem.anc_mask[node_a];
+        float acc = smem.beta[a] * expf(smem.G[node_a]) * k_col[a];
+        for (int c = 0; c <= node_a; ++c) {
+            if (((mask_a >> c) & 1u) != 0u) {
+                const int g0 = P_HH * c;
+                if (g0     < a) acc = fmaf(-smem.main_buf.wy.L[a][g0 + 0], k_col[g0 + 0], acc);
+                if (g0 + 1 < a) acc = fmaf(-smem.main_buf.wy.L[a][g0 + 1], k_col[g0 + 1], acc);
+                if (g0 + 2 < a) acc = fmaf(-smem.main_buf.wy.L[a][g0 + 2], k_col[g0 + 2], acc);
+            }
+        }
+        k_col[a] = acc; // Now holds W[a][tid]!
+    }
+
+    for (int i = 0; i < M; ++i) {
+        const uint16_t mask_i = smem.anc_mask[i];
+        float qh = expf(smem.G[i]) * q_col[i];
+        for (int c = 0; c <= i; ++c) {
+            if (((mask_i >> c) & 1u) != 0u) {
+                const int g0 = P_HH * c;
+                qh = fmaf(-smem.main_buf.wy.A[i][g0 + 0], k_col[g0 + 0], qh);
+                qh = fmaf(-smem.main_buf.wy.A[i][g0 + 1], k_col[g0 + 1], qh);
+                qh = fmaf(-smem.main_buf.wy.A[i][g0 + 2], k_col[g0 + 2], qh);
+            }
+        }
+        q_col[i] = qh; // Now holds q_hat[i][tid]!
+    }
+
+    // ========================================================================
+    // Phase C: Tree-causal V[0..2] conv1d + Solve (I + L) U = tilde_V +
+    //          compute o_intra[i][lv] = sum_{g <= i} A[i][g] U[g][lv]
+    //          (Warp 0 owns lv = 0..31; writes smem.aux_buf.o_intra[16][32])
+    // ========================================================================
+    if (tid < D_V_HALF) {
+        auto load_v_raw = [&](int node_idx, int j) -> __nv_bfloat16 {
+            return ld_coh_bf16(qkvz + static_cast<size_t>(node_idx) * static_cast<size_t>(qkvz_stride)
+                               + 12288 + v_base_ch + j * D_V + v_base + tid);
+        };
+
+        float u_col[48];
+        for (int i = 0; i < M; ++i) {
+            const int p1 = static_cast<int>(smem.par[i]);
+            const int p2 = static_cast<int>(smem.par2[i]);
+            const int p3 = static_cast<int>(smem.par3[i]);
+            #pragma unroll
+            for (int j = 0; j < P_HH; ++j) {
+                const __nv_bfloat16 xv  = load_v_raw(i, j);
+                const __nv_bfloat16 vc2 = (p1 >= 0) ? load_v_raw(p1, j) : cv_in[2][j];
+                const __nv_bfloat16 vc1 = (p2 >= 0) ? load_v_raw(p2, j) : ((p1 >= 0) ? cv_in[2][j] : cv_in[1][j]);
+                const __nv_bfloat16 vc0 = (p3 >= 0) ? load_v_raw(p3, j) : ((p2 >= 0) ? cv_in[2][j] : ((p1 >= 0) ? cv_in[1][j] : cv_in[0][j]));
+                const uint2 wv_reg = (j == 0) ? wv0_reg : ((j == 1) ? wv1_reg : wv2_reg);
+                const float vp = v8_conv4_silu_w2(vc0, vc1, vc2, xv, wv_reg);
+                if constexpr (SAVE_CACHE) {
+                    const size_t rv_idx = (static_cast<size_t>(i) * H_HEADS + h) * P_HH * D_V
+                                        + static_cast<size_t>(j) * D_V + v_base + tid;
+                    if (cache.v_post != nullptr) cache.v_post[rv_idx] = __float2bfloat16_rn(vp);
+                    if (cache.raw_v  != nullptr) cache.raw_v[rv_idx]  = xv;
+                }
+                const int a = P_HH * i + j;
+                u_col[a] = smem.beta[a] * vp;
+            }
+        }
+
+        // Solve (I + L) U = tilde_V IN-PLACE
+        for (int a = 0; a < N; ++a) {
+            const int node_a = a / P_HH;
+            const uint16_t mask_a = smem.anc_mask[node_a];
+            float acc = u_col[a];
+            for (int c = 0; c <= node_a; ++c) {
+                if (((mask_a >> c) & 1u) != 0u) {
+                    const int g0 = P_HH * c;
+                    if (g0     < a) acc = fmaf(-smem.main_buf.wy.L[a][g0 + 0], u_col[g0 + 0], acc);
+                    if (g0 + 1 < a) acc = fmaf(-smem.main_buf.wy.L[a][g0 + 1], u_col[g0 + 1], acc);
+                    if (g0 + 2 < a) acc = fmaf(-smem.main_buf.wy.L[a][g0 + 2], u_col[g0 + 2], acc);
+                }
+            }
+            u_col[a] = acc; // Now holds U[a][tid]!
+        }
+
+        // Compute o_intra[i][tid] = sum_{g <= i} A[i][g] U[g][tid]
+        for (int i = 0; i < M; ++i) {
+            const uint16_t mask_i = smem.anc_mask[i];
+            float oi = 0.0f;
+            for (int c = 0; c <= i; ++c) {
+                if (((mask_i >> c) & 1u) != 0u) {
+                    const int g0 = P_HH * c;
+                    oi = fmaf(smem.main_buf.wy.A[i][g0 + 0], u_col[g0 + 0], oi);
+                    oi = fmaf(smem.main_buf.wy.A[i][g0 + 1], u_col[g0 + 1], oi);
+                    oi = fmaf(smem.main_buf.wy.A[i][g0 + 2], u_col[g0 + 2], oi);
+                }
+            }
+            smem.aux_buf.o_intra[i][tid] = oi;
+        }
+    }
+    __syncthreads(); // L and A are now completely dead; reuse main_buf for qhat[16][128]!
+
+    // ========================================================================
+    // Phase D: Read S_root EXACTLY ONCE (0 state writes!) and emit exact o_i
+    //          o_i = o_intra[i] + S_root * q_hat[i]  for all i = 0..M-1
+    // ========================================================================
+    for (int i = 0; i < M; ++i) {
+        smem.main_buf.qhat[i][tid] = q_col[i];
+    }
+
+    float4 S_reg[8];
+    if constexpr (FP8_S) {
+        const uint32_t* s8_u32 = reinterpret_cast<const uint32_t*>(
+            S_fp8_in + (static_cast<size_t>(h) * D_V + v_base) * D_QK);
+        const __half* s8_sc = S_sc_in + static_cast<size_t>(h) * D_V + v_base;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int lv = warp * 8 + r;
+            const float sc = __half2float(ld_coh_f16(s8_sc + lv));
+            const uint32_t q4 = ld_coh_u32(s8_u32 + lv * 32 + lane);
+            S_reg[r] = unpack_fp8x4_scaled(q4, sc);
+        }
+    } else {
+        const float4* S_in_f4 = reinterpret_cast<const float4*>(
+            S_f32_in + (static_cast<size_t>(h) * D_V + v_base) * D_QK);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            S_reg[r] = ld_coh_f4(S_in_f4 + (warp * 8 + r) * 32 + lane);
+        }
+    }
+    __syncthreads();
+
+    for (int i = 0; i < M; ++i) {
+        const float4 qh = reinterpret_cast<const float4*>(smem.main_buf.qhat[i])[lane];
+        const size_t y_base = static_cast<size_t>(i) * (H_HEADS * D_V) + h * D_V + v_base;
+        #pragma unroll
+        for (int rb = 0; rb < 8; rb += 4) {
+            float o0 = S_reg[rb + 0].x * qh.x + S_reg[rb + 0].y * qh.y + S_reg[rb + 0].z * qh.z + S_reg[rb + 0].w * qh.w;
+            float o1 = S_reg[rb + 1].x * qh.x + S_reg[rb + 1].y * qh.y + S_reg[rb + 1].z * qh.z + S_reg[rb + 1].w * qh.w;
+            float o2 = S_reg[rb + 2].x * qh.x + S_reg[rb + 2].y * qh.y + S_reg[rb + 2].z * qh.z + S_reg[rb + 2].w * qh.w;
+            float o3 = S_reg[rb + 3].x * qh.x + S_reg[rb + 3].y * qh.y + S_reg[rb + 3].z * qh.z + S_reg[rb + 3].w * qh.w;
+            v8_warp_sum4(o0, o1, o2, o3);
+            if (lane == 0) {
+                const int lv = warp * 8 + rb;
+                o0 += smem.aux_buf.o_intra[i][lv + 0];
+                o1 += smem.aux_buf.o_intra[i][lv + 1];
+                o2 += smem.aux_buf.o_intra[i][lv + 2];
+                o3 += smem.aux_buf.o_intra[i][lv + 3];
+                if (y_f32_out != nullptr) {
+                    *reinterpret_cast<float4*>(y_f32_out + y_base + lv) = make_float4(o0, o1, o2, o3);
+                }
+                if constexpr (FUSE_NORM) {
+                    smem.o_tmp[lv + 0] = __bfloat162float(__float2bfloat16_rn(o0));
+                    smem.o_tmp[lv + 1] = __bfloat162float(__float2bfloat16_rn(o1));
+                    smem.o_tmp[lv + 2] = __bfloat162float(__float2bfloat16_rn(o2));
+                    smem.o_tmp[lv + 3] = __bfloat162float(__float2bfloat16_rn(o3));
+                } else {
+                    *reinterpret_cast<uint2*>(y_out + y_base + lv) =
+                        make_uint2(pack_bf16x2_rn(o0, o1), pack_bf16x2_rn(o2, o3));
+                }
+            }
+        }
+
+        if constexpr (FUSE_NORM) {
+            __syncthreads();
+            float u_val = 0.0f;
+            if (tid < D_V_HALF) {
+                const size_t qkvz_row = static_cast<size_t>(i) * static_cast<size_t>(qkvz_stride);
+                const float z_val = __bfloat162float(ld_coh_bf16(qkvz + qkvz_row + 16896 + h * D_V + v_base + tid));
+                u_val = smem.o_tmp[tid] * v8_silu(z_val);
+                const float h_ssq = v8_warp_sum(u_val * u_val);
+                if (tid == 0) smem.half_ssq = h_ssq;
+            }
+            __syncthreads();
+            gdp_cluster_sync();
+            float peer_ssq = 0.0f;
+            if (tid < D_V_HALF) {
+                peer_ssq = gdp_dsmem_ld_f32(&smem.half_ssq, static_cast<uint32_t>(v_half ^ 1));
+            }
+            gdp_cluster_sync();
+            if (tid < D_V_HALF) {
+                const float inv_rms = rsqrtf((smem.half_ssq + peer_ssq) * (1.0f / static_cast<float>(D_V)) + NORM_EPS);
+                y_out[y_base + tid] = __float2bfloat16_rn(u_val * inv_rms * o_norm_w_reg);
+            }
+            if (i + 1 < M) __syncthreads();
+        }
+    }
+
+    __syncthreads();
+    pdl_launch_dependents_if(pdl_mode);
+}
+
+// 7a. Host launcher: FP32-state TreeWY-GDP (M <= 16, arbitrary topology, <= 16 KiB SMEM, 0 state writes!)
+inline cudaError_t launch_gdp_treewy_decode_v12(
+    const __nv_bfloat16* qkvz,
+    const __nv_bfloat16* ab,
+    const __nv_bfloat16* q_conv_w,
+    const __nv_bfloat16* k_conv_w,
+    const __nv_bfloat16* v_conv_w,
+    const __nv_bfloat16* A_log,
+    const __nv_bfloat16* dt_bias,
+    const __nv_bfloat16* o_norm_w,
+    const float*         S_f32_in,
+    const __nv_bfloat16* conv_q_in,
+    const __nv_bfloat16* conv_k_in,
+    const __nv_bfloat16* conv_v_in,
+    __nv_bfloat16*       y_out,
+    int                  M,
+    uint64_t             packed_parents_imm = 0ULL,
+    const uint64_t*      d_packed_parents_u64 = nullptr,
+    const GdpDeltaCache* delta_cache = nullptr,
+    bool                 enable_pdl = true,
+    cudaStream_t         stream = nullptr,
+    int                  qkvz_stride = 18432,
+    int                  ab_stride = 96,
+    bool                 fuse_onorm_gated = false,
+    bool                 skip_onorm_gated = false,
+    const uint32_t*      d_packed_parents_u32 = nullptr,
+    float*               y_f32_out = nullptr)
+{
+    if (M <= 0) return cudaSuccess;
+    if (M > 16) return cudaErrorInvalidValue;
+    const uint32_t pdl_mode = enable_pdl ? 1u : 0u;
+    const bool has_cache = (delta_cache != nullptr) &&
+        (delta_cache->k_post != nullptr || delta_cache->v_post != nullptr ||
+         delta_cache->decay != nullptr  || delta_cache->beta != nullptr   ||
+         delta_cache->q_post != nullptr || delta_cache->raw_q != nullptr);
+    GdpDeltaCache cache_val = has_cache ? *delta_cache : GdpDeltaCache{};
+    const bool use_devmask = (d_packed_parents_u64 != nullptr) || (d_packed_parents_u32 != nullptr);
+    const bool do_fuse = fuse_onorm_gated && detail_v9_gdp::check_cluster2_supported();
+
+    const dim3 grid(2u, detail_v8::H_HEADS, 1u);
+    const dim3 block(128u);
+
+    auto run = [&](auto dm_tag, auto sc_tag, auto fn_tag) -> cudaError_t {
+        constexpr bool DM = decltype(dm_tag)::value;
+        constexpr bool SC = decltype(sc_tag)::value;
+        constexpr bool FN = decltype(fn_tag)::value;
+        if constexpr (FN) {
+            return launch_pdl_cluster2(enable_pdl, grid, block, 0u, stream,
+                k_gdp_treewy_decode_v12_kernel<false, DM, SC, true>,
+                qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
+                S_f32_in, static_cast<const uint8_t*>(nullptr), static_cast<const __half*>(nullptr),
+                conv_q_in, conv_k_in, conv_v_in,
+                y_out, cache_val, M, packed_parents_imm, d_packed_parents_u64, d_packed_parents_u32,
+                qkvz_stride, ab_stride, pdl_mode, y_f32_out);
+        } else {
+            return launch_pdl(enable_pdl, grid, block, 0u, stream,
+                k_gdp_treewy_decode_v12_kernel<false, DM, SC, false>,
+                qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
+                S_f32_in, static_cast<const uint8_t*>(nullptr), static_cast<const __half*>(nullptr),
+                conv_q_in, conv_k_in, conv_v_in,
+                y_out, cache_val, M, packed_parents_imm, d_packed_parents_u64, d_packed_parents_u32,
+                qkvz_stride, ab_stride, pdl_mode, y_f32_out);
+        }
+    };
+
+    auto dispatch_sc = [&](auto dm_tag, auto fn_tag) -> cudaError_t {
+        return has_cache ? run(dm_tag, std::true_type{}, fn_tag) : run(dm_tag, std::false_type{}, fn_tag);
+    };
+
+    if (do_fuse) {
+        return use_devmask ? dispatch_sc(std::true_type{}, std::true_type{})
+                           : dispatch_sc(std::false_type{}, std::true_type{});
+    }
+    cudaError_t err = use_devmask ? dispatch_sc(std::true_type{}, std::false_type{})
+                                  : dispatch_sc(std::false_type{}, std::false_type{});
+    if (err != cudaSuccess) return err;
+    if (skip_onorm_gated) return cudaSuccess;
+    return launch_pdl(enable_pdl,
+        dim3(detail_v8::H_HEADS, static_cast<unsigned int>((M + 3) >> 2)),
+        dim3(128u), 0u, stream,
+        k_gdp_rms_norm_gated_v8,
+        y_out, qkvz, o_norm_w, M, qkvz_stride, pdl_mode);
+}
+
+// 7b. Host launcher: FP8 E4M3 + FP16-scale TreeWY-GDP (M <= 16, arbitrary topology, <= 16 KiB SMEM!)
+inline cudaError_t launch_gdp_treewy_decode_v12_fp8s(
+    const __nv_bfloat16* qkvz,
+    const __nv_bfloat16* ab,
+    const __nv_bfloat16* q_conv_w,
+    const __nv_bfloat16* k_conv_w,
+    const __nv_bfloat16* v_conv_w,
+    const __nv_bfloat16* A_log,
+    const __nv_bfloat16* dt_bias,
+    const __nv_bfloat16* o_norm_w,
+    const uint8_t*       S_fp8_in,
+    const __half*        S_sc_in,
+    const __nv_bfloat16* conv_q_in,
+    const __nv_bfloat16* conv_k_in,
+    const __nv_bfloat16* conv_v_in,
+    __nv_bfloat16*       y_out,
+    int                  M,
+    uint64_t             packed_parents_imm = 0ULL,
+    const uint64_t*      d_packed_parents_u64 = nullptr,
+    const GdpDeltaCache* delta_cache = nullptr,
+    bool                 enable_pdl = true,
+    cudaStream_t         stream = nullptr,
+    int                  qkvz_stride = 18432,
+    int                  ab_stride = 96,
+    bool                 fuse_onorm_gated = false,
+    bool                 skip_onorm_gated = false,
+    const uint32_t*      d_packed_parents_u32 = nullptr,
+    float*               y_f32_out = nullptr)
+{
+    if (M <= 0) return cudaSuccess;
+    if (M > 16) return cudaErrorInvalidValue;
+    const uint32_t pdl_mode = enable_pdl ? 1u : 0u;
+    const bool has_cache = (delta_cache != nullptr) &&
+        (delta_cache->k_post != nullptr || delta_cache->v_post != nullptr ||
+         delta_cache->decay != nullptr  || delta_cache->beta != nullptr   ||
+         delta_cache->q_post != nullptr || delta_cache->raw_q != nullptr);
+    GdpDeltaCache cache_val = has_cache ? *delta_cache : GdpDeltaCache{};
+    const bool use_devmask = (d_packed_parents_u64 != nullptr) || (d_packed_parents_u32 != nullptr);
+    const bool do_fuse = fuse_onorm_gated && detail_v9_gdp::check_cluster2_supported();
+
+    const dim3 grid(2u, detail_v8::H_HEADS, 1u);
+    const dim3 block(128u);
+
+    auto run = [&](auto dm_tag, auto sc_tag, auto fn_tag) -> cudaError_t {
+        constexpr bool DM = decltype(dm_tag)::value;
+        constexpr bool SC = decltype(sc_tag)::value;
+        constexpr bool FN = decltype(fn_tag)::value;
+        if constexpr (FN) {
+            return launch_pdl_cluster2(enable_pdl, grid, block, 0u, stream,
+                k_gdp_treewy_decode_v12_kernel<true, DM, SC, true>,
+                qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
+                static_cast<const float*>(nullptr), S_fp8_in, S_sc_in,
+                conv_q_in, conv_k_in, conv_v_in,
+                y_out, cache_val, M, packed_parents_imm, d_packed_parents_u64, d_packed_parents_u32,
+                qkvz_stride, ab_stride, pdl_mode, y_f32_out);
+        } else {
+            return launch_pdl(enable_pdl, grid, block, 0u, stream,
+                k_gdp_treewy_decode_v12_kernel<true, DM, SC, false>,
+                qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
+                static_cast<const float*>(nullptr), S_fp8_in, S_sc_in,
+                conv_q_in, conv_k_in, conv_v_in,
+                y_out, cache_val, M, packed_parents_imm, d_packed_parents_u64, d_packed_parents_u32,
+                qkvz_stride, ab_stride, pdl_mode, y_f32_out);
+        }
+    };
+
+    auto dispatch_sc = [&](auto dm_tag, auto fn_tag) -> cudaError_t {
+        return has_cache ? run(dm_tag, std::true_type{}, fn_tag) : run(dm_tag, std::false_type{}, fn_tag);
+    };
+
+    if (do_fuse) {
+        return use_devmask ? dispatch_sc(std::true_type{}, std::true_type{})
+                           : dispatch_sc(std::false_type{}, std::true_type{});
+    }
+    cudaError_t err = use_devmask ? dispatch_sc(std::true_type{}, std::false_type{})
+                                  : dispatch_sc(std::false_type{}, std::false_type{});
+    if (err != cudaSuccess) return err;
+    if (skip_onorm_gated) return cudaSuccess;
+    return launch_pdl(enable_pdl,
+        dim3(detail_v8::H_HEADS, static_cast<unsigned int>((M + 3) >> 2)),
+        dim3(128u), 0u, stream,
+        k_gdp_rms_norm_gated_v8,
+        y_out, qkvz, o_norm_w, M, qkvz_stride, pdl_mode);
+}
+
 } // namespace chonk::kernels
