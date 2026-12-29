@@ -42,7 +42,6 @@ static std::atomic<bool> g_stop_requested{false};
 using chonk::env_bool;
 using chonk::env_int;
 using chonk::env_float;
-using chonk::env_is_set;
 
 // Cap a decode round to both max_tokens and the remaining Think-Guard budget so a
 // multi-token/speculative round can never cross the hard thinking budget. If it

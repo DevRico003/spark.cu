@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "../src/http_server.hpp"
 #include "../src/json_min.hpp"
 
@@ -73,7 +74,7 @@ int main(int argc, char** argv) {
     }
 
     const std::string tekken_path =
-        (argc > 1) ? std::string(argv[1]) : std::string("../meta/tekken.json");
+        (argc > 1) ? std::string(argv[1]) : (std::getenv("TEKKEN_JSON") ? std::string(std::getenv("TEKKEN_JSON")) : std::string("../meta/tekken.json"));
 
     TekkenTokenizer tok;
     std::string err;

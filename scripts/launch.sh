@@ -216,7 +216,7 @@ case "$MODE" in
   lossless)
     FLAGS=(--preset hyper --mtp 3 --batch-mtp "$LEGACY_BMTP" --fast-lm-head --prompt-lookup) ;;
   *)
-    echo "Unknown profile: $MODE (use v11-crown|v11-lossless|v11-turbo|v10-crown|v10-lossless|v10-turbo|v10-exact|v9-lossless|v9-lossless-turbo|v7-lossless|v7-turbo)" >&2
+    echo "Unknown profile: $MODE (use v11-crown|v11-lossless|v11-turbo|v10-crown|v10-lossless|v10-turbo|v10-turbo-adaptive|v10-exact|v9-lossless|v9-lossless-turbo|v7-lossless|v7-turbo)" >&2
     exit 1 ;;
 esac
 
