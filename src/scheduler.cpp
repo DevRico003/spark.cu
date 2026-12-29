@@ -162,6 +162,7 @@ void ContinuousBatchScheduler::stop() {
         }
         st->cv.notify_all();
     }
+    fail_prompt_logprobs_queue("scheduler stopped");
 }
 
 void ContinuousBatchScheduler::wake_loop() {
@@ -492,6 +493,21 @@ void ContinuousBatchScheduler::cancel_prefilling_slot(
         total_cancelled_.fetch_add(1, std::memory_order_relaxed);
     } else {
         total_completed_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void ContinuousBatchScheduler::fail_prompt_logprobs_queue(const std::string& reason) {
+    std::deque<std::shared_ptr<PromptLogprobsTask>> leftover;
+    {
+        std::lock_guard<std::mutex> lk(queue_mutex_);
+        leftover.swap(prompt_lp_queue_);
+    }
+    for (auto& t : leftover) {
+        std::lock_guard<std::mutex> tlk(t->mu);
+        t->result.ok = false;
+        t->result.error = reason;
+        t->done = true;
+        t->cv.notify_all();
     }
 }
 
@@ -1245,20 +1261,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
                 }
                 prefilling.clear();
                 prefilling_slots_count_.store(0, std::memory_order_relaxed);
-                {
-                    std::deque<std::shared_ptr<PromptLogprobsTask>> leftover;
-                    {
-                        std::lock_guard<std::mutex> lk(queue_mutex_);
-                        leftover.swap(prompt_lp_queue_);
-                    }
-                    for (auto& t : leftover) {
-                        std::lock_guard<std::mutex> tlk(t->mu);
-                        t->result.ok = false;
-                        t->result.error = "server shutting down";
-                        t->done = true;
-                        t->cv.notify_all();
-                    }
-                }
+                fail_prompt_logprobs_queue("server shutting down");
                 break;
             }
             if (!prefilling.empty()) {
@@ -1285,6 +1288,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
             }
             active.clear();
             active_slots_count_.store(0, std::memory_order_relaxed);
+            fail_prompt_logprobs_queue("server shutting down");
             break;
         }
 
