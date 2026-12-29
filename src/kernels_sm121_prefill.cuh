@@ -5506,6 +5506,24 @@ inline int spark_v11_pf_idx_dosa_skip_enabled() {
     return v;
 }
 
+inline int spark_v12_pf_idx_dosa_min_seq() {
+    static const int v = []() {
+        const char* e = std::getenv("SPARK_V12_PF_IDX_DOSA_MIN_SEQ");
+        if (!e) return 16384;
+        int val = std::atoi(e);
+        return (val < 4608) ? 4608 : val;
+    }();
+    return v;
+}
+
+inline int spark_v12_pf_dosa_tc_scan_enabled() {
+    static const int v = []() {
+        const char* e = std::getenv("SPARK_V12_PF_DOSA_TC_SCAN");
+        return e ? std::atoi(e) : 0;
+    }();
+    return v;
+}
+
 struct DosaSkipScratchV11 {
     std::mutex mu;
     uint32_t*  d_tau_u8     = nullptr;
@@ -5710,7 +5728,7 @@ inline void launch_dosa_update_page_ball_bounds_v12(
         k_cache_fp8, k_cache_scale, page_ball, pos_start, T, page_table);
 }
 
-template <int QTILE = 128>
+template <int QTILE = 128, bool TC_BALL_SCAN = false>
 __global__ void __launch_bounds__(512, 1) dsa_indexer_score_tc_prefill_v11_qt128_u8_kernel(
     const uint8_t* __restrict__ q_fp8,               // [T, 4, 128]
     const float*   __restrict__ w_tilde,             // [T, 4]
@@ -5768,6 +5786,8 @@ __global__ void __launch_bounds__(512, 1) dsa_indexer_score_tc_prefill_v11_qt128
     __shared__ uint16_t s_surv_wmask[64];          //    128 B
     __shared__ uint8_t  s_surv_kg[64];             //     64 B
     __shared__ uint8_t  s_page_valid[16];          //     16 B
+    __shared__ float    s_cnorm_ru[16];            //     64 B (exact directed-rounding ||c_p||_2 for TC Ball)
+    __shared__ uint32_t s_batch_ball_mask;         //      4 B (CTA union of Ball-surviving pages)
     __shared__ int      s_n_surv;                  //      4 B
 
     const int h     = g & 3;
@@ -5864,6 +5884,256 @@ __global__ void __launch_bounds__(512, 1) dsa_indexer_score_tc_prefill_v11_qt128
 
         for (int batch_base = 0; batch_base < n_kg; batch_base += 16) {
             const int batch_n = min(16, n_kg - batch_base);
+            if constexpr (TC_BALL_SCAN) {
+                if (has_ball) {
+                    if (tid == 0) s_batch_ball_mask = 0u;
+                    if (p_loc < batch_n) {
+                        const int log_p = log_p_of(batch_base + p_loc);
+                        const int phys_p = (page_table == nullptr) ? log_p : __ldg(page_table + log_p);
+                        const bool ok = (phys_p >= 0) && ((log_p << 6) < max_s);
+                        if (u4_i == 0) s_page_valid[p_loc] = ok ? 1u : 0u;
+                        uint4 bv = make_uint4(0u, 0u, 0u, 0u);
+                        if (u4_i < 9) {
+                            bv = ok
+                                ? ld_nc_u4(reinterpret_cast<const uint4*>(&dosa_page_ball[phys_p]) + u4_i)
+                                : make_uint4(0u, 0u, 0u, 0u);
+                            reinterpret_cast<uint4*>(&sBall[p_loc])[u4_i] = bv;
+                        }
+                        float c2 = 0.0f;
+                        if (ok && u4_i < 8) {
+                            auto acc_u32_ru = [&](uint32_t w) {
+                                const float2 f0 = unpack_fp8x2(static_cast<uint16_t>(w & 0xFFFFu));
+                                const float2 f1 = unpack_fp8x2(static_cast<uint16_t>(w >> 16));
+                                c2 = __fadd_ru(c2, __fmul_ru(f0.x, f0.x));
+                                c2 = __fadd_ru(c2, __fmul_ru(f0.y, f0.y));
+                                c2 = __fadd_ru(c2, __fmul_ru(f1.x, f1.x));
+                                c2 = __fadd_ru(c2, __fmul_ru(f1.y, f1.y));
+                            };
+                            acc_u32_ru(bv.x); acc_u32_ru(bv.y); acc_u32_ru(bv.z); acc_u32_ru(bv.w);
+                        }
+                        c2 = __fadd_ru(c2, __shfl_xor_sync(0xFFFFFFFFu, c2, 1));
+                        c2 = __fadd_ru(c2, __shfl_xor_sync(0xFFFFFFFFu, c2, 2));
+                        c2 = __fadd_ru(c2, __shfl_xor_sync(0xFFFFFFFFu, c2, 4));
+                        __syncwarp();
+                        if (u4_i == 0) {
+                            s_cnorm_ru[p_loc] = ok ? __fmul_ru(__fsqrt_ru(c2), sBall[p_loc].c_scale_f32) : 0.0f;
+                        }
+                    }
+                    __syncthreads();
+
+                    // Stage 1: Native FP8 m16n8k32 Tensor Core Ball Pre-Scan (2 N8-tiles x 4 k32 = 16 MMAs for ALL 16 pages!)
+                    float bA0_s[4] = {0.f, 0.f, 0.f, 0.f}, bA1_s[4] = {0.f, 0.f, 0.f, 0.f};
+                    float bB0_s[4] = {0.f, 0.f, 0.f, 0.f}, bB1_s[4] = {0.f, 0.f, 0.f, 0.f};
+                    float epA0_s[4] = {0.f, 0.f, 0.f, 0.f}, epA1_s[4] = {0.f, 0.f, 0.f, 0.f};
+                    float epB0_s[4] = {0.f, 0.f, 0.f, 0.f}, epB1_s[4] = {0.f, 0.f, 0.f, 0.f};
+                    uint32_t warp_ball_surv_mask = 0u;
+#pragma unroll
+                    for (int pb_i = 0; pb_i < 2; ++pb_i) {
+                        const int pb = pb_i * 8;
+                        if (pb >= batch_n) break;
+                        float dA0 = 0.f, dA1 = 0.f, dA2 = 0.f, dA3 = 0.f;
+                        float dB0 = 0.f, dB1 = 0.f, dB2 = 0.f, dB3 = 0.f;
+                        const int pg = pb + g;
+                        const bool pg_ok = (pg < batch_n) && (s_page_valid[pg] != 0u);
+#pragma unroll
+                        for (int ki = 0; ki < 4; ++ki) {
+                            const int k0 = ki * 32;
+                            const uint32_t b0 = pg_ok ? *reinterpret_cast<const uint32_t*>(&sBall[pg].c_fp8[k0 + 4 * t]) : 0u;
+                            const uint32_t b1 = pg_ok ? *reinterpret_cast<const uint32_t*>(&sBall[pg].c_fp8[k0 + 16 + 4 * t]) : 0u;
+                            sm121_mma_m16n8k32_e4m3_e4m3(dA0, dA1, dA2, dA3, qA0[ki], qA1[ki], qA2[ki], qA3[ki], b0, b1, dA0, dA1, dA2, dA3);
+                            sm121_mma_m16n8k32_e4m3_e4m3(dB0, dB1, dB2, dB3, qB0[ki], qB1[ki], qB2[ki], qB3[ki], b0, b1, dB0, dB1, dB2, dB3);
+                        }
+                        auto eval_ball_col = [&](int p_idx, float mA0, float mA1, float mB0, float mB1,
+                                                 float& o_bA0, float& o_bA1, float& o_bB0, float& o_bB1,
+                                                 float& o_eA0, float& o_eA1, float& o_eB0, float& o_eB1) -> bool {
+                            const bool p_ok = (p_idx < batch_n) && (s_page_valid[p_idx] != 0u);
+                            float bA0 = 0.f, bA1 = 0.f, bB0 = 0.f, bB1 = 0.f;
+                            float epA0 = 0.f, epA1 = 0.f, epB0 = 0.f, epB1 = 0.f;
+                            if (p_ok) {
+                                const float cs = sBall[p_idx].c_scale_f32;
+                                const float rp = __half2float(sBall[p_idx].r_ru);
+                                const float cn = s_cnorm_ru[p_idx];
+                                // Strict IEEE-754 directed-rounding (+inf) FP8 TC accumulation error bound:
+                                // 32 * 2^-13 = 0.00390625 < 4.0e-3f strictly bounds worst-case 13-bit FP8 MMA truncation!
+                                const float r_eff = __fadd_ru(rp, __fmul_ru(4.0e-3f, cn));
+                                const float mrgA0 = __fmul_ru(qnA0, r_eff), mrgA1 = __fmul_ru(qnA1, r_eff);
+                                const float mrgB0 = __fmul_ru(qnB0, r_eff), mrgB1 = __fmul_ru(qnB1, r_eff);
+                                const float dotA0 = negA0 ? __fmul_rd(mA0, cs) : __fmul_ru(mA0, cs);
+                                const float dotA1 = negA1 ? __fmul_rd(mA1, cs) : __fmul_ru(mA1, cs);
+                                const float dotB0 = negB0 ? __fmul_rd(mB0, cs) : __fmul_ru(mB0, cs);
+                                const float dotB1 = negB1 ? __fmul_rd(mB1, cs) : __fmul_ru(mB1, cs);
+                                bA0  = negA0 ? __fsub_rd(dotA0, mrgA0) : __fadd_ru(dotA0, mrgA0);
+                                bA1  = negA1 ? __fsub_rd(dotA1, mrgA1) : __fadd_ru(dotA1, mrgA1);
+                                bB0  = negB0 ? __fsub_rd(dotB0, mrgB0) : __fadd_ru(dotB0, mrgB0);
+                                bB1  = negB1 ? __fsub_rd(dotB1, mrgB1) : __fadd_ru(dotB1, mrgB1);
+                                epA0 = fabsf(dotA0) + mrgA0;
+                                epA1 = fabsf(dotA1) + mrgA1;
+                                epB0 = fabsf(dotB0) + mrgB0;
+                                epB1 = fabsf(dotB1) + mrgB1;
+                            }
+                            o_bA0 = bA0; o_bA1 = bA1; o_bB0 = bB0; o_bB1 = bB1;
+                            o_eA0 = epA0; o_eA1 = epA1; o_eB0 = epB0; o_eB1 = epB1;
+                            float vA0 = p_ok ? (wA0 * fmaxf(0.0f, bA0)) : 0.0f;
+                            float eA0 = p_ok ? (fabsf(wA0) * (fabsf(bA0) + epA0 + 1.0f)) : 0.0f;
+                            float vA1 = p_ok ? (wA1 * fmaxf(0.0f, bA1)) : 0.0f;
+                            float eA1 = p_ok ? (fabsf(wA1) * (fabsf(bA1) + epA1 + 1.0f)) : 0.0f;
+                            float vB0 = p_ok ? (wB0 * fmaxf(0.0f, bB0)) : 0.0f;
+                            float eB0 = p_ok ? (fabsf(wB0) * (fabsf(bB0) + epB0 + 1.0f)) : 0.0f;
+                            float vB1 = p_ok ? (wB1 * fmaxf(0.0f, bB1)) : 0.0f;
+                            float eB1 = p_ok ? (fabsf(wB1) * (fabsf(bB1) + epB1 + 1.0f)) : 0.0f;
+                            vA0 += __shfl_xor_sync(0xFFFFFFFFu, vA0, 4); vA0 += __shfl_xor_sync(0xFFFFFFFFu, vA0, 8);
+                            eA0 += __shfl_xor_sync(0xFFFFFFFFu, eA0, 4); eA0 += __shfl_xor_sync(0xFFFFFFFFu, eA0, 8);
+                            vA1 += __shfl_xor_sync(0xFFFFFFFFu, vA1, 4); vA1 += __shfl_xor_sync(0xFFFFFFFFu, vA1, 8);
+                            eA1 += __shfl_xor_sync(0xFFFFFFFFu, eA1, 4); eA1 += __shfl_xor_sync(0xFFFFFFFFu, eA1, 8);
+                            vB0 += __shfl_xor_sync(0xFFFFFFFFu, vB0, 4); vB0 += __shfl_xor_sync(0xFFFFFFFFu, vB0, 8);
+                            eB0 += __shfl_xor_sync(0xFFFFFFFFu, eB0, 4); eB0 += __shfl_xor_sync(0xFFFFFFFFu, eB0, 8);
+                            vB1 += __shfl_xor_sync(0xFFFFFFFFu, vB1, 4); vB1 += __shfl_xor_sync(0xFFFFFFFFu, vB1, 8);
+                            eB1 += __shfl_xor_sync(0xFFFFFFFFu, eB1, 4); eB1 += __shfl_xor_sync(0xFFFFFFFFu, eB1, 8);
+                            if (!p_ok || h != 0) return false;
+                            const int s0 = log_p_of(batch_base + p_idx) << 6;
+                            auto check_q = [&](int gt, float ub, float eps, uint32_t tau) -> bool {
+                                if (gt >= T || s0 > pos_start + gt) return false;
+                                const float ub_safe = ub + eps * 1e-4f + 1e-3f;
+                                if (!isfinite(ub_safe)) return true;
+                                return dsa_score_to_u8_v107(ub_safe) >= tau;
+                            };
+                            return check_q(gtA0, vA0, eA0, tauA0) ||
+                                   check_q(gtA1, vA1, eA1, tauA1) ||
+                                   check_q(gtB0, vB0, eB0, tauB0) ||
+                                   check_q(gtB1, vB1, eB1, tauB1);
+                        };
+                        const bool surv0 = eval_ball_col(
+                            pb + 2 * t, dA0, dA2, dB0, dB2,
+                            bA0_s[pb_i * 2], bA1_s[pb_i * 2], bB0_s[pb_i * 2], bB1_s[pb_i * 2],
+                            epA0_s[pb_i * 2], epA1_s[pb_i * 2], epB0_s[pb_i * 2], epB1_s[pb_i * 2]);
+                        const bool surv1 = eval_ball_col(
+                            pb + 2 * t + 1, dA1, dA3, dB1, dB3,
+                            bA0_s[pb_i * 2 + 1], bA1_s[pb_i * 2 + 1], bB0_s[pb_i * 2 + 1], bB1_s[pb_i * 2 + 1],
+                            epA0_s[pb_i * 2 + 1], epA1_s[pb_i * 2 + 1], epB0_s[pb_i * 2 + 1], epB1_s[pb_i * 2 + 1]);
+                        uint32_t m0 = __ballot_sync(0xFFFFFFFFu, surv0);
+                        uint32_t m1 = __ballot_sync(0xFFFFFFFFu, surv1);
+                        m0 = (m0 | (m0 >> 16)) & 0xFu;
+                        m1 = (m1 | (m1 >> 16)) & 0xFu;
+#pragma unroll
+                        for (int ti = 0; ti < 4; ++ti) {
+                            if ((m0 >> ti) & 1u) warp_ball_surv_mask |= (1u << (pb + 2 * ti));
+                            if ((m1 >> ti) & 1u) warp_ball_surv_mask |= (1u << (pb + 2 * ti + 1));
+                        }
+                    }
+
+                    if (!has_box) {
+                        if (lane < batch_n && ((warp_ball_surv_mask >> lane) & 1u)) {
+                            atomicOr(&s_dosa_wmask_raw[batch_base + lane], 1u << warp_id);
+                        }
+                        __syncthreads();
+                        continue;
+                    }
+
+                    // Stage 2: Selective Box∩Ball refinement ONLY on pages surviving Ball!
+                    if (lane == 0 && warp_ball_surv_mask != 0u) {
+                        atomicOr(&s_batch_ball_mask, warp_ball_surv_mask);
+                    }
+                    __syncthreads();
+                    const uint32_t cta_ball_mask = s_batch_ball_mask;
+                    if (cta_ball_mask == 0u) {
+                        __syncthreads();
+                        continue;
+                    }
+                    if (p_loc < batch_n && ((cta_ball_mask >> p_loc) & 1u)) {
+                        const int log_p = log_p_of(batch_base + p_loc);
+                        const int phys_p = (page_table == nullptr) ? log_p : __ldg(page_table + log_p);
+                        const bool ok = (phys_p >= 0) && ((log_p << 6) < max_s);
+                        reinterpret_cast<uint4*>(sMM[p_loc])[u4_i] = ok
+                            ? ld_nc_u4(reinterpret_cast<const uint4*>(dosa_page_minmax + static_cast<size_t>(phys_p) * 128) + u4_i)
+                            : make_uint4(0u, 0u, 0u, 0u);
+                    }
+                    __syncthreads();
+
+                    auto pick4 = [](const float (&arr)[4], int idx) -> float {
+                        return (idx == 0) ? arr[0] : ((idx == 1) ? arr[1] : ((idx == 2) ? arr[2] : arr[3]));
+                    };
+                    uint32_t rem = warp_ball_surv_mask;
+                    while (rem != 0u) {
+                        const int p_idx = __ffs(static_cast<int>(rem)) - 1;
+                        rem &= rem - 1u;
+                        float ddA0 = 0.f, ddA1 = 0.f, ddB0 = 0.f, ddB1 = 0.f;
+#pragma unroll
+                        for (int ki = 0; ki < 4; ++ki) {
+                            const int k0 = ki * 32;
+                            const uint4 mml = *reinterpret_cast<const uint4*>(&sMM[p_idx][k0 + 4 * t]);
+                            const float2 ml0 = __half22float2(*reinterpret_cast<const __half2*>(&mml.x));
+                            const float2 ml1 = __half22float2(*reinterpret_cast<const __half2*>(&mml.y));
+                            const float2 ml2 = __half22float2(*reinterpret_cast<const __half2*>(&mml.z));
+                            const float2 ml3 = __half22float2(*reinterpret_cast<const __half2*>(&mml.w));
+                            ddA0 += dosa_dot4_preunpacked(unpack_fp8x2(static_cast<uint16_t>(qA0[ki] & 0xFFFFu)), unpack_fp8x2(static_cast<uint16_t>(qA0[ki] >> 16)), ml0, ml1, ml2, ml3, negA0);
+                            ddA1 += dosa_dot4_preunpacked(unpack_fp8x2(static_cast<uint16_t>(qA1[ki] & 0xFFFFu)), unpack_fp8x2(static_cast<uint16_t>(qA1[ki] >> 16)), ml0, ml1, ml2, ml3, negA1);
+                            ddB0 += dosa_dot4_preunpacked(unpack_fp8x2(static_cast<uint16_t>(qB0[ki] & 0xFFFFu)), unpack_fp8x2(static_cast<uint16_t>(qB0[ki] >> 16)), ml0, ml1, ml2, ml3, negB0);
+                            ddB1 += dosa_dot4_preunpacked(unpack_fp8x2(static_cast<uint16_t>(qB1[ki] & 0xFFFFu)), unpack_fp8x2(static_cast<uint16_t>(qB1[ki] >> 16)), ml0, ml1, ml2, ml3, negB1);
+                            const uint4 mmh = *reinterpret_cast<const uint4*>(&sMM[p_idx][k0 + 16 + 4 * t]);
+                            const float2 mh0 = __half22float2(*reinterpret_cast<const __half2*>(&mmh.x));
+                            const float2 mh1 = __half22float2(*reinterpret_cast<const __half2*>(&mmh.y));
+                            const float2 mh2 = __half22float2(*reinterpret_cast<const __half2*>(&mmh.z));
+                            const float2 mh3 = __half22float2(*reinterpret_cast<const __half2*>(&mmh.w));
+                            ddA0 += dosa_dot4_preunpacked(unpack_fp8x2(static_cast<uint16_t>(qA2[ki] & 0xFFFFu)), unpack_fp8x2(static_cast<uint16_t>(qA2[ki] >> 16)), mh0, mh1, mh2, mh3, negA0);
+                            ddA1 += dosa_dot4_preunpacked(unpack_fp8x2(static_cast<uint16_t>(qA3[ki] & 0xFFFFu)), unpack_fp8x2(static_cast<uint16_t>(qA3[ki] >> 16)), mh0, mh1, mh2, mh3, negA1);
+                            ddB0 += dosa_dot4_preunpacked(unpack_fp8x2(static_cast<uint16_t>(qB2[ki] & 0xFFFFu)), unpack_fp8x2(static_cast<uint16_t>(qB2[ki] >> 16)), mh0, mh1, mh2, mh3, negB0);
+                            ddB1 += dosa_dot4_preunpacked(unpack_fp8x2(static_cast<uint16_t>(qB3[ki] & 0xFFFFu)), unpack_fp8x2(static_cast<uint16_t>(qB3[ki] >> 16)), mh0, mh1, mh2, mh3, negB1);
+                        }
+                        ddA0 += __shfl_xor_sync(0xFFFFFFFFu, ddA0, 1); ddA0 += __shfl_xor_sync(0xFFFFFFFFu, ddA0, 2);
+                        ddA1 += __shfl_xor_sync(0xFFFFFFFFu, ddA1, 1); ddA1 += __shfl_xor_sync(0xFFFFFFFFu, ddA1, 2);
+                        ddB0 += __shfl_xor_sync(0xFFFFFFFFu, ddB0, 1); ddB0 += __shfl_xor_sync(0xFFFFFFFFu, ddB0, 2);
+                        ddB1 += __shfl_xor_sync(0xFFFFFFFFu, ddB1, 1); ddB1 += __shfl_xor_sync(0xFFFFFFFFu, ddB1, 2);
+                        const int slot = ((p_idx >> 3) << 1) | (p_idx & 1);
+                        const int src_lane = (g << 2) | ((p_idx & 7) >> 1);
+                        const float bA0  = __shfl_sync(0xFFFFFFFFu, pick4(bA0_s, slot), src_lane);
+                        const float bA1  = __shfl_sync(0xFFFFFFFFu, pick4(bA1_s, slot), src_lane);
+                        const float bB0  = __shfl_sync(0xFFFFFFFFu, pick4(bB0_s, slot), src_lane);
+                        const float bB1  = __shfl_sync(0xFFFFFFFFu, pick4(bB1_s, slot), src_lane);
+                        const float epA0 = __shfl_sync(0xFFFFFFFFu, pick4(epA0_s, slot), src_lane);
+                        const float epA1 = __shfl_sync(0xFFFFFFFFu, pick4(epA1_s, slot), src_lane);
+                        const float epB0 = __shfl_sync(0xFFFFFFFFu, pick4(epB0_s, slot), src_lane);
+                        const float epB1 = __shfl_sync(0xFFFFFFFFu, pick4(epB1_s, slot), src_lane);
+                        ddA0 = negA0 ? fmaxf(ddA0, bA0) : fminf(ddA0, bA0);
+                        ddA1 = negA1 ? fmaxf(ddA1, bA1) : fminf(ddA1, bA1);
+                        ddB0 = negB0 ? fmaxf(ddB0, bB0) : fminf(ddB0, bB0);
+                        ddB1 = negB1 ? fmaxf(ddB1, bB1) : fminf(ddB1, bB1);
+                        float vA0 = wA0 * fmaxf(0.0f, ddA0), eA0 = fabsf(wA0) * (fabsf(ddA0) + epA0 + 1.0f);
+                        float vA1 = wA1 * fmaxf(0.0f, ddA1), eA1 = fabsf(wA1) * (fabsf(ddA1) + epA1 + 1.0f);
+                        float vB0 = wB0 * fmaxf(0.0f, ddB0), eB0 = fabsf(wB0) * (fabsf(ddB0) + epB0 + 1.0f);
+                        float vB1 = wB1 * fmaxf(0.0f, ddB1), eB1 = fabsf(wB1) * (fabsf(ddB1) + epB1 + 1.0f);
+                        vA0 += __shfl_xor_sync(0xFFFFFFFFu, vA0, 4); vA0 += __shfl_xor_sync(0xFFFFFFFFu, vA0, 8);
+                        eA0 += __shfl_xor_sync(0xFFFFFFFFu, eA0, 4); eA0 += __shfl_xor_sync(0xFFFFFFFFu, eA0, 8);
+                        vA1 += __shfl_xor_sync(0xFFFFFFFFu, vA1, 4); vA1 += __shfl_xor_sync(0xFFFFFFFFu, vA1, 8);
+                        eA1 += __shfl_xor_sync(0xFFFFFFFFu, eA1, 4); eA1 += __shfl_xor_sync(0xFFFFFFFFu, eA1, 8);
+                        vB0 += __shfl_xor_sync(0xFFFFFFFFu, vB0, 4); vB0 += __shfl_xor_sync(0xFFFFFFFFu, vB0, 8);
+                        eB0 += __shfl_xor_sync(0xFFFFFFFFu, eB0, 4); eB0 += __shfl_xor_sync(0xFFFFFFFFu, eB0, 8);
+                        vB1 += __shfl_xor_sync(0xFFFFFFFFu, vB1, 4); vB1 += __shfl_xor_sync(0xFFFFFFFFu, vB1, 8);
+                        eB1 += __shfl_xor_sync(0xFFFFFFFFu, eB1, 4); eB1 += __shfl_xor_sync(0xFFFFFFFFu, eB1, 8);
+                        bool q_surv = false;
+                        if (h == 0 && t == 0) {
+                            const int s0 = log_p_of(batch_base + p_idx) << 6;
+                            auto check_q = [&](int gt, float ub, float eps, uint32_t tau) -> bool {
+                                if (gt >= T || s0 > pos_start + gt) return false;
+                                const float ub_safe = ub + eps * 1e-4f + 1e-3f;
+                                if (!isfinite(ub_safe)) return true;
+                                return dsa_score_to_u8_v107(ub_safe) >= tau;
+                            };
+                            q_surv = check_q(gtA0, vA0, eA0, tauA0) ||
+                                     check_q(gtA1, vA1, eA1, tauA1) ||
+                                     check_q(gtB0, vB0, eB0, tauB0) ||
+                                     check_q(gtB1, vB1, eB1, tauB1);
+                        }
+                        if (__any_sync(0xFFFFFFFFu, q_surv) && lane == 0) {
+                            atomicOr(&s_dosa_wmask_raw[batch_base + p_idx], 1u << warp_id);
+                        }
+                    }
+                    __syncthreads();
+                    continue;
+                }
+            } else {
+                (void)s_cnorm_ru;
+                (void)s_batch_ball_mask;
+            }
             if (p_loc < batch_n) {
                 const int log_p = log_p_of(batch_base + p_loc);
                 const int phys_p = (page_table == nullptr) ? log_p : __ldg(page_table + log_p);
@@ -6568,7 +6838,8 @@ inline void launch_dsa_indexer_u8_slab_v11_qt128(
     bool enable_dosa_skip = false,
     uint32_t* ws_tau_u8 = nullptr,
     unsigned long long* dosa_pruned_counter = nullptr,
-    const DosaPageBallBound* dosa_page_ball = nullptr) {
+    const DosaPageBallBound* dosa_page_ball = nullptr,
+    int tc_ball_scan_override = -1) {
 
     if (T <= 0) return;
     const int cur_end = pos_start + T;
@@ -6598,8 +6869,12 @@ inline void launch_dsa_indexer_u8_slab_v11_qt128(
     uint32_t* d_tau  = ws_tau_u8;
     uint32_t* d_mask = nullptr;
     bool dosa_ws_ok  = false;
+    const int dosa_min_seq = spark_v12_pf_idx_dosa_min_seq();
+    const bool use_tc_ball = (tc_ball_scan_override >= 0)
+        ? (tc_ball_scan_override != 0)
+        : (spark_v12_pf_dosa_tc_scan_enabled() != 0);
     if (enable_dosa_skip && (dosa_page_minmax != nullptr || dosa_page_ball != nullptr) &&
-        cur_end >= 32768 && topk > 0 && topk <= 2048) {
+        cur_end >= dosa_min_seq && topk > 0 && topk <= 2048) {
         uint32_t* scratch_tau = nullptr;
         dosa_ws_ok = get_dosa_skip_scratch_v11().ensure(
             static_cast<size_t>(chunk),
@@ -6646,12 +6921,21 @@ inline void launch_dsa_indexer_u8_slab_v11_qt128(
             if (kTileGrp < 4)  kTileGrp = 4;
             if (kTileGrp > 64) kTileGrp = 64; // <= 64 required by s_dosa_wmask_raw[64]
             dim3 g_int(q_blks, (n_int_pages + kTileGrp - 1) / kTileGrp);
-            dsa_indexer_score_tc_prefill_v11_qt128_u8_kernel<128><<<g_int, 512, 0, stream>>>(
-                q_sub, w_sub, k_cache, k_scale,
-                scores_u8, slab_pos, u8_stride, rc,
-                pt_gpu, kTileGrp,
-                kSinkPages, recent_page_lo, 0, 0,
-                dosa_page_minmax, d_tau, d_mask, mask_stride, dosa_pruned_counter, dosa_page_ball);
+            if (use_tc_ball && dosa_page_ball != nullptr) {
+                dsa_indexer_score_tc_prefill_v11_qt128_u8_kernel<128, true><<<g_int, 512, 0, stream>>>(
+                    q_sub, w_sub, k_cache, k_scale,
+                    scores_u8, slab_pos, u8_stride, rc,
+                    pt_gpu, kTileGrp,
+                    kSinkPages, recent_page_lo, 0, 0,
+                    dosa_page_minmax, d_tau, d_mask, mask_stride, dosa_pruned_counter, dosa_page_ball);
+            } else {
+                dsa_indexer_score_tc_prefill_v11_qt128_u8_kernel<128, false><<<g_int, 512, 0, stream>>>(
+                    q_sub, w_sub, k_cache, k_scale,
+                    scores_u8, slab_pos, u8_stride, rc,
+                    pt_gpu, kTileGrp,
+                    kSinkPages, recent_page_lo, 0, 0,
+                    dosa_page_minmax, d_tau, d_mask, mask_stride, dosa_pruned_counter, dosa_page_ball);
+            }
 
             dsa_indexer_select_topk_u8_v11_kernel<<<rc, 256, 0, stream>>>(
                 scores_u8, o_sub, l_sub, slab_pos, u8_stride, topk, rc,

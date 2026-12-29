@@ -1502,7 +1502,26 @@ static inline bool v11_pf_gdpwo_all32() {
     return en;
 }
 
+static inline bool v12_pf_shw2_14() {
+    static const bool en = env_bool("SPARK_V12_PF_SHW2_14", false);
+    return en;
+}
+
+static inline bool v12_pf_w1_lpt() {
+    static const bool en = env_bool("SPARK_V12_PF_W1_LPT", false);
+    return en;
+}
+
+static inline bool v12_pf_overlap_moe_gdp() {
+    static const bool en = env_bool("SPARK_V12_PF_OVERLAP_MOE_GDP", false);
+    return en;
+}
+
 static inline bool is_v11_protected_shw2_ckpt(int ckpt_idx) {
+    if (v12_pf_shw2_14()) {
+        // Surgical 14/28 early-middle MoE layers (mi=4..17, ckpt 14..43, matching 0x40 with 19-step MSE WHT16-NVFP4!).
+        return ckpt_idx < 14 || ckpt_idx > 43;
+    }
     // Protect early (<=13), mid-crest (45), and late (>=59) sensitive MoE layers so Short & 32K NLL
     // pass Protocol 5 Fidelity with wide margin while middle smooth layers gain WHT16-NVFP4 speedup.
     return ckpt_idx <= 13 || ckpt_idx == 45 || ckpt_idx >= 59;
@@ -7355,10 +7374,11 @@ void NemoChonkEngine::run_ffn_pair(
             }
         }
     }
-    // V9 Wave A3 / V10.7 / V11: Fused Clamped-ReLU^2 + WHT-16 + NVFP4 Pack + cublasLt for WHT16_NVFP4 (or FP8 WHT16-prefill shadow) FFN w2 (M > 64)!
+    // V9 Wave A3 / V10.7 / V11 / V12: Fused Clamped-ReLU^2 + WHT-16 + NVFP4 Pack + cublasLt for WHT16_NVFP4 (or FP8 WHT16-prefill shadow) FFN w2 (M > 64)!
+    const int shw2_req_mask = v12_pf_shw2_14() ? 0x40 : 0x01;
     const bool v11_shw2_wht16_shadow = (w2.dtype == WeightDType::FP8 &&
                                         w2.wht16.s_ue4m3_swiz != nullptr &&
-                                        ((w2.nv4_pf_group & 0x01) != 0) &&
+                                        ((w2.nv4_pf_group & shw2_req_mask) != 0) &&
                                         use_v11_pf_wht16_shw2());
     const bool allow_nv4_w2_fp8 = (w2.dtype == WeightDType::FP8 &&
                                    (v11_shw2_wht16_shadow || ((w2.nv4_pf_group & v107_nv4_pf_mask()) != 0)));
@@ -11135,7 +11155,7 @@ void NemoChonkEngine::run_moe_prefill_experts_on_stream(
     static const int v107_moe_w2    = env_int("SPARK_V107_MOE_W2", 1);
     const bool use_ws_pf = (T >= 512);
     const bool use_v106_pf = use_ws_pf && (v106_moe_mode != 0) && (d_moe_pf_tile_offsets_ != nullptr);
-    const bool use_v107_pf = use_ws_pf && !use_v106_pf && (v107_moe_bn256 != 0);
+    const bool use_v107_pf = use_ws_pf && !use_v106_pf && !v12_pf_w1_lpt() && (v107_moe_bn256 != 0);
     const bool use_v107_w2 = use_ws_pf && !use_v106_pf && (use_v107_pf || (v107_moe_w2 != 0));
     const int tile_bm = use_v106_pf ? v106_moe_bm : (use_v107_pf ? 128 : (use_ws_pf ? 256 : 128));
     const int max_tiles = E + (T * TOP_K + tile_bm - 1) / tile_bm;
@@ -11278,7 +11298,8 @@ void NemoChonkEngine::run_moe_prefill_experts_on_stream(
                     use_2term ? d_moe_sa_lo_ : nullptr,
                     d_moe_h_fp8_, d_moe_sh_, d_moe_pf_k128_mask_,
                     E, N_mid, K_lat, max_tiles, cfg_.squared_relu_tanh_clamp_scale, false, strm,
-                    e0, e1, ws_l2, 0, ws_l2 ? d_moe_pf_offsets_ : nullptr, ws_l2 ? d_moe_pf_tile_offsets_ : nullptr);
+                    e0, e1, ws_l2, 0, ws_l2 ? d_moe_pf_offsets_ : nullptr, ws_l2 ? d_moe_pf_tile_offsets_ : nullptr,
+                    v12_pf_w1_lpt() ? 1 : 0);
             }
             if (use_v107_w2) {
                 if (v11_pf_w2_bm256_bn128() && ((K_lat & 127) == 0)) {
@@ -12399,22 +12420,41 @@ void NemoChonkEngine::run_trunk_body_on_stream(
                     CHONK_CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_moe_join_, 0));
                     emit_block_write_and_next_read(d_routed_out_, d_ffn_out_, mw.ffn_conn, bi);
                 } else if (do_pf_dual_stream && can_pf_moe_split(mw) && !save_gdp_verify_ckpts) {
-                    // V11 Deadlock-Free Prefill Dual-Stream Overlap (T > 128, 100% buffer-disjoint!):
-                    //   1) GDP (wqkv_gate + 96-CTA spin-wait WY + wo) runs FIRST on stream_ (NEVER overlaps gdp_stream_!)
-                    //   2) MoE router+down on stream_ -> fork MoE experts (W1+W2) onto gdp_stream_
-                    //   3) Concurrently on stream_: post-GDP WideResid + Shared FFN
-                    //   4) Join before MoE up_proj (+ 2048-row L2-chained WideResid!)
-                    run_gdp(b.gdp_slot, seq_slot, d_normed_, d_mix_out_, T, false, true,
-                            use_gdp_amax ? d_wr_wht16_amax_ : nullptr,
-                            use_gdp_nv4 ? wr_nv4_e2m1 : nullptr,
-                            use_gdp_nv4 ? static_cast<const void*>(wr_nv4_scales) : nullptr,
-                            use_gdp_nv4 ? d_wr_nv4_gscale_ : nullptr);
-                    (void)run_pf_moe_router_down(mw, use_sc_mxfp8);
-                    CHONK_CUDA_CHECK(cudaEventRecord(ev_moe_fork_, stream_));
-                    CHONK_CUDA_CHECK(cudaStreamWaitEvent(gdp_stream_, ev_moe_fork_, 0));
                     bool wrote_bf16 = false;
-                    run_moe_prefill_experts_on_stream(mw, T, b.moe_slot, gdp_stream_, &wrote_bf16);
-                    CHONK_CUDA_CHECK(cudaEventRecord(ev_moe_join_, gdp_stream_));
+                    if (v12_pf_overlap_moe_gdp()) {
+                        // V12 Deadlock-Free Prefill MoE || GDP Dual-Stream Overlap (SPARK_V12_PF_OVERLAP_MOE_GDP=1):
+                        //   1) MoE router+down on stream_ (reads d_sc_normed_/d_sc_e4m3_; leaves d_normed_ & wr_nv4_* intact!)
+                        //   2) Fork MoE experts (W1+W2) onto gdp_stream_ (100% private d_moe_*, d_lat_*, d_topk_*)
+                        //   3) Concurrently on stream_: non-persistent run_gdp(allow_ring=false) -> post-GDP WideResid -> Shared FFN
+                        //   4) Join ev_moe_join_ before MoE up_proj (+ 2048-row L2-chained WideResid!)
+                        (void)run_pf_moe_router_down(mw, use_sc_mxfp8);
+                        CHONK_CUDA_CHECK(cudaEventRecord(ev_moe_fork_, stream_));
+                        CHONK_CUDA_CHECK(cudaStreamWaitEvent(gdp_stream_, ev_moe_fork_, 0));
+                        run_moe_prefill_experts_on_stream(mw, T, b.moe_slot, gdp_stream_, &wrote_bf16);
+                        CHONK_CUDA_CHECK(cudaEventRecord(ev_moe_join_, gdp_stream_));
+
+                        run_gdp(b.gdp_slot, seq_slot, d_normed_, d_mix_out_, T, false, /*allow_ring=*/false,
+                                use_gdp_amax ? d_wr_wht16_amax_ : nullptr,
+                                use_gdp_nv4 ? wr_nv4_e2m1 : nullptr,
+                                use_gdp_nv4 ? static_cast<const void*>(wr_nv4_scales) : nullptr,
+                                use_gdp_nv4 ? d_wr_nv4_gscale_ : nullptr);
+                    } else {
+                        // V11 Deadlock-Free Prefill Dual-Stream Overlap (T > 128, 100% buffer-disjoint!):
+                        //   1) GDP (wqkv_gate + 96-CTA spin-wait WY + wo) runs FIRST on stream_ (NEVER overlaps gdp_stream_!)
+                        //   2) MoE router+down on stream_ -> fork MoE experts (W1+W2) onto gdp_stream_
+                        //   3) Concurrently on stream_: post-GDP WideResid + Shared FFN
+                        //   4) Join before MoE up_proj (+ 2048-row L2-chained WideResid!)
+                        run_gdp(b.gdp_slot, seq_slot, d_normed_, d_mix_out_, T, false, true,
+                                use_gdp_amax ? d_wr_wht16_amax_ : nullptr,
+                                use_gdp_nv4 ? wr_nv4_e2m1 : nullptr,
+                                use_gdp_nv4 ? static_cast<const void*>(wr_nv4_scales) : nullptr,
+                                use_gdp_nv4 ? d_wr_nv4_gscale_ : nullptr);
+                        (void)run_pf_moe_router_down(mw, use_sc_mxfp8);
+                        CHONK_CUDA_CHECK(cudaEventRecord(ev_moe_fork_, stream_));
+                        CHONK_CUDA_CHECK(cudaStreamWaitEvent(gdp_stream_, ev_moe_fork_, 0));
+                        run_moe_prefill_experts_on_stream(mw, T, b.moe_slot, gdp_stream_, &wrote_bf16);
+                        CHONK_CUDA_CHECK(cudaEventRecord(ev_moe_join_, gdp_stream_));
+                    }
 
                     const bool emit_sh_nv4   = can_emit_wr_sh_nv4(mw);
                     const bool emit_sh_mxfp8 = !emit_sh_nv4 && can_emit_wr_sh_mxfp8(mw);

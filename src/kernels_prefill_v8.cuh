@@ -2958,17 +2958,27 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w1_omma_ws_v10_kernel(
     uint32_t h_row_base,
     const int32_t* __restrict__ d_exp_offsets,      // optional [E+1]: zero-sync wave h_row_base = d_exp_offsets[e_begin]
     const uint32_t* __restrict__ d_tile_offsets,    // optional [E+1]: enables balanced per-tile expert waves!
-    uint32_t E_total)
+    uint32_t E_total,
+    const uint32_t* __restrict__ d_lpt_order = nullptr,    // optional [max_ws_tiles]: V12 9-bin LPT heavy->light order
+    const uint32_t* __restrict__ d_lpt_count = nullptr,    // optional [1]: active tile count in this wave
+    uint32_t* __restrict__ d_work_counter = nullptr)       // optional [1]: dynamic atomic work-stealing cursor
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     const uint32_t eff_e_end    = min(e_end, E_total);
     if (e_begin >= eff_e_end) return;
+    const bool use_lpt          = (d_lpt_order != nullptr && d_lpt_count != nullptr && d_work_counter != nullptr);
     const uint32_t t_beg        = (d_tile_offsets != nullptr) ? d_tile_offsets[e_begin] : 0u;
     const uint32_t t_end        = (d_tile_offsets != nullptr)
                                       ? ((eff_e_end < E_total) ? d_tile_offsets[eff_e_end] : d_num_ws_tiles[0])
                                       : d_num_ws_tiles[0];
-    const uint32_t n_wave_tiles = (t_end > t_beg) ? (t_end - t_beg) : 0u;
-    if (blockIdx.y >= n_wave_tiles) return;
+    const uint32_t n_wave_tiles = use_lpt ? d_lpt_count[0] : ((t_end > t_beg) ? (t_end - t_beg) : 0u);
+    const uint32_t n_bn_tiles   = (N_mid + 255u) >> 8;
+    const uint32_t total_work   = n_wave_tiles * n_bn_tiles;
+    if (use_lpt) {
+        if (total_work == 0u) return;
+    } else {
+        if (blockIdx.y >= n_wave_tiles) return;
+    }
 
     const uint32_t eff_h_row_base = (d_exp_offsets != nullptr && h_l2_resident)
                                         ? static_cast<uint32_t>(d_exp_offsets[e_begin])
@@ -2986,7 +2996,6 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w1_omma_ws_v10_kernel(
     const uint32_t n_k128   = K_lat >> 7;
     const uint32_t k_half   = K_lat >> 1;
     const uint32_t k_blks   = K_lat >> 5;
-    const uint32_t row_base = blockIdx.x * 256u;
 
     extern __shared__ __align__(1024) uint8_t dsm[];
     struct Sm {
@@ -3003,6 +3012,7 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w1_omma_ws_v10_kernel(
         alignas(16) uint32_t s_wsb[256 * 8];                                                                    //  8,192 B (persistent across ALL tiles & passes of expert e!)
         uint32_t s_toks[256];
         float    s_rw[APPLY_RW ? 256 : 1];
+        uint32_t s_work_id;
         uint64_t mb[3];
     };
     static_assert(sizeof(Sm) <= kV10MoeW1WsSmemBytes, "W1 WS BN256 Sm exceeds kV10MoeW1WsSmemBytes");
@@ -3034,19 +3044,37 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w1_omma_ws_v10_kernel(
     const size_t   n_half     = static_cast<size_t>(N_mid >> 1);
     const size_t   n_blks     = static_cast<size_t>(N_mid >> 5);
     const bool     sh_align4  = ((n_blks & 3u) == 0u);
-    const bool     has_hi_128 = (row_base + 128u < N_mid);
 
-    uint32_t prev_e_loaded = 0xFFFFFFFFu;
-    bool did_work = false;
-    for (uint32_t wave_idx = blockIdx.y; wave_idx < n_wave_tiles; wave_idx += gridDim.y) {
-        const uint32_t tile_id = t_beg + wave_idx;
+    uint64_t prev_ebn_loaded = 0xFFFFFFFFFFFFFFFFull;
+    uint32_t static_wave_idx = blockIdx.y;
+    bool did_iter = false;
+    while (true) {
+        uint32_t tile_id = 0u;
+        uint32_t bn_idx  = blockIdx.x;
+        if (use_lpt) {
+            if (did_iter) __syncthreads();
+            if (tid == 0u) sm.s_work_id = atomicAdd(d_work_counter, 1u);
+            __syncthreads();
+            const uint32_t work_id = sm.s_work_id;
+            if (work_id >= total_work) break;
+            did_iter = true;
+            const uint32_t lpt_idx = work_id / n_bn_tiles;
+            bn_idx  = work_id - lpt_idx * n_bn_tiles;
+            tile_id = d_lpt_order[lpt_idx];
+        } else {
+            if (static_wave_idx >= n_wave_tiles) break;
+            if (did_iter) __syncthreads();
+            did_iter = true;
+            tile_id = t_beg + static_wave_idx;
+            static_wave_idx += gridDim.y;
+        }
+        const uint32_t row_base   = bn_idx * 256u;
+        const bool     has_hi_128 = (row_base + 128u < N_mid);
         const MoeWsTileMetaV10 meta = d_ws_tiles[tile_id];
         const uint32_t e     = static_cast<uint32_t>(meta.expert & 0x7FFFu);
         const uint32_t batch = min(256u, static_cast<uint32_t>(meta.tok_cnt));
         if (e < e_begin || e >= eff_e_end || batch == 0u) continue;
         const bool evict_w_last = (meta.expert & 0x8000u) != 0u;
-        if (did_work) __syncthreads();
-        did_work = true;
 
         const uint32_t g_w_row0  = e * N_mid + row_base;
         const uint64_t sb_pol    = detail_prefill_v8::l2_tile_pol(evict_w_last);
@@ -3054,9 +3082,10 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w1_omma_ws_v10_kernel(
         const uint32_t tok_start = meta.tok_start;
         const uint32_t n_passes  = (batch + 127u) >> 7; // 1 if batch <= 128, 2 if 128 < batch <= 256
 
-        // Decode W1 scales into persistent sm.s_wsb[256 * 8] (skip reload if CTA stays on same expert e!)
-        if (e != prev_e_loaded) {
-            prev_e_loaded = e;
+        // Decode W1 scales into persistent sm.s_wsb[256 * 8] (skip reload if CTA stays on same (e, bn_idx)!)
+        const uint64_t ebn_key = (static_cast<uint64_t>(e) << 32) | static_cast<uint64_t>(bn_idx);
+        if (ebn_key != prev_ebn_loaded) {
+            prev_ebn_loaded = ebn_key;
             if constexpr (USE_S2) {
                 if (tid < 256u) {
                     const uint32_t g_row = row_base + tid;
@@ -3373,11 +3402,11 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w1_omma_ws_v10_kernel(
                 if (q_tok < p_cnt) {
                     const size_t pos = static_cast<size_t>((tok_start + tok_off + q_tok) - eff_h_row_base);
                     if (col_valid) {
-                        uint8_t* h_dst = H_fp4 + pos * n_half + static_cast<size_t>(blockIdx.x) * 128u + q_b8 * 16u;
+                        uint8_t* h_dst = H_fp4 + pos * n_half + static_cast<size_t>(bn_idx) * 128u + q_b8 * 16u;
                         if (h_l2_resident) detail_prefill_v8::st_l2_pol_u4(h_dst, q_hi, h_pol);
                         else               detail_prefill_v8::st_cs_u4(h_dst, q_hi);
                     }
-                    const size_t sh_base = pos * n_blks + static_cast<size_t>(blockIdx.x) * 8u;
+                    const size_t sh_base = pos * n_blks + static_cast<size_t>(bn_idx) * 8u;
                     const uint32_t q4_base = q_b8 & ~3u;
                     if ((q_b8 & 3u) == 0u && sh_align4 && (row_base + q4_base * 32u + 128u <= N_mid)) {
                         uint32_t* sh_dst = reinterpret_cast<uint32_t*>(SH_ue8m0 + sh_base + q_b8);
@@ -3391,7 +3420,7 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w1_omma_ws_v10_kernel(
         }
 
         if (d_ws_k128_mask != nullptr) {
-            const uint32_t k_lo = blockIdx.x * 2u;
+            const uint32_t k_lo = bn_idx * 2u;
             const uint32_t k_hi = k_lo + 1u;
             const int any_lo = (k_lo < 32u) ? __syncthreads_or(local_any_nz_lo) : 0;
             const int any_hi = (k_hi < 32u) ? __syncthreads_or(local_any_nz_hi) : 0;
@@ -3409,6 +3438,7 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w1_omma_ws_v10_kernel(
     (void)H_fp4; (void)SH_ue8m0; (void)d_ws_k128_mask; (void)N_mid; (void)K_lat; (void)clamp_val;
     (void)e_begin; (void)e_end; (void)h_l2_resident; (void)h_row_base;
     (void)d_exp_offsets; (void)d_tile_offsets; (void)E_total;
+    (void)d_lpt_order; (void)d_lpt_count; (void)d_work_counter;
 #endif
 }
 
@@ -4791,6 +4821,85 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w1_omma_ws_v107_fast_kerne
 #endif
 }
 
+// Forward declaration of V12 9-bin LPT tile sorter (defined below at section 1h-c)
+__global__ void __launch_bounds__(256) build_lpt_tile_order_v12_kernel(
+    const MoeWsTileMetaV10* __restrict__ d_ws_tiles,
+    const uint32_t* __restrict__ d_num_ws_tiles,
+    const uint32_t* __restrict__ d_tile_offsets,
+    uint32_t e_begin,
+    uint32_t e_end,
+    uint32_t E_total,
+    uint32_t* __restrict__ d_lpt_order,
+    uint32_t* __restrict__ d_lpt_count,
+    uint32_t* __restrict__ d_work_counter);
+
+inline bool spark_v12_pf_w1_lpt_enabled() {
+    static const bool en = []() {
+        const char* e = std::getenv("SPARK_V12_PF_W1_LPT");
+        return (e != nullptr) && (std::atoi(e) != 0);
+    }();
+    return en;
+}
+
+// Thread-safe lightweight persistent workspace for W1 LPT ordering + atomic work-stealing (< 16 KiB!)
+struct MoeW1LptWsV12 {
+    std::mutex mu;
+    uint32_t*  d_lpt_order    = nullptr;
+    uint32_t*  d_lpt_count    = nullptr;
+    uint32_t*  d_work_counter = nullptr;
+    int        cap_tiles      = 0;
+
+    bool ensure(int max_tiles, cudaStream_t stream,
+                uint32_t*& out_ord, uint32_t*& out_cnt, uint32_t*& out_wcnt) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (max_tiles <= cap_tiles && d_lpt_order != nullptr && d_lpt_count != nullptr && d_work_counter != nullptr) {
+            out_ord  = d_lpt_order;
+            out_cnt  = d_lpt_count;
+            out_wcnt = d_work_counter;
+            return true;
+        }
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+            return false;
+        }
+        if (d_lpt_order != nullptr || d_lpt_count != nullptr || d_work_counter != nullptr) {
+            cudaStreamSynchronize(stream);
+            if (d_lpt_order)    { cudaFree(d_lpt_order);    d_lpt_order = nullptr; }
+            if (d_lpt_count)    { cudaFree(d_lpt_count);    d_lpt_count = nullptr; }
+            if (d_work_counter) { cudaFree(d_work_counter); d_work_counter = nullptr; }
+            cap_tiles = 0;
+        }
+        const int cap = (max_tiles < 4096) ? 4096 : max_tiles;
+        if (cudaMalloc(&d_lpt_order,    static_cast<size_t>(cap) * sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&d_lpt_count,    sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&d_work_counter, sizeof(uint32_t)) != cudaSuccess) {
+            if (d_lpt_order)    { cudaFree(d_lpt_order);    d_lpt_order = nullptr; }
+            if (d_lpt_count)    { cudaFree(d_lpt_count);    d_lpt_count = nullptr; }
+            if (d_work_counter) { cudaFree(d_work_counter); d_work_counter = nullptr; }
+            cap_tiles = 0;
+            return false;
+        }
+        cap_tiles = cap;
+        out_ord  = d_lpt_order;
+        out_cnt  = d_lpt_count;
+        out_wcnt = d_work_counter;
+        return true;
+    }
+
+    ~MoeW1LptWsV12() {
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaErrorCudartUnloading) return;
+        if (d_lpt_order)    cudaFree(d_lpt_order);
+        if (d_lpt_count)    cudaFree(d_lpt_count);
+        if (d_work_counter) cudaFree(d_work_counter);
+    }
+};
+
+inline MoeW1LptWsV12& get_moe_w1_lpt_ws_v12() {
+    static MoeW1LptWsV12 s_ws;
+    return s_ws;
+}
+
 inline void launch_moe_prefill_w1_omma_ws_v10(
     const uint8_t* d_W1_all,
     const uint64_t* d_S1_s2_slab,
@@ -4815,7 +4924,11 @@ inline void launch_moe_prefill_w1_omma_ws_v10(
     bool h_l2_resident = false,
     int h_row_base = 0,
     const int32_t* d_exp_offsets = nullptr,
-    const uint32_t* d_tile_offsets = nullptr)
+    const uint32_t* d_tile_offsets = nullptr,
+    int lpt_override = -1,
+    uint32_t* ext_lpt_order = nullptr,
+    uint32_t* ext_lpt_count = nullptr,
+    uint32_t* ext_work_counter = nullptr)
 {
     if (max_ws_tiles <= 0 || N_mid <= 0 || K_lat <= 0) return;
     const int eff_e_beg = (e_begin > 0) ? e_begin : 0;
@@ -4830,6 +4943,7 @@ inline void launch_moe_prefill_w1_omma_ws_v10(
         const char* e = std::getenv("SPARK_V107_MOE_W1_FAST");
         return e ? std::atoi(e) : 0;
     }();
+    const bool want_lpt = (lpt_override >= 0) ? (lpt_override != 0) : spark_v12_pf_w1_lpt_enabled();
 
     CUtensorMap tmapW{};
     detail_prefill_v8::tma_encode_2d_u8(
@@ -4841,6 +4955,61 @@ inline void launch_moe_prefill_w1_omma_ws_v10(
     const bool two_term = (d_A_fp4_lo != nullptr && d_SA_lo != nullptr);
     const bool use_s2   = (d_S1_s2_slab != nullptr);
     const int wave_e    = eff_e_end - eff_e_beg;
+
+    if (want_lpt) {
+        uint32_t* d_lpt_ord = ext_lpt_order;
+        uint32_t* d_lpt_cnt = ext_lpt_count;
+        uint32_t* d_w_cnt   = ext_work_counter;
+        bool lpt_ok = (d_lpt_ord != nullptr && d_lpt_cnt != nullptr && d_w_cnt != nullptr);
+        if (!lpt_ok) {
+            lpt_ok = get_moe_w1_lpt_ws_v12().ensure(max_ws_tiles, stream, d_lpt_ord, d_lpt_cnt, d_w_cnt);
+        }
+        if (lpt_ok) {
+            build_lpt_tile_order_v12_kernel<<<1, 256, 0, stream>>>(
+                d_ws_tiles, d_num_ws_tiles, d_tile_offsets,
+                static_cast<uint32_t>(eff_e_beg), static_cast<uint32_t>(eff_e_end), static_cast<uint32_t>(E),
+                d_lpt_ord, d_lpt_cnt, d_w_cnt);
+            const int n_bn_tiles = (N_mid + 255) / 256;
+            const int grid_ctas  = (max_ws_tiles >= 48) ? 48 : std::min(48, max_ws_tiles * n_bn_tiles);
+            const dim3 lpt_grid(grid_ctas, 1, 1);
+
+#define CHONK_LAUNCH_W1_WS_LPT_V12(TT, RW, S2)                                                 \
+    do {                                                                                       \
+        detail_prefill_v8::configure_smem_once<moe_prefill_w1_omma_ws_v10_kernel<TT, RW, S2>>( \
+            kV10MoeW1WsSmemBytes);                                                             \
+        moe_prefill_w1_omma_ws_v10_kernel<TT, RW, S2>                                          \
+            <<<lpt_grid, 512, kV10MoeW1WsSmemBytes, stream>>>(                                 \
+                tmapW, d_S1_s2_slab, d_S1_all_or_fb, d_ws_tiles, d_num_ws_tiles,               \
+                d_sorted_tok, d_sorted_w, d_A_fp4_hi, d_SA_hi, d_A_fp4_lo, d_SA_lo,            \
+                d_H_fp4, d_SH_ue8m0, d_ws_k128_mask,                                           \
+                static_cast<uint32_t>(N_mid), static_cast<uint32_t>(K_lat), clamp_val,         \
+                static_cast<uint32_t>(eff_e_beg), static_cast<uint32_t>(eff_e_end),            \
+                h_l2_resident, static_cast<uint32_t>(h_row_base > 0 ? h_row_base : 0),         \
+                d_exp_offsets, d_tile_offsets, static_cast<uint32_t>(E),                       \
+                d_lpt_ord, d_lpt_cnt, d_w_cnt);                                                \
+    } while (0)
+
+            if (two_term) {
+                if (apply_rw_in_w1) {
+                    if (use_s2) CHONK_LAUNCH_W1_WS_LPT_V12(true, true, true);
+                    else        CHONK_LAUNCH_W1_WS_LPT_V12(true, true, false);
+                } else {
+                    if (use_s2) CHONK_LAUNCH_W1_WS_LPT_V12(true, false, true);
+                    else        CHONK_LAUNCH_W1_WS_LPT_V12(true, false, false);
+                }
+            } else {
+                if (apply_rw_in_w1) {
+                    if (use_s2) CHONK_LAUNCH_W1_WS_LPT_V12(false, true, true);
+                    else        CHONK_LAUNCH_W1_WS_LPT_V12(false, true, false);
+                } else {
+                    if (use_s2) CHONK_LAUNCH_W1_WS_LPT_V12(false, false, true);
+                    else        CHONK_LAUNCH_W1_WS_LPT_V12(false, false, false);
+                }
+            }
+#undef CHONK_LAUNCH_W1_WS_LPT_V12
+            return;
+        }
+    }
 
     if (use_w1_16w != 0 && (!use_s2 || K_lat <= 768) && (K_lat & 127) == 0 && (N_mid & 31) == 0) {
         // Contiguous-slice persistent grid: 48 = 16 waves x 3 concurrent slices on 48 SMs (grid.x=16).
