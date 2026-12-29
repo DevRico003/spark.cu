@@ -2482,12 +2482,14 @@ static_assert(sizeof(DFlashSampleParamsGpu) == 16, "DFlashSampleParamsGpu must b
 #ifndef CHONK_DFLASH_CONF_OUT_DEFINED
 #define CHONK_DFLASH_CONF_OUT_DEFINED
 struct DFlashConfOut {
-    float e_acc        = 0.0f; // Cumulative expected acceptance sum_{p=0}^{M-1} prod_{j<=p} q_j
-    float tail_surv    = 0.0f; // Survival probability at last drafted slot prod_{j=0}^{M-1} q_j
-    float mean_q       = 0.0f; // Mean calibrated per-slot acceptance probability
-    float e_acc_proj15 = 0.0f; // Geometric-tail projected expected acceptance up to M=15
+    float   e_acc          = 0.0f; // Cumulative expected acceptance sum_{p=0}^{M-1} prod_{j<=p} q_j
+    float   tail_surv      = 0.0f; // Survival probability at last drafted slot prod_{j=0}^{M-1} q_j
+    float   mean_q         = 0.0f; // Mean calibrated per-slot acceptance probability
+    float   e_acc_proj15   = 0.0f; // Geometric-tail projected expected acceptance up to M=15
+    float   top1_probs[15] = {};   // Per-slot calibrated top-1 probabilities q_0..q_{M-1}, extrapolated M..14
+    int32_t valid_len      = 0;    // Number of measured draft slots M (0..15)
 };
-static_assert(sizeof(DFlashConfOut) == 16, "DFlashConfOut must be 16 bytes");
+static_assert(sizeof(DFlashConfOut) == 80, "DFlashConfOut must be 80 bytes");
 #endif
 
 // V11 Tree-DFlash2 per-slot top-1/top-2 confidence metadata exported from CandidateSelector
@@ -2748,6 +2750,7 @@ __global__ void __launch_bounds__(256, 2) dflash_candidate_selector_kernel(
             if (out_conf != nullptr) {
                 if (q_p < 0.0f) q_p = 0.0f;
                 if (q_p > 1.0f) q_p = 1.0f;
+                if (p < 15) out_conf->top1_probs[p] = q_p;
                 conf_surv  *= q_p;
                 conf_e_acc += conf_surv;
                 conf_q_sum += q_p;
@@ -2788,6 +2791,7 @@ __global__ void __launch_bounds__(256, 2) dflash_candidate_selector_kernel(
         float e_proj = conf_e_acc;
         float s_ext  = conf_surv;
         for (int p = M; p < 15; ++p) {
+            out_conf->top1_probs[p] = q_ext;
             s_ext  *= q_ext;
             e_proj += s_ext;
         }
@@ -2795,6 +2799,7 @@ __global__ void __launch_bounds__(256, 2) dflash_candidate_selector_kernel(
         out_conf->tail_surv    = conf_surv;
         out_conf->mean_q       = mean_q;
         out_conf->e_acc_proj15 = e_proj;
+        out_conf->valid_len    = (M < 15) ? M : 15;
     }
 }
 
@@ -3275,6 +3280,7 @@ __global__ void __launch_bounds__(256, 2) dflash_candidate_selector_beam3_v12_ke
                 const float q_conf = (eff_temp > 0.0f)
                     ? clamp01(0.5f * (q_chosen + clamp01(probs[best_k])))
                     : q_chosen;
+                if (p < 15) out_conf->top1_probs[p] = q_conf;
                 conf_surv  *= q_conf;
                 conf_e_acc += conf_surv;
                 conf_q_sum += q_conf;
@@ -3495,6 +3501,7 @@ __global__ void __launch_bounds__(256, 2) dflash_candidate_selector_beam3_v12_ke
         float e_proj = conf_e_acc;
         float s_ext  = conf_surv;
         for (int p = M; p < 15; ++p) {
+            out_conf->top1_probs[p] = q_ext;
             s_ext  *= q_ext;
             e_proj += s_ext;
         }
@@ -3502,6 +3509,7 @@ __global__ void __launch_bounds__(256, 2) dflash_candidate_selector_beam3_v12_ke
         out_conf->tail_surv    = conf_surv;
         out_conf->mean_q       = mean_q;
         out_conf->e_acc_proj15 = e_proj;
+        out_conf->valid_len    = (M < 15) ? M : 15;
     }
 }
 

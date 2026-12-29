@@ -884,12 +884,14 @@ struct DFlashLayerWeights {
 #ifndef CHONK_DFLASH_CONF_OUT_DEFINED
 #define CHONK_DFLASH_CONF_OUT_DEFINED
 struct DFlashConfOut {
-    float e_acc        = 0.0f; // Cumulative expected acceptance sum_{p=0}^{M-1} prod_{j<=p} q_j
-    float tail_surv    = 0.0f; // Survival probability at last drafted slot prod_{j=0}^{M-1} q_j
-    float mean_q       = 0.0f; // Mean calibrated per-slot acceptance probability
-    float e_acc_proj15 = 0.0f; // Geometric-tail projected expected acceptance up to M=15
+    float   e_acc          = 0.0f; // Cumulative expected acceptance sum_{p=0}^{M-1} prod_{j<=p} q_j
+    float   tail_surv      = 0.0f; // Survival probability at last drafted slot prod_{j=0}^{M-1} q_j
+    float   mean_q         = 0.0f; // Mean calibrated per-slot acceptance probability
+    float   e_acc_proj15   = 0.0f; // Geometric-tail projected expected acceptance up to M=15
+    float   top1_probs[15] = {};   // Per-slot calibrated top-1 probabilities q_0..q_{M-1}, extrapolated M..14
+    int32_t valid_len      = 0;    // Number of measured draft slots M (0..15)
 };
-static_assert(sizeof(DFlashConfOut) == 16, "DFlashConfOut must be 16 bytes");
+static_assert(sizeof(DFlashConfOut) == 80, "DFlashConfOut must be 80 bytes");
 #endif
 
 struct DFlashWeights {
