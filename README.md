@@ -109,7 +109,7 @@ Copy `.env.example` to `.env` (gitignored) to customize paths or flags. Preceden
 | `SPARK_HYBRID_PROMOTE_MIN_ACC` / `SPARK_HYBRID_PROMOTE_STREAK` | `8` / `2` | Promote DFlash after consecutive rounds accepting at least this many tokens |
 | `SPARK_HYBRID_PROBE_SUM` | `2` | 3-round DFlash probe: demote when cumulative accepted tokens are at or below this |
 | `SPARK_MX_CHUNK_M` | `0` | Opt-in: chunk wide MXFP8 prefill GEMMs to this many rows (rounded down to a multiple of 16; `<16` disables); off by default |
-| `SPARK_V11_TREE_DFLASH` | `1` | Tree-DFlash2 zero-env default (`0` disables); `SPARK_V11_TREE_STRUCT_BYPASS_EMA` default `0.0` |
+| `SPARK_V11_TREE_DFLASH` | `0` | Legacy 3-branch Tree-DFlash2 off by default (`1` enables); `SPARK_V11_TREE_STRUCT_BYPASS_EMA` default `6.0` |
 | `SPARK_V11_DFLASH_ROUTER` / `SPARK_V11_DFLASH_FAST` | `1` / `1` | Unified `{8,12,16}` dual-drafter router / FastNV4 DFlash decode path |
 | `SPARK_V11_DFLASH_FUSED_NV4` / `SPARK_V11_DFLASH_GRAPH_INGEST` | `1` / `1` | Fused NV4 DFlash / graphed tap ingest (empty env values keep defaults) |
 | `SPARK_V11_DOSA_DPOS` / `SPARK_V11_DOSA_SUPERBOX` / `SPARK_V11_DOSA_MIN_SEQ` | `1` / `1` / `8192` | DoSA++ runtime gates (long-context threshold in tokens) |

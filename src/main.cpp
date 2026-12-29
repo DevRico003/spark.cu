@@ -2183,12 +2183,12 @@ public:
             static const bool df_fixed_block = env_bool("SPARK_DFLASH_FIXED_BLOCK", false);
             static const bool v11_df_router = env_bool("SPARK_V11_DFLASH_ROUTER", true);
             static const bool df_hybrid_env = env_bool("SPARK_HYBRID_DFLASH", true);
-            static const bool df_tree_v11 = env_bool("SPARK_V11_TREE_DFLASH", true);
+            static const bool df_tree_v11 = env_bool("SPARK_V11_TREE_DFLASH", false);
             static const bool df_tree_eagle_alt = env_bool("SPARK_V11_TREE_DFLASH_EAGLE_ALT", false);
             static const float df_tree_margin = env_float("SPARK_V11_TREE_DFLASH_MARGIN", 1.5f);
             static const float df_tree_prob = env_float("SPARK_V11_TREE_DFLASH_PROB", 0.55f);
             static const int df_tree_max_forks = std::max(1, std::min(4, env_int("SPARK_V11_TREE_DFLASH_MAX_FORKS", 3)));
-            static const float df_tree_struct_bypass_ema = env_float("SPARK_V11_TREE_STRUCT_BYPASS_EMA", 0.0f);
+            static const float df_tree_struct_bypass_ema = env_float("SPARK_V11_TREE_STRUCT_BYPASS_EMA", 6.0f);
             const bool hybrid_dflash = (df_hybrid_env && ss.use_mtp && eng_.options().load_mtp &&
                                         mtp_depth_ >= 3 && eng_.options().v10_dyn_morph &&
                                         sd.sampling.temperature <= 0.0f &&
