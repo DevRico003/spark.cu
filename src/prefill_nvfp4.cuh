@@ -1805,8 +1805,14 @@ public:
         static constexpr int kPrefillOnlyMBuckets[] = {4096, 2048, 1024, 512, 256, 128, 64};
         // Large-M (8192), contiguous/fused GDP, WHT16-shadow Shared/GDP, and DFlash2 shapes kept at their exact buckets
         static constexpr struct { int M, N, K, ldc; } kLargeAndSpecialShapes[] = {
+            {2048,  9216,  3072,  9216}, // 32x GDP wqkv_gate M=2048 (contiguous 2-split, ldc=9216)
             {4096,  9216,  3072,  9216}, // 32x GDP wqkv_gate (contiguous 2-split, ldc=9216)
             {8192,  9216,  3072,  9216}, // 32x GDP wqkv_gate M=8192 (contiguous 2-split, ldc=9216)
+            {2048,  9344,  3072,  9344}, // 32x GDP fused wqkv_gate+w_bd upper half M=2048 (contiguous split2)
+            {4096,  9344,  3072,  9344}, // 32x GDP fused wqkv_gate+w_bd upper half M=4096 (contiguous split2)
+            {8192,  9344,  3072,  9344}, // 32x GDP fused wqkv_gate+w_bd upper half M=8192 (contiguous split2)
+            {8192,  9216,  3072, 18560}, // 32x GDP fused wqkv_gate+w_bd strided fallback lower half M=8192
+            {8192,  9344,  3072, 18560}, // 32x GDP fused wqkv_gate+w_bd strided fallback upper half M=8192
             {8192,  3072,  1536,  3072}, // 24x/32x GDP wo M=8192 (V11 WHT16-NVFP4 shadow + SPARK_V11_PF_GDP_WO_8K)
             {8192,  3072,  4096,  3072}, // 24x/28x Shared w2 / 8x DSA wo M=8192 (V11 WHT16-NVFP4 shadow)
             {8192,  4096,  3072,  4096}, // 24x/28x Shared w1 M=8192
@@ -2115,35 +2121,39 @@ public:
             W_e2m1, W_scales, X_e2m1, X_scales, Y_bf16, M, N, K, N, stream);
     }
 
-    // V10.6 Contiguous 2-Split NVFP4 Matmul (`ldc = N/2`, e.g. 2 x [M, 9216] for GDP `wqkv_gate`):
-    // Writes lower half [0..N/2) into contiguous `Y_lo [M, N/2]` and upper half [N/2..N) into
-    // contiguous `Y_hi [M, N/2]`, eliminating strided `ldc = 18432` epilogue stalls!
-    // Requires `(N & 255) == 0` so `N/2` is an exact multiple of 128 (clean 128x4 scale slice).
+    // V10.6 / V12 Contiguous 2-Split NVFP4 Matmul:
+    // Writes lower [0..N0) into contiguous `Y_lo [M, N0]` (`ldc = N0`) and upper [N0..N) into
+    // contiguous `Y_hi [M, N1]` (`ldc = N1`), eliminating strided `ldc = 18432/18560` epilogue stalls!
+    // Default `N_lo = -1` splits symmetrically (`N0 = N1 = N/2`, e.g. 2x9216 for N=18432);
+    // explicit `N_lo = 9216` splits fused N=18560 into contiguous `9216 + 9344` (both multiples of 128!).
     cublasStatus_t matmul_nvfp4_split2_to_bf16(
         const uint8_t* W_e2m1, const __nv_fp8_e4m3* W_scales, const float* d_scale_w,
         const uint8_t* X_e2m1, const __nv_fp8_e4m3* X_scales, const float* d_scale_x,
         __nv_bfloat16* Y_lo,
         __nv_bfloat16* Y_hi,
         int M, int N, int K,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        int N_lo = -1) {
 
-        if ((N & 255) != 0 || N > kNvfp4MaxN) return CUBLAS_STATUS_NOT_SUPPORTED;
-        const int N_half = N >> 1;
-        if (!can_run(M, N_half, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+        if (N <= 0 || N > kNvfp4MaxN) return CUBLAS_STATUS_NOT_SUPPORTED;
+        const int N0 = (N_lo > 0) ? N_lo : (N >> 1);
+        const int N1 = N - N0;
+        if (N0 <= 0 || N1 <= 0 || (N0 & 127) != 0 || (N1 & 127) != 0) return CUBLAS_STATUS_NOT_SUPPORTED;
+        if (!can_run(M, N0, K) || !can_run(M, N1, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
         if (!W_e2m1 || !W_scales || !d_scale_w || !X_e2m1 || !X_scales || !d_scale_x || !Y_lo || !Y_hi) {
             return CUBLAS_STATUS_INVALID_VALUE;
         }
 
         nvfp4_mul_scales_kernel<<<1, 1, 0, stream>>>(d_scale_w, d_scale_x, d_alpha_);
 
-        const size_t w_half_bytes = static_cast<size_t>(N_half) * (static_cast<size_t>(K) >> 1);
-        const size_t s_half_bytes = static_cast<size_t>(N_half) * nvfp4_pad4(K >> 4);
+        const size_t w0_bytes = static_cast<size_t>(N0) * (static_cast<size_t>(K) >> 1);
+        const size_t s0_bytes = static_cast<size_t>(N0) * nvfp4_pad4(K >> 4);
         cublasStatus_t st = run_single_matmul_strided(
-            W_e2m1, W_scales, X_e2m1, X_scales, Y_lo, M, N_half, K, N_half, stream);
+            W_e2m1, W_scales, X_e2m1, X_scales, Y_lo, M, N0, K, N0, stream);
         if (st != CUBLAS_STATUS_SUCCESS) return st;
         return run_single_matmul_strided(
-            W_e2m1 + w_half_bytes, W_scales + s_half_bytes,
-            X_e2m1, X_scales, Y_hi, M, N_half, K, N_half, stream);
+            W_e2m1 + w0_bytes, W_scales + s0_bytes,
+            X_e2m1, X_scales, Y_hi, M, N1, K, N1, stream);
     }
 
     // V9 Single-Pass Fused WHT16-NVFP4 GEMM (ZERO intermediate d_x_wht_bf16_, optional external-amax or pre-packed NVFP4 X!)
@@ -2181,9 +2191,10 @@ public:
             Y_bf16, eff_pad, W.N, W.K, stream, allow_n_split);
     }
 
-    // V10.6 Contiguous 2-Split Fused WHT16-NVFP4 GEMM for GDP `wqkv_gate` (`N=18432 -> 2x9216, ldc=9216`)!
+    // V10.6 / V12 Contiguous 2-Split Fused WHT16-NVFP4 GEMM for GDP `wqkv_gate` (`N=18432 -> 2x9216`)
+    // and fused `wqkv_gate+w_bd` (`N=18560 -> 9216 + 9344`, `N_lo=9216`)!
     // Packs X once into internal NVFP4 scratch (`M_pad` up to 8192 with ZERO reallocation) — or consumes
-    // external WideResid-emitted NVFP4 X directly — and writes two contiguous `[M_pad, N/2]` buffers `Y_lo`/`Y_hi`!
+    // external WideResid-emitted NVFP4 X directly — and writes two contiguous `[M_pad, N0]` / `[M_pad, N1]` buffers!
     cublasStatus_t gemm_nvfp4_wht16_split2_to_bf16(
         const Nvfp4PackedWeight& W,
         const __nv_bfloat16* X_bf16,
@@ -2198,18 +2209,21 @@ public:
         float external_amax_mult = 4.0f,
         const uint8_t* ext_x_e2m1 = nullptr,
         const __nv_fp8_e4m3* ext_x_scales = nullptr,
-        const float* ext_d_scale_x = nullptr) {
+        const float* ext_d_scale_x = nullptr,
+        int N_lo = -1) {
         const int eff_pad = (M_pad >= M_valid) ? M_pad : M_valid;
-        if (M_valid <= 0 || (W.N & 255) != 0 || W.N > kNvfp4MaxN) return CUBLAS_STATUS_NOT_SUPPORTED;
-        const int N_half = W.N >> 1;
-        if (!can_run(eff_pad, N_half, W.K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+        if (M_valid <= 0 || W.N <= 0 || W.N > kNvfp4MaxN) return CUBLAS_STATUS_NOT_SUPPORTED;
+        const int N0 = (N_lo > 0) ? N_lo : (W.N >> 1);
+        const int N1 = W.N - N0;
+        if (N0 <= 0 || N1 <= 0 || (N0 & 127) != 0 || (N1 & 127) != 0) return CUBLAS_STATUS_NOT_SUPPORTED;
+        if (!can_run(eff_pad, N0, W.K) || !can_run(eff_pad, N1, W.K)) return CUBLAS_STATUS_NOT_SUPPORTED;
         const bool use_ext = (ext_x_e2m1 != nullptr && ext_x_scales != nullptr && ext_d_scale_x != nullptr);
         if (!Y_lo || !Y_hi || (!use_ext && !reuse_x && !X_bf16)) return CUBLAS_STATUS_INVALID_VALUE;
         if (use_ext) {
             return matmul_nvfp4_split2_to_bf16(
                 W.w_e2m1, reinterpret_cast<const __nv_fp8_e4m3*>(W.s_ue4m3), W.d_global_scale,
                 ext_x_e2m1, ext_x_scales, ext_d_scale_x,
-                Y_lo, Y_hi, eff_pad, W.N, W.K, stream);
+                Y_lo, Y_hi, eff_pad, W.N, W.K, stream, N0);
         }
         if (!reuse_x) {
             if (!ensure_x_cap(eff_pad, W.K)) return CUBLAS_STATUS_ALLOC_FAILED;
@@ -2219,7 +2233,7 @@ public:
         return matmul_nvfp4_split2_to_bf16(
             W.w_e2m1, reinterpret_cast<const __nv_fp8_e4m3*>(W.s_ue4m3), W.d_global_scale,
             d_x_e2m1_, d_x_scales_, d_scale_x_,
-            Y_lo, Y_hi, eff_pad, W.N, W.K, stream);
+            Y_lo, Y_hi, eff_pad, W.N, W.K, stream, N0);
     }
 
     // V9 Single-Pass Fused ClampedReLU2 + WHT16 -> NVFP4 GEMM for Shared Expert / Dense W2!
@@ -2581,6 +2595,11 @@ private:
                 cublasLtMatmulPreferenceSetAttribute(
                     pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                     &workspace_bytes_, sizeof(workspace_bytes_));
+                const uint32_t red_mask =
+                    CUBLASLT_REDUCTION_SCHEME_NONE | CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+                cublasLtMatmulPreferenceSetAttribute(
+                    pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
+                    &red_mask, sizeof(red_mask));
                 cublasLtMatmulHeuristicResult_t heurs[16]{};
                 int returned = 0;
                 cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
@@ -2757,6 +2776,11 @@ private:
                 cublasLtMatmulPreferenceSetAttribute(
                     pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                     &workspace_bytes_, sizeof(workspace_bytes_));
+                const uint32_t red_mask =
+                    CUBLASLT_REDUCTION_SCHEME_NONE | CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+                cublasLtMatmulPreferenceSetAttribute(
+                    pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
+                    &red_mask, sizeof(red_mask));
 
                 cublasLtMatmulHeuristicResult_t heurs[64]{};
                 int returned = 0;
@@ -2821,6 +2845,11 @@ private:
         cublasLtMatmulPreferenceSetAttribute(
             pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
             &workspace_bytes_, sizeof(workspace_bytes_));
+        const uint32_t red_mask =
+            CUBLASLT_REDUCTION_SCHEME_NONE | CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+        cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
+            &red_mask, sizeof(red_mask));
         cublasLtMatmulHeuristicResult_t heurs[64]{};
         int returned = 0;
         cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
