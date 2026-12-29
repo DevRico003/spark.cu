@@ -963,6 +963,85 @@ int main(int argc, char** argv) {
                     static_cast<long long>(elapsed_ms));
     }
 
+    // 20. HTTP hardening: 413 body limit, Expect 100-continue, idle-client shutdown wakeup.
+    {
+        HttpServerConfig hcfg;
+        hcfg.host = "127.0.0.1";
+        hcfg.port = 0;
+        hcfg.model_id = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+        hcfg.max_body_bytes = 128;
+        hcfg.read_timeout_ms = 2000;
+        HttpServer srv_h(hcfg, tok, mock_gen);
+        int hport = srv_h.start(&err);
+        CHECK(hport > 0);
+
+        // 413 when Content-Length exceeds configured max_body_bytes.
+        {
+            std::string body(200, 'x');
+            std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                              "Content-Type: application/json\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\n\r\n" + body;
+            auto r = raw_http_call(hport, req);
+            CHECK(r.find("413 Payload Too Large") != std::string::npos);
+        }
+
+        // Expect: 100-continue emits interim 100 before reading the body.
+        {
+            const std::string body =
+                "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\","
+                "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+            std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                              "Content-Type: application/json\r\nExpect: 100-continue\r\n"
+                              "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n";
+            int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            CHECK(fd >= 0);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(static_cast<uint16_t>(hport));
+            ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+            CHECK(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+            CHECK(::send(fd, req.data(), req.size(), 0) == static_cast<ssize_t>(req.size()));
+            std::string interim;
+            char buf[2048];
+            while (interim.find("\r\n\r\n") == std::string::npos) {
+                ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                CHECK(n > 0);
+                interim.append(buf, static_cast<size_t>(n));
+            }
+            CHECK(interim.find("100 Continue") != std::string::npos);
+            CHECK(::send(fd, body.data(), body.size(), 0) == static_cast<ssize_t>(body.size()));
+            std::string resp;
+            while (resp.find("\r\n\r\n") == std::string::npos) {
+                ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                resp.append(buf, static_cast<size_t>(n));
+            }
+            CHECK(resp.find("200 OK") != std::string::npos);
+            ::close(fd);
+        }
+
+        // An idle/partial client must not block stop() indefinitely.
+        {
+            int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            CHECK(fd >= 0);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(static_cast<uint16_t>(hport));
+            ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+            CHECK(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+            const std::string partial = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n";
+            CHECK(::send(fd, partial.data(), partial.size(), 0) == static_cast<ssize_t>(partial.size()));
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            auto t0 = std::chrono::steady_clock::now();
+            srv_h.stop();
+            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - t0).count();
+            CHECK(ms < 1500);
+            ::close(fd);
+        }
+        std::printf("[PASS] HTTP hardening (413, Expect 100-continue, idle client stop wakeup)\n");
+    }
+
     std::printf("ALL HTTP/SSE SERVER TESTS PASSED!\n");
     return 0;
 }

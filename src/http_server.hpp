@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace chonk {
@@ -190,6 +191,8 @@ struct HttpServerConfig {
     bool serialize_generation = true;
     // Max incoming HTTP request body size (default 32 MiB to accommodate 1M token-ID completion prompts).
     size_t max_body_bytes = 32u * 1024u * 1024u;
+    // Per-recv socket read timeout for request headers/body (0 = no timeout).
+    int read_timeout_ms = 30000;
 };
 
 struct KvPoolMetrics {
@@ -314,6 +317,8 @@ private:
     std::mutex inflight_mutex_;
     std::condition_variable inflight_cv_;
     int32_t inflight_handlers_ = 0;
+    std::mutex client_fds_mutex_;
+    std::unordered_set<int> client_fds_;
 
     // Metrics
     int64_t start_time_ms_ = 0;
