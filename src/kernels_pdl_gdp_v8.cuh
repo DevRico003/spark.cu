@@ -9554,7 +9554,7 @@ static_assert(sizeof(TreeWySmemV12) <= 16384u, "TreeWySmemV12 must stay <= 16 Ki
 
 } // namespace detail_v12_treewy
 
-template <bool FP8_S, bool DEVMASK_TREE, bool SAVE_CACHE, bool FUSE_NORM>
+template <int STATE_FMT, bool DEVMASK_TREE, bool SAVE_CACHE, bool FUSE_NORM>
 __global__ void __launch_bounds__(128, (FUSE_NORM ? 2 : 3)) k_gdp_treewy_decode_v12_kernel(
     const __nv_bfloat16* __restrict__ qkvz,       // [M, qkvz_stride] BF16
     const __nv_bfloat16* __restrict__ ab,         // [M, ab_stride] BF16 (nullable -> qkvz + 18432)
@@ -9564,9 +9564,9 @@ __global__ void __launch_bounds__(128, (FUSE_NORM ? 2 : 3)) k_gdp_treewy_decode_
     const __nv_bfloat16* __restrict__ A_log,      // [24] BF16
     const __nv_bfloat16* __restrict__ dt_bias,    // [24] BF16
     const __nv_bfloat16* __restrict__ o_norm_w,   // [24 * 64] BF16 (used when FUSE_NORM)
-    const float* __restrict__         S_f32_in,   // [24, 64, 128] FP32 (when !FP8_S, read-only!)
-    const uint8_t* __restrict__       S_fp8_in,   // [24, 64, 128] FP8  (when FP8_S, read-only!)
-    const __half* __restrict__        S_sc_in,    // [24, 64]      FP16 (when FP8_S, read-only!)
+    const float* __restrict__         S_f32_in,   // [24, 64, 128] FP32 (when STATE_FMT==0, read-only!)
+    const uint8_t* __restrict__       S_fp8_in,   // [24, 64, 128] FP8  (when STATE_FMT==1, read-only!)
+    const __half* __restrict__        S_sc_in,    // [24, 64] FP16 scale (STATE_FMT==1) or [24, 64, 128] FP16 S (STATE_FMT==2)
     const __nv_bfloat16* __restrict__ conv_q_in,  // [24, 3, 128] BF16 (read-only!)
     const __nv_bfloat16* __restrict__ conv_k_in,  // [24, 3, 3, 128] BF16 (read-only!)
     const __nv_bfloat16* __restrict__ conv_v_in,  // [24, 3, 3, 64] BF16 (read-only!)
@@ -9974,7 +9974,7 @@ __global__ void __launch_bounds__(128, (FUSE_NORM ? 2 : 3)) k_gdp_treewy_decode_
     }
 
     float4 S_reg[8];
-    if constexpr (FP8_S) {
+    if constexpr (STATE_FMT == 1) {
         const uint32_t* s8_u32 = reinterpret_cast<const uint32_t*>(
             S_fp8_in + (static_cast<size_t>(h) * D_V + v_base) * D_QK);
         const __half* s8_sc = S_sc_in + static_cast<size_t>(h) * D_V + v_base;
@@ -9984,6 +9984,17 @@ __global__ void __launch_bounds__(128, (FUSE_NORM ? 2 : 3)) k_gdp_treewy_decode_
             const float sc = __half2float(ld_coh_f16(s8_sc + lv));
             const uint32_t q4 = ld_coh_u32(s8_u32 + lv * 32 + lane);
             S_reg[r] = unpack_fp8x4_scaled(q4, sc);
+        }
+    } else if constexpr (STATE_FMT == 2) {
+        const uint2* s16_u2 = reinterpret_cast<const uint2*>(
+            S_sc_in + (static_cast<size_t>(h) * D_V + v_base) * D_QK);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int lv = warp * 8 + r;
+            const uint2 h4 = ld_coh_u2(s16_u2 + lv * 32 + lane);
+            const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&h4.x));
+            const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&h4.y));
+            S_reg[r] = make_float4(f01.x, f01.y, f23.x, f23.y);
         }
     } else {
         const float4* S_in_f4 = reinterpret_cast<const float4*>(
@@ -10103,7 +10114,7 @@ inline cudaError_t launch_gdp_treewy_decode_v12(
         constexpr bool FN = decltype(fn_tag)::value;
         if constexpr (FN) {
             return launch_pdl_cluster2(enable_pdl, grid, block, 0u, stream,
-                k_gdp_treewy_decode_v12_kernel<false, DM, SC, true>,
+                k_gdp_treewy_decode_v12_kernel<0, DM, SC, true>,
                 qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
                 S_f32_in, static_cast<const uint8_t*>(nullptr), static_cast<const __half*>(nullptr),
                 conv_q_in, conv_k_in, conv_v_in,
@@ -10111,7 +10122,7 @@ inline cudaError_t launch_gdp_treewy_decode_v12(
                 qkvz_stride, ab_stride, pdl_mode, y_f32_out);
         } else {
             return launch_pdl(enable_pdl, grid, block, 0u, stream,
-                k_gdp_treewy_decode_v12_kernel<false, DM, SC, false>,
+                k_gdp_treewy_decode_v12_kernel<0, DM, SC, false>,
                 qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
                 S_f32_in, static_cast<const uint8_t*>(nullptr), static_cast<const __half*>(nullptr),
                 conv_q_in, conv_k_in, conv_v_in,
@@ -10188,7 +10199,7 @@ inline cudaError_t launch_gdp_treewy_decode_v12_fp8s(
         constexpr bool FN = decltype(fn_tag)::value;
         if constexpr (FN) {
             return launch_pdl_cluster2(enable_pdl, grid, block, 0u, stream,
-                k_gdp_treewy_decode_v12_kernel<true, DM, SC, true>,
+                k_gdp_treewy_decode_v12_kernel<1, DM, SC, true>,
                 qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
                 static_cast<const float*>(nullptr), S_fp8_in, S_sc_in,
                 conv_q_in, conv_k_in, conv_v_in,
@@ -10196,9 +10207,93 @@ inline cudaError_t launch_gdp_treewy_decode_v12_fp8s(
                 qkvz_stride, ab_stride, pdl_mode, y_f32_out);
         } else {
             return launch_pdl(enable_pdl, grid, block, 0u, stream,
-                k_gdp_treewy_decode_v12_kernel<true, DM, SC, false>,
+                k_gdp_treewy_decode_v12_kernel<1, DM, SC, false>,
                 qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
                 static_cast<const float*>(nullptr), S_fp8_in, S_sc_in,
+                conv_q_in, conv_k_in, conv_v_in,
+                y_out, cache_val, M, packed_parents_imm, d_packed_parents_u64, d_packed_parents_u32,
+                qkvz_stride, ab_stride, pdl_mode, y_f32_out);
+        }
+    };
+
+    auto dispatch_sc = [&](auto dm_tag, auto fn_tag) -> cudaError_t {
+        return has_cache ? run(dm_tag, std::true_type{}, fn_tag) : run(dm_tag, std::false_type{}, fn_tag);
+    };
+
+    if (do_fuse) {
+        return use_devmask ? dispatch_sc(std::true_type{}, std::true_type{})
+                           : dispatch_sc(std::false_type{}, std::true_type{});
+    }
+    cudaError_t err = use_devmask ? dispatch_sc(std::true_type{}, std::false_type{})
+                                  : dispatch_sc(std::false_type{}, std::false_type{});
+    if (err != cudaSuccess) return err;
+    if (skip_onorm_gated) return cudaSuccess;
+    return launch_pdl(enable_pdl,
+        dim3(detail_v8::H_HEADS, static_cast<unsigned int>((M + 3) >> 2)),
+        dim3(128u), 0u, stream,
+        k_gdp_rms_norm_gated_v8,
+        y_out, qkvz, o_norm_w, M, qkvz_stride, pdl_mode);
+}
+
+// 7c. Host launcher: FP16-state TreeWY-GDP (M <= 16, arbitrary topology, <= 16 KiB SMEM, 0 state writes!)
+inline cudaError_t launch_gdp_treewy_decode_v12_fp16s(
+    const __nv_bfloat16* qkvz,
+    const __nv_bfloat16* ab,
+    const __nv_bfloat16* q_conv_w,
+    const __nv_bfloat16* k_conv_w,
+    const __nv_bfloat16* v_conv_w,
+    const __nv_bfloat16* A_log,
+    const __nv_bfloat16* dt_bias,
+    const __nv_bfloat16* o_norm_w,
+    const __half*        S_fp16_in,
+    const __nv_bfloat16* conv_q_in,
+    const __nv_bfloat16* conv_k_in,
+    const __nv_bfloat16* conv_v_in,
+    __nv_bfloat16*       y_out,
+    int                  M,
+    uint64_t             packed_parents_imm = 0ULL,
+    const uint64_t*      d_packed_parents_u64 = nullptr,
+    const GdpDeltaCache* delta_cache = nullptr,
+    bool                 enable_pdl = true,
+    cudaStream_t         stream = nullptr,
+    int                  qkvz_stride = 18432,
+    int                  ab_stride = 96,
+    bool                 fuse_onorm_gated = false,
+    bool                 skip_onorm_gated = false,
+    const uint32_t*      d_packed_parents_u32 = nullptr,
+    float*               y_f32_out = nullptr)
+{
+    if (M <= 0) return cudaSuccess;
+    if (M > 16) return cudaErrorInvalidValue;
+    const uint32_t pdl_mode = enable_pdl ? 1u : 0u;
+    const bool has_cache = (delta_cache != nullptr) &&
+        (delta_cache->k_post != nullptr || delta_cache->v_post != nullptr ||
+         delta_cache->decay != nullptr  || delta_cache->beta != nullptr   ||
+         delta_cache->q_post != nullptr || delta_cache->raw_q != nullptr);
+    GdpDeltaCache cache_val = has_cache ? *delta_cache : GdpDeltaCache{};
+    const bool use_devmask = (d_packed_parents_u64 != nullptr) || (d_packed_parents_u32 != nullptr);
+    const bool do_fuse = fuse_onorm_gated && detail_v9_gdp::check_cluster2_supported();
+
+    const dim3 grid(2u, detail_v8::H_HEADS, 1u);
+    const dim3 block(128u);
+
+    auto run = [&](auto dm_tag, auto sc_tag, auto fn_tag) -> cudaError_t {
+        constexpr bool DM = decltype(dm_tag)::value;
+        constexpr bool SC = decltype(sc_tag)::value;
+        constexpr bool FN = decltype(fn_tag)::value;
+        if constexpr (FN) {
+            return launch_pdl_cluster2(enable_pdl, grid, block, 0u, stream,
+                k_gdp_treewy_decode_v12_kernel<2, DM, SC, true>,
+                qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
+                static_cast<const float*>(nullptr), static_cast<const uint8_t*>(nullptr), S_fp16_in,
+                conv_q_in, conv_k_in, conv_v_in,
+                y_out, cache_val, M, packed_parents_imm, d_packed_parents_u64, d_packed_parents_u32,
+                qkvz_stride, ab_stride, pdl_mode, y_f32_out);
+        } else {
+            return launch_pdl(enable_pdl, grid, block, 0u, stream,
+                k_gdp_treewy_decode_v12_kernel<2, DM, SC, false>,
+                qkvz, ab, q_conv_w, k_conv_w, v_conv_w, A_log, dt_bias, o_norm_w,
+                static_cast<const float*>(nullptr), static_cast<const uint8_t*>(nullptr), S_fp16_in,
                 conv_q_in, conv_k_in, conv_v_in,
                 y_out, cache_val, M, packed_parents_imm, d_packed_parents_u64, d_packed_parents_u32,
                 qkvz_stride, ab_stride, pdl_mode, y_f32_out);

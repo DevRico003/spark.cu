@@ -103,12 +103,19 @@ Copy `.env.example` to `.env` (gitignored) to customize paths or flags. Preceden
 | `SPARK_NO_GLOBAL_SAM` | `0` | Set `1` (`--no-global-sam`) for strict isolated benchmarks |
 | `SPARK_BITPLANE_INPLACE` | `0` | Set `1` for lower VRAM (`~55 GiB` instead of `~77 GiB`) |
 | `SPARK_NO_VISION` / `SPARK_EXTRA_FLAGS` | `0` / *(empty)* | Disable Pixtral Vision / pass extra CLI flags verbatim |
+| `SPARK_METRICS_NAMESPACE` | `spark_cu` | Prometheus prefix for spark-specific metrics (matches the direct binary default) — see [Observability](#observability--metrics) |
 | `SPARK_SAM_MIN_MATCH` / `SPARK_SAM_MIN_DRAFT` | `8` / `6` | Minimum SAM match/draft lengths during EAGLE/MTP decode |
 | `SPARK_SAM_GLOBAL_MIN_MATCH` | `8` | Separate minimum match length for the global SAM |
 | `SPARK_HYBRID_START_DFLASH` | `0` | Set `1` to start hybrid DFlash2/EAGLE decode in DFlash mode instead of EAGLE-first |
 | `SPARK_HYBRID_PROMOTE_MIN_ACC` / `SPARK_HYBRID_PROMOTE_STREAK` | `8` / `2` | Promote DFlash after consecutive rounds accepting at least this many tokens |
 | `SPARK_HYBRID_PROBE_SUM` | `2` | 3-round DFlash probe: demote when cumulative accepted tokens are at or below this |
-| `SPARK_MX_CHUNK_M` | `0` | Opt-in: chunk wide MXFP8 prefill GEMMs to this many rows (default `0` = off) |
+| `SPARK_MX_CHUNK_M` | `0` | Opt-in: chunk wide MXFP8 prefill GEMMs to this many rows (rounded down to a multiple of 16; `<16` disables); off by default |
+| `SPARK_V11_TREE_DFLASH` | `0` | Legacy 3-branch Tree-DFlash2 off by default (`1` enables); `SPARK_V11_TREE_STRUCT_BYPASS_EMA` default `6.0` |
+| `SPARK_V11_DFLASH_ROUTER` / `SPARK_V11_DFLASH_FAST` | `1` / `1` | Unified `{8,12,16}` dual-drafter router / FastNV4 DFlash decode path |
+| `SPARK_V11_DFLASH_FUSED_NV4` / `SPARK_V11_DFLASH_GRAPH_INGEST` | `1` / `1` | Fused NV4 DFlash / graphed tap ingest (empty env values keep defaults) |
+| `SPARK_V11_DOSA_DPOS` / `SPARK_V11_DOSA_SUPERBOX` / `SPARK_V11_DOSA_MIN_SEQ` | `1` / `1` / `8192` | DoSA++ runtime gates (long-context threshold in tokens) |
+| `SPARK_PREFILL_PREALLOC_CAP` / `SPARK_SKIP_PREFILL_WARMUP` | *(auto)* / `0` | Prefill scratch preallocation cap / skip load-time prefill warmup |
+| `SPARK_V11_PF_*` | *(preset)* | v11 prefill A/B toggles (Split-2 GDP, DSA MQA MXFP8, W2 T128 TMA, exact tap skip, dual-stream, `WHT16_SHW2/GDPWO` ...; empty string means default) |
 
 ### Recommended `.env` Configurations (KV Headroom)
 
@@ -124,6 +131,21 @@ The FP8 KV pool uses `~5.8 KiB/token` (`~11.6 GiB` per 2M tokens) and also holds
 Start with the row matching your expected concurrent long-context workload; lower `SPARK_MAX_BATCH` or `SPARK_MAX_SEQ` if unified memory is tight, or set `SPARK_BITPLANE_INPLACE=1` to free VRAM.
 
 ---
+
+## Observability — `/metrics`
+
+The server exposes Prometheus metrics at `GET /metrics` (default, `text/plain; version=0.0.4`) and the same counters/gauges as JSON at `GET /metrics?format=json` (or with `Accept: application/json`):
+
+```bash
+curl http://127.0.0.1:8080/metrics
+curl 'http://127.0.0.1:8080/metrics?format=json'
+```
+
+`vllm:*` histograms (`time_to_first_token_seconds`, `e2e_request_latency_seconds`, `request_queue_time_seconds`, `request_decode_time_seconds`, `request_prompt_tokens`, `request_generation_tokens`), `request_success`, and `kv_cache_usage_perc` use the served `model_name` label, as does the per-request prefill histogram under `<ns>_request_prefill_time_seconds`. The unlabelled SparkDash metrics `vllm:num_requests_running`, `vllm:num_requests_waiting`, `vllm:prompt_tokens_total`, `vllm:prompt_tokens_cached_total`, `vllm:request_prefill_kv_computed_tokens_sum`, `vllm:generation_tokens_total`, and `vllm:spec_decode_draft_acceptance_rate` are emitted bare only (single form, so `sum()` queries don't double-count). The upstream unlabelled `vllm:request_prefill_time_seconds` `summary` (`_count`/`_sum` from live timed prefills) is kept under its own name; the completed-request prefill histogram lives under `<ns>_request_prefill_time_seconds`, so each family has a single `# TYPE`. TTFT and e2e histograms only count successful requests, so their `_count` values stay paired on errors. Spark-specific gauges/counters (requests, scheduler slots, MTP, KV pool, throughput) use the configurable namespace prefix below.
+
+The namespace is set with `--metrics-namespace <name>` (or `SPARK_METRICS_NAMESPACE` in `.env` / `launch.sh`, default `spark_cu`); it prefixes only spark-specific metrics (`<name>_requests_total`, `<name>_scheduler_active_slots`, …), never `vllm:*`. Names are sanitized: characters other than `[A-Za-z0-9_:]` become `_`, trailing `_` are stripped, and an empty or leading-digit name falls back to `spark_cu` (the default). When the namespace is `vllm`, the five `vllm:*` aliases that report the same values as `vllm_*` spark metrics (`num_requests_running`, `num_requests_waiting`, `prompt_tokens_total`, `generation_tokens_total`, `spec_decode_draft_acceptance_rate`) and the legacy bare `kv_pool_used_tokens` / `chonk_uptime_seconds` aliases are hidden, so each value has one name; `vllm:*` histograms, `request_success`, and `kv_cache_usage_perc` are always emitted.
+
+Per-request stderr logging is opt-in only (off by default, to keep the request hot path clean): set `SPARK_REQUEST_LOG=1` to print one `[spark.cu] req …` line per request.
 
 ## Core Engineering Breakthroughs (`v10.0` -> `v11.0`)
 
@@ -169,7 +191,9 @@ make test_scheduler
 # 1. Host & CUDA unit tests (all pass with 0 warnings on GB10)
 make test_scratch_policy && ./build/test_scratch_policy
 make test_mtp_adaptive && ./build/test_mtp_adaptive
+make test_v11_env_chunk && ./build/test_v11_env_chunk
 make test_suffix_automaton && ./build/test_suffix_automaton
+make test_scheduler && ./build/test_scheduler /path/to/tekken.json
 make test_router_bias_fix && ./build/test_router_bias_fix
 
 # 2. Tech2Wild 10-Category & SparkDash C1..C32

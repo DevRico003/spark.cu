@@ -26,7 +26,7 @@
 #   v9-lossless / v9-lossless-turbo / v9-exact / v7-lossless / v7-turbo / v6-crown / v6-lossless / v6-turbo
 #
 # Optional env vars / .env keys:
-#   SPARK_HOST=0.0.0.0 SPARK_MAX_SEQ=1048576 SPARK_KV_TOKENS=2097152 SPARK_MAX_BATCH=8 SPARK_BATCH_MTP=8
+#   SPARK_HOST=0.0.0.0 SPARK_METRICS_NAMESPACE=spark_cu SPARK_MAX_SEQ=1048576 SPARK_KV_TOKENS=2097152 SPARK_MAX_BATCH=8 SPARK_BATCH_MTP=8
 #   DFLASH_DIR=./models/NemoChonk-Nano-95B-A7B-DFlash2 SPARK_DFLASH_BLOCK=16 SPARK_NO_GLOBAL_SAM=0 SPARK_NO_VISION=0 SPARK_BITPLANE_INPLACE=0
 set -euo pipefail
 
@@ -232,6 +232,9 @@ if [ "${SPARK_FREE_MXFP4_PREFILL:-0}" = "1" ]; then
 fi
 if [ "${SPARK_BITPLANE_INPLACE:-0}" = "1" ]; then
   EXTRA+=(--w1-bitplane-inplace)
+fi
+if [ -n "${SPARK_METRICS_NAMESPACE:-}" ]; then
+  EXTRA+=(--metrics-namespace "$SPARK_METRICS_NAMESPACE")
 fi
 if [ -n "${SPARK_EXTRA_FLAGS:-}" ]; then
   read -r -a CUSTOM_FLAGS <<< "$SPARK_EXTRA_FLAGS"

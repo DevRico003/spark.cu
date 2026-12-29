@@ -556,7 +556,8 @@ struct EngineOptions {
         } else if (name == "v11-crown") {
             // V11-Crown Zero-Extra-File Frontier Champion:
             //   - Edge-protected adaptive routing (k_min=6, sched=6) + fast W2 3-tier shortlist LM head
-            //   - Prefill-only 19-step MSE WHT16-NVFP4 shadows on 24/28 smooth shared_w2 + 24/32 smooth GDP wo (decode T<=64 stays 100% exact FP8!)
+            //   - Prefill 12K+ core; optional WHT16-NVFP4 prefill shadows are disabled by default in v11
+            //     presets (opt in via SPARK_V11_PF_WHT16_SHW2=1 / GDPWO=1; decode T<=64 stays exact FP8)
             //   - DFlash2 defaults to B=16 ({8, 12, 16} adaptive router ladder); 0 extra quant files!
             o = from_preset("v10-crown");
             o.cert_lm_head = false;
@@ -566,7 +567,7 @@ struct EngineOptions {
         } else if (name == "v11-turbo") {
             // V11-Turbo NonMoE Hessian-FITQ + Native MXFP4 MoE Champion (1.15 GiB patch, 12/12 Quality, 20/20 Fidelity):
             //   - Pair with --fitq-eora v11_fitq_nonmoe_hessian_patch.bin (only 1.15 GiB VRAM; MoE stays native MXFP4!)
-            //   - Includes edge-protected adaptive routing (k_min=6) + fitq_max_m=16 single-read + Prefill 12.2K+ WHT16 shadows + DoSA++ + DFlash2 B=16!
+            //   - Includes edge-protected adaptive routing (k_min=6) + fitq_max_m=16 single-read + Prefill 12.2K+ core (WHT16 shadows off by default) + DoSA++ + DFlash2 B=16!
             o = from_preset("v10-fitq-turbo");
             o.cert_lm_head = false;
             o.v11_pf_wht16_shadows = false;

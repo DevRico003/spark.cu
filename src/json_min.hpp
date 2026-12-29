@@ -208,25 +208,52 @@ private:
                     case 'r':  out.push_back('\r'); break;
                     case 't':  out.push_back('\t'); break;
                     case 'u': {
+                        auto try_parse_hex4 = [&](size_t off, uint32_t& val) -> bool {
+                            if (off + 4 > len_) return false;
+                            uint32_t v = 0;
+                            for (size_t i = 0; i < 4; ++i) {
+                                char h = data_[off + i];
+                                v <<= 4;
+                                if (h >= '0' && h <= '9') v |= static_cast<uint32_t>(h - '0');
+                                else if (h >= 'a' && h <= 'f') v |= static_cast<uint32_t>(10 + h - 'a');
+                                else if (h >= 'A' && h <= 'F') v |= static_cast<uint32_t>(10 + h - 'A');
+                                else return false;
+                            }
+                            val = v;
+                            return true;
+                        };
                         if (pos_ + 4 > len_) throw std::runtime_error("json: short \\u escape");
                         uint32_t cp = 0;
-                        for (int i = 0; i < 4; ++i) {
-                            char h = next();
-                            cp <<= 4;
-                            if (h >= '0' && h <= '9') cp |= static_cast<uint32_t>(h - '0');
-                            else if (h >= 'a' && h <= 'f') cp |= static_cast<uint32_t>(10 + h - 'a');
-                            else if (h >= 'A' && h <= 'F') cp |= static_cast<uint32_t>(10 + h - 'A');
-                            else throw std::runtime_error("json: invalid hex in \\u escape");
+                        if (!try_parse_hex4(pos_, cp)) {
+                            throw std::runtime_error("json: invalid hex in \\u escape");
                         }
-                        if (cp < 0x80) {
+                        pos_ += 4;
+                        if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                            uint32_t lo = 0;
+                            if (pos_ + 6 <= len_ && data_[pos_] == '\\' && data_[pos_ + 1] == 'u'
+                                && try_parse_hex4(pos_ + 2, lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
+                                pos_ += 6;
+                                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                            } else {
+                                cp = 0xFFFDu;
+                            }
+                        } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                            cp = 0xFFFDu;
+                        }
+                        if (cp < 0x80u) {
                             out.push_back(static_cast<char>(cp));
-                        } else if (cp < 0x800) {
-                            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                        } else if (cp < 0x800u) {
+                            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+                            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                        } else if (cp < 0x10000u) {
+                            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+                            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
                         } else {
-                            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-                            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+                            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+                            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
                         }
                         break;
                     }

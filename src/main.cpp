@@ -9,6 +9,8 @@
 #include "mtp_adaptive.hpp"
 #include "vision.hpp"
 #include "prefix_plan.hpp"
+#include "env_utils.hpp"
+#include "content_hint.hpp"
 #include "cpu_affinity.hpp"
 
 #include <cuda_runtime.h>
@@ -35,24 +37,11 @@
 
 static std::atomic<bool> g_stop_requested{false};
 
-// Issue #21 safe env parsing helpers: treat nullptr and empty string "" as unset -> def.
-static inline bool env_bool(const char* name, bool def) {
-    const char* e = std::getenv(name);
-    if (!e || !e[0]) return def;
-    return std::atoi(e) != 0;
-}
-
-static inline int env_int(const char* name, int def) {
-    const char* e = std::getenv(name);
-    if (!e || !e[0]) return def;
-    return std::atoi(e);
-}
-
-static inline float env_float(const char* name, float def) {
-    const char* e = std::getenv(name);
-    if (!e || !e[0]) return def;
-    return static_cast<float>(std::atof(e));
-}
+// Issue #21 safe env parsing helpers live in env_utils.hpp.
+using chonk::env_bool;
+using chonk::env_int;
+using chonk::env_float;
+using chonk::env_is_set;
 
 // Cap a decode round to both max_tokens and the remaining Think-Guard budget so a
 // multi-token/speculative round can never cross the hard thinking budget. If it
@@ -1920,7 +1909,7 @@ public:
         if (B <= 0) return results;
         for (int b = 0; b < B; ++b) {
             if (active_slots[b].force_close_think) {
-                slots_[active_slots[b].slot_id].think_ended = true;
+                slots_[active_slots[b].slot_id].content_hint.mark_forced_think_close();
             }
         }
 
@@ -2049,6 +2038,8 @@ public:
                     for (int j = 0; j < n_emit; ++j) {
                         if (emitted[j] == eos_id) { n_emit = j + 1; break; }
                     }
+                    n_emit = chonk::truncate_spec_emit_for_think_budget(
+                        emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
                     ss.observe_content_hint(tok_, emitted, n_emit);
                     eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, K + 1);
                     if (eng_.dflash_loaded() && eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_staged_taps)) {
@@ -2119,6 +2110,8 @@ public:
                 for (int j = 0; j < n_emit; ++j) {
                     if (emitted[j] == eos_id) { n_emit = j + 1; break; }
                 }
+                n_emit = chonk::truncate_spec_emit_for_think_budget(
+                    emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
                 eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, m_ver);
                 ss.mtp_pos += ss.n_sync;
                 for (int j = 0; j < n_emit; ++j) {
@@ -2170,6 +2163,8 @@ public:
                 for (int j = 0; j < n_emit; ++j) {
                     if (emitted[j] == eos_id) { n_emit = j + 1; break; }
                 }
+                n_emit = chonk::truncate_spec_emit_for_think_budget(
+                    emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
                 eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, k_drafted + 1);
                 eng_.peagle3_sync_slot(sd.slot_id, n_emit, ss.peagle3_ctx_len,
                                        eng_.peagle3_is_ar() ? verify_toks : nullptr, true);
@@ -2390,6 +2385,8 @@ public:
                 for (int j = 0; j < n_emit; ++j) {
                     if (emitted[j] == eos_id) { n_emit = j + 1; break; }
                 }
+                n_emit = chonk::truncate_spec_emit_for_think_budget(
+                    emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
                 if (use_tree_now) {
                     bool path_is_identity = true;
                     uint64_t packed_path = 0ULL;
@@ -2597,6 +2594,8 @@ public:
                 for (int j = 0; j < n_emit; ++j) {
                     if (emitted[j] == eos_id) { n_emit = j + 1; break; }
                 }
+                n_emit = chonk::truncate_spec_emit_for_think_budget(
+                    emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
 
                 int win_node = alt_won ? ((n_emit >= 2) ? alt_idx : 0) : (n_emit - 1);
                 const uint32_t tree_path = (alt_won && n_emit >= 2) ? (static_cast<uint32_t>(alt_idx) << 4) : 0u;
@@ -2656,6 +2655,8 @@ public:
                 for (int j = 0; j < n_emit; ++j) {
                     if (emitted[j] == eos_id) { n_emit = j + 1; break; }
                 }
+                n_emit = chonk::truncate_spec_emit_for_think_budget(
+                    emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
                 const int win_node = (n_emit >= 1 && commit_idx[n_emit - 1] >= 0) ? commit_idx[n_emit - 1] : 0;
                 // Truncate accepted_path to n_emit nibbles if clamped by max_rem/EOS
                 const uint32_t trunc_mask = (n_emit >= 3) ? 0xFFFu : ((n_emit == 2) ? 0xFFu : 0xFu);
@@ -2719,6 +2720,8 @@ public:
                 for (int j = 0; j < n_emit; ++j) {
                     if (emitted[j] == eos_id) { n_emit = j + 1; break; }
                 }
+                n_emit = chonk::truncate_spec_emit_for_think_budget(
+                    emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
                 int win_node = alt_won ? ((n_emit >= 2) ? 4 : 0) : (n_emit - 1);
                 const uint32_t tree_path = (alt_won && n_emit >= 2) ? (4u << 4) : 0u;
                 eng_.commit_gdp_tree_slot(sd.slot_id, n_emit, tree_path, win_node, 5);
@@ -2819,6 +2822,8 @@ public:
                 for (int j = 0; j < n_emit; ++j) {
                     if (emitted[j] == eos_id) { n_emit = j + 1; break; }
                 }
+                n_emit = chonk::truncate_spec_emit_for_think_budget(
+                    emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
                 ss.observe_content_hint(tok_, emitted, n_emit);
                 if (dyn_mode == 1) {
                     int win_node = alt_won ? ((n_emit >= 2) ? 4 : 0) : (n_emit - 1);
@@ -2840,8 +2845,8 @@ public:
                     static const bool v11_df_router = env_bool("SPARK_V11_DFLASH_ROUTER", true);
                     static const int promote_min_acc = env_int("SPARK_HYBRID_PROMOTE_MIN_ACC", 8);
                     static const int promote_streak = env_int("SPARK_HYBRID_PROMOTE_STREAK", 2);
-                    const bool json_promote = ss.json_promote_pending;
-                    ss.json_promote_pending = false;
+                    const bool json_promote = ss.content_hint.json_promote_pending;
+                    ss.content_hint.json_promote_pending = false;
                     bool promote_df = false;
                     if (v11_df_router || ss.hybrid_ctrl.evict_prose_enabled) {
                         static const int eagle_promo_mode = env_int("SPARK_V11_EAGLE_PROMO_MODE", 0);
@@ -2971,6 +2976,8 @@ public:
                 for (int j = 0; j < n_emit; ++j) {
                     if (emitted[j] == eos_id) { n_emit = j + 1; break; }
                 }
+                n_emit = chonk::truncate_spec_emit_for_think_budget(
+                    emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
                 if (used_tree == 0) {
                     eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, 5);
                 } else {
@@ -3044,6 +3051,8 @@ public:
                 for (int j = 0; j < n_emit; ++j) {
                     if (emitted[j] == eos_id) { n_emit = j + 1; break; }
                 }
+                n_emit = chonk::truncate_spec_emit_for_think_budget(
+                    emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
                 eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, k_drafted + 1);
                 ss.mtp_pos += ss.n_sync;
                 for (int j = 0; j < n_emit; ++j) {
@@ -3137,6 +3146,8 @@ public:
                 for (int j = 0; j < n_emit; ++j) {
                     if (emitted[j] == eos_id) { n_emit = j + 1; break; }
                 }
+                n_emit = chonk::truncate_spec_emit_for_think_budget(
+                    emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
                 eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, eff_k + 1);
                 ss.mtp_pos += ss.n_sync;
                 for (int j = 0; j < n_emit; ++j) {
@@ -3452,6 +3463,10 @@ public:
             for (int i = 0; i < n_emit; ++i) {
                 if (emitted[i] == eos_id) { n_emit = i + 1; break; }
             }
+            n_emit = chonk::truncate_spec_emit_for_think_budget(
+                emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+
+            ss.observe_content_hint(tok_, emitted, n_emit);
 
             // Raw accepted/proposed is draft-quality signal: continuing rounds have
             // n_emit == n_acc + 1 (emitted and raw acceptance match); truncation only occurs on
@@ -3657,11 +3672,8 @@ private:
         int last_snapped_len = 0;
         int chunk_initial_cached = 0;
         bool chunk_mtp_cache_valid = false;
-        bool think_ended = false;
-        bool content_hint_checked = false;
-        bool json_promote_pending = false;
         bool dflash_json_burst = false;
-        std::string content_sniff;
+        chonk::ContentHintState content_hint;
         chonk::HybridDrafterController hybrid_ctrl;
         chonk::MtpAcceptanceEma mtp_accept_ema;
         int32_t sync_toks[chonk::NemoChonkEngine::kMaxVerifySlots] = {};
@@ -3705,25 +3717,8 @@ private:
         }
 
         void observe_content_hint(const chonk::TekkenTokenizer& tok, const int32_t* emitted, int n_emit) {
-            if (content_hint_checked) return;
-            const int32_t think_end_tok = tok.special().think_end;
-            for (int j = 0; j < n_emit && !content_hint_checked; ++j) {
-                const int32_t tk = emitted[j];
-                if (!think_ended) {
-                    if (tk == think_end_tok) think_ended = true;
-                    continue;
-                }
-                if (tk == think_end_tok) continue;
-                const std::string piece = tok.decode(&tk, 1, true);
-                if (!piece.empty()) {
-                    content_sniff += piece;
-                    const size_t q = content_sniff.find_first_not_of(" \t\r\n");
-                    if (q != std::string::npos) {
-                        content_hint_checked = true;
-                        json_promote_pending = (content_sniff[q] == '[' || content_sniff[q] == '{');
-                    }
-                }
-            }
+            content_hint.observe(tok.special().think_end, emitted, n_emit,
+                                 [&](int32_t tk) { return tok.decode(&tk, 1, true); });
         }
 
         void reset_fields() {
@@ -3761,11 +3756,8 @@ private:
             last_snapped_len = 0;
             chunk_initial_cached = 0;
             chunk_mtp_cache_valid = false;
-            think_ended = false;
-            content_hint_checked = false;
-            json_promote_pending = false;
             dflash_json_burst = false;
-            content_sniff.clear();
+            content_hint.reset();
             mtp_accept_ema.reset();
             std::memset(sync_toks, 0, sizeof(sync_toks));
             processed_tokens.clear();
@@ -3786,7 +3778,9 @@ private:
                                          const chonk::SamplingParams& sampling) const {
         const bool prompt_ends_with_think =
             !prompt_toks.empty() && prompt_toks.back() == tok_.special().think;
-        ss.think_ended = (!prompt_ends_with_think && first_tok != tok_.special().think);
+        if (!prompt_ends_with_think && first_tok != tok_.special().think) {
+            ss.content_hint.mark_forced_think_close();
+        }
         ss.observe_content_hint(tok_, &first_tok, 1);
         static const bool df_hybrid_env = env_bool("SPARK_HYBRID_DFLASH", true);
         const bool hybrid_dflash = (df_hybrid_env && ss.use_mtp && eng_.options().load_mtp &&
@@ -3794,7 +3788,7 @@ private:
                                     sampling.temperature <= 0.0f &&
                                     eng_.options().spec_tree_nodes == 0 && !eng_.options().mtp_while &&
                                     eng_.options().max_mtp_depth < 2);
-        if (ss.json_promote_pending && hybrid_dflash && eng_.dflash_loaded()) {
+        if (ss.content_hint.json_promote_pending && hybrid_dflash && eng_.dflash_loaded()) {
             ss.prefer_dflash = true;
             ss.dflash_cur_block = eng_.dflash_block_size();
             ss.dflash_ema_acc = 6.5f;
@@ -3806,7 +3800,7 @@ private:
             ss.dflash_low_streak = 0;
             ss.dflash_marginal_streak = 0;
             ss.dflash_rounds_in_burst = 0;
-            ss.json_promote_pending = false;
+            ss.content_hint.json_promote_pending = false;
         }
     }
 
@@ -3850,6 +3844,7 @@ int main(int argc, char** argv) {
     std::string host = "0.0.0.0";
     int port = 8091;
     std::string model_id = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+    std::string metrics_namespace = "spark_cu";
     chonk::EngineOptions opts;
     bool set_fast_lm = false, val_fast_lm = false;
     bool set_max_mtp = false; int val_max_mtp = 0;
@@ -4257,6 +4252,7 @@ int main(int argc, char** argv) {
         else if (a == "--served-model-name" && i + 1 < argc) model_id = argv[++i];
         else if (a == "--canonical-tools") { canonical_tools = true; set_canonical_tools = true; }
         else if (a == "--no-canonical-tools") { canonical_tools = false; set_canonical_tools = true; }
+        else if (a == "--metrics-namespace" && i + 1 < argc) metrics_namespace = argv[++i];
         else {
             const bool is_help = (a == "--help" || a == "-h");
             std::fprintf(is_help ? stdout : stderr,
@@ -4269,6 +4265,7 @@ int main(int argc, char** argv) {
                 "       [--gdp-state-fp8|--gdp-state-fp32] [--fuse-onorm-gated|--no-fuse-onorm-gated] [--w2-cluster4] [--w2-mlp768] [--mtp-morph|--no-mtp-morph] [--mtp-morph-tau <f>] [--mtp-while] [--peagle3 <path.safetensors>]\n"
                 "       [--moe-adaptive-ratio <f>] [--moe-layer-schedule 0..6] [--moe-adaptive-mass 0..1]\n"
                 "       [--max-batch 1..64] [--kv-tokens N] [--draft-vocab N] [--no-vision] [--vision-fp8|--no-vision-fp8] [--no-think-guard]\n"
+                "       [--metrics-namespace <name>]\n"
                 "       [--sparse-w2|--no-sparse-w2] [--relu2-tau <f>] [--gdp-v8|--no-gdp-v8] [--pdl|--no-pdl]\n"
                 "       [--prefill-v8|--no-prefill-v8] [--dsa-v8|--no-dsa-v8] [--vmm-kv|--no-vmm-kv]\n"
                 "       [--keep-gdp-wo-fp8|--no-keep-gdp-wo-fp8] [--keep-last-dense-fp8|--no-keep-last-dense-fp8]\n"
@@ -4455,6 +4452,7 @@ int main(int argc, char** argv) {
             scfg.host = host;
             scfg.port = port;
             scfg.model_id = model_id;
+            scfg.metrics_namespace = metrics_namespace;
             scfg.max_model_len = opts.max_seq_len;
             scfg.serialize_generation = (max_batch <= 1);
             scfg.canonical_tools = canonical_tools;

@@ -36,6 +36,12 @@ struct SlotDescriptor {
     // Remaining thinking tokens before the hard budget; >=0 caps multi-token rounds before commit
     // so the forced [/THINK] always starts and is fed in its own round. -1 = uncapped.
     int32_t remaining_think_tokens = -1;
+    // Pre-entry Think-Guard cap when not yet inside [THINK] under a finite budget (>=0,
+    // including 0 for enforce_zero_budget / reasoning_effort="none"): speculative backends
+    // truncate rounds containing `think_start_token_id` to at most `think_budget_on_start`
+    // tokens after it BEFORE committing GPU GDP/KV state. -1 = disabled / already in thinking.
+    int32_t think_start_token_id = -1;
+    int32_t think_budget_on_start = -1;
 };
 
 struct PrefillResult {
@@ -271,6 +277,19 @@ public:
     void snapshot_tokens(TokenCounters& out) const override;
     uint64_t waiting_count() const override {
         return waiting_count_.load(std::memory_order_relaxed);
+    }
+    SchedulerTelemetry telemetry() const override {
+        SchedulerTelemetry t;
+        t.active_slots = active_slots_count_.load(std::memory_order_relaxed);
+        t.prefilling_slots = prefilling_slots_count_.load(std::memory_order_relaxed);
+        t.waiting_requests = waiting_count_.load(std::memory_order_relaxed);
+        t.total_admitted = total_admitted_.load(std::memory_order_relaxed);
+        t.total_completed = total_completed_.load(std::memory_order_relaxed);
+        t.total_cancelled = total_cancelled_.load(std::memory_order_relaxed);
+        t.total_failed = total_failed_.load(std::memory_order_relaxed);
+        t.total_batch_steps = total_batch_steps_.load(std::memory_order_relaxed);
+        t.max_concurrent_batch_observed = max_concurrent_batch_.load(std::memory_order_relaxed);
+        return t;
     }
     bool compute_prompt_logprobs(const std::vector<int32_t>& prompt_ids,
                                  PromptLogprobsResult& out) override;
