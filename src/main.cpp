@@ -681,6 +681,7 @@ static void run_generation_core(
             chonk::DFlashConfOut df_conf{};
             int n_acc = 0;
 
+            const auto df_t0 = std::chrono::steady_clock::now();
             if (greedy) {
                 eng.step_dflash_fused_c1(0, next_tok, kv_pos, df_pending_ingest, B, 0.0f, 0ULL, allow_shortlist,
                                          verify_toks, target, nullptr, nullptr, nullptr, nullptr, &df_conf);
@@ -709,6 +710,8 @@ static void run_generation_core(
                     emitted[K] = sample_from_probs(probs_buf, rng);
                 }
             }
+            const float df_round_ms = std::chrono::duration<float, std::milli>(
+                std::chrono::steady_clock::now() - df_t0).count();
 
             stats.mtp_proposed += K;
             stats.mtp_accepted += n_acc;
@@ -716,7 +719,9 @@ static void run_generation_core(
                 if (v12_evict && df_B_cfg >= 4) {
                     df_ctrl.state.dflash_cur_block = df_cur_block;
                     df_ctrl.state.dflash_ema_acc = df_ema_acc;
-                    df_ctrl.on_dflash_round(n_acc, B, df_conf.e_acc, df_conf.tail_surv, df_conf.e_acc_proj15);
+                    df_ctrl.on_dflash_round(
+                        n_acc, B, df_conf.e_acc, df_conf.tail_surv, df_conf.e_acc_proj15,
+                        df_conf.top1_probs, df_conf.valid_len, df_round_ms);
                     df_cur_block = df_ctrl.state.dflash_cur_block;
                     df_ema_acc = df_ctrl.state.dflash_ema_acc;
                 } else if (v11_df_router && df_B_cfg >= 8) {
@@ -2247,6 +2252,7 @@ public:
                      ss.dflash_probe_rounds == 0 && !ss.dflash_json_burst &&
                      !(df_B >= 16 && df_tree_struct_bypass_ema > 0.0f && ss.dflash_ema_acc >= df_tree_struct_bypass_ema));
                 bool used_eagle_alt_now = false;
+                const auto df_t0 = std::chrono::steady_clock::now();
 
                 if (use_tree_now) {
                     int8_t node_parents[16] = {};
@@ -2425,6 +2431,8 @@ public:
                         emitted[K] = sample_from_probs(probs, ss.rng);
                     }
                 }
+                const float df_round_ms = std::chrono::duration<float, std::milli>(
+                    std::chrono::steady_clock::now() - df_t0).count();
 
                 int n_emit = std::min(n_acc + 1, max_rem);
                 for (int j = 0; j < n_emit; ++j) {
@@ -2432,6 +2440,13 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                ss.observe_content_hint(tok_, emitted, n_emit);
+                if (ss.content_hint.json_promote_pending) {
+                    ss.content_hint.json_promote_pending = false;
+                    ss.dflash_json_burst = true;
+                    ss.dflash_cur_block = df_B_cfg;
+                    ss.sync_to_hybrid_ctrl();
+                }
                 if (use_tree_now) {
                     bool path_is_identity = true;
                     uint64_t packed_path = 0ULL;
@@ -2464,7 +2479,8 @@ public:
                     ss.hybrid_ctrl.probe_sum_limit = probe_sum_limit;
                     const bool demote_df = ss.hybrid_ctrl.on_dflash_round(
                         n_acc, df_B,
-                        df_conf.e_acc, df_conf.tail_surv, df_conf.e_acc_proj15);
+                        df_conf.e_acc, df_conf.tail_surv, df_conf.e_acc_proj15,
+                        df_conf.top1_probs, df_conf.valid_len, df_round_ms);
                     ss.sync_from_hybrid_ctrl();
                     if (demote_df) {
                         // Always zero-overhead tap staging (0.004 ms) & NEVER reset ss.mtp_pos (100% NoPE KV preserved!)
@@ -2826,10 +2842,13 @@ public:
                 int m_ver = 5;
                 int32_t verify_toks[12] = {};
                 int32_t target_toks[12] = {};
+                const auto eg_t0 = std::chrono::steady_clock::now();
                 eng_.step_mtp_dyn_morph_c1(
                     sd.slot_id, ss.sync_toks, ss.n_sync, sd.last_token,
                     sd.kv_pos, ss.mtp_pos, ss.allow_shortlist,
                     &dyn_mode, &m_ver, verify_toks, target_toks);
+                const float eg_round_ms = std::chrono::duration<float, std::milli>(
+                    std::chrono::steady_clock::now() - eg_t0).count();
 
                 int32_t emitted[12] = {};
                 int32_t path_fed[12] = {};
@@ -2902,7 +2921,7 @@ public:
                         ss.hybrid_ctrl.promo_mode = eagle_promo_mode;
                         ss.hybrid_ctrl.promote_min_acc = promote_min_acc;
                         ss.hybrid_ctrl.promote_streak = promote_streak;
-                        promote_df = ss.hybrid_ctrl.on_eagle_round(n_acc, json_promote);
+                        promote_df = ss.hybrid_ctrl.on_eagle_round(n_acc, json_promote, eg_round_ms);
                         ss.sync_from_hybrid_ctrl();
                     } else {
                         if (ss.dflash_cooldown > 0 && !json_promote) {
@@ -3985,7 +4004,7 @@ private:
             ss.prefer_dflash = true;
             ss.dflash_cur_block = eng_.dflash_block_size();
             ss.dflash_ema_acc = 6.5f;
-            ss.dflash_probe_rounds = 3;
+            ss.dflash_probe_rounds = ss.hybrid_ctrl.evict_prose_enabled ? 0 : 3;
             ss.dflash_probe_acc = 0;
             ss.dflash_json_burst = true;
             ss.dflash_cooldown = 0;
@@ -3993,6 +4012,7 @@ private:
             ss.dflash_low_streak = 0;
             ss.dflash_marginal_streak = 0;
             ss.dflash_rounds_in_burst = 0;
+            ss.sync_to_hybrid_ctrl();
             ss.content_hint.json_promote_pending = false;
         }
     }

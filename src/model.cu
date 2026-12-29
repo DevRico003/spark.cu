@@ -10090,8 +10090,12 @@ void NemoChonkEngine::run_moe(
         }
     }
     const bool has_sparse_or_fitq = (w.has_w2_col || use_fitq_w1 || use_fitq_w2);
+    const int pa_e_budget_layer = (pa_moe_spec_active_ && moe_slot >= 0 && !is_mtp)
+        ? compute_pa_spec_e_budget(moe_slot, v12_pa_edge_budget(), v12_pa_int_budget(), cfg_.num_moe_layers)
+        : 0;
     const bool pa_moe_spec_now = pa_moe_spec_active_ && (T >= 4 && T <= 16) && (moe_slot >= 0) &&
                                  !is_mtp && !has_wht64 && !entropy_k16_active && (d_dflash_survival_ != nullptr) &&
+                                 (pa_e_budget_layer > 0 && pa_e_budget_layer < T * TOP_K) &&
                                  (has_sparse_or_fitq || (opts_.use_h2_moe && w.expert_lora_rank == 0));
     const bool use_zpack_w1 = (!use_fitq_w1 && !use_qtip_eora_w1 && !is_mtp && !has_wht64 &&
                                w.d_w1_zpack != nullptr && T >= 1 && T <= 16 && K_lat == 768 && has_sparse_or_fitq);
@@ -10839,8 +10843,6 @@ void NemoChonkEngine::run_moe(
             const int max_cnt_stride = (T <= 16) ? 16 : 64;
             if (!dedup_already_done) {
                 if (pa_moe_spec_now) {
-                    const int pa_e_budget = compute_pa_spec_e_budget(
-                        moe_slot, v12_pa_edge_budget(), v12_pa_int_budget(), cfg_.num_moe_layers);
                     CHONK_CUDA_CHECK(launch_moe_dedup_union_m16_pa_spec(
                         d_topk_ids_, d_topk_w_,
                         d_moe_num_unique_, d_moe_unique_exp_, d_moe_u_cnt_, d_moe_u_toks_, d_moe_u_slots_, d_moe_u_rws_,
@@ -10851,7 +10853,7 @@ void NemoChonkEngine::run_moe(
                         max_cnt_stride,
                         adaptive_moe ? layer_ratio : 0.0f,
                         /*renorm=*/true,
-                        d_dflash_survival_, pa_e_budget, v12_pa_gamma(),
+                        d_dflash_survival_, pa_e_budget_layer, v12_pa_gamma(),
                         d_pa_moe_drift_, cfg_.num_moe_layers, strm));
                 } else if (adaptive_moe) {
                     build_moe_dedup_union_m16_kernel<<<1, 32, 0, strm>>>(
@@ -11000,8 +11002,6 @@ void NemoChonkEngine::run_moe(
             bf16_to_half_kernel<<<(lat_elems + 255) / 256, 256, 0, strm>>>(d_lat_in_bf16_, d_lat_in_h_, lat_elems);
         }
         if (pa_moe_spec_now) {
-            const int pa_e_budget = compute_pa_spec_e_budget(
-                moe_slot, v12_pa_edge_budget(), v12_pa_int_budget(), cfg_.num_moe_layers);
             CHONK_CUDA_CHECK(launch_moe_dedup_union_m16_pa_spec(
                 d_topk_ids_, d_topk_w_,
                 d_moe_num_unique_, d_moe_unique_exp_, d_moe_u_cnt_, d_moe_u_toks_, d_moe_u_slots_, d_moe_u_rws_,
@@ -11012,7 +11012,7 @@ void NemoChonkEngine::run_moe(
                 16,
                 adaptive_moe ? layer_ratio : 0.0f,
                 /*renorm=*/true,
-                d_dflash_survival_, pa_e_budget, v12_pa_gamma(),
+                d_dflash_survival_, pa_e_budget_layer, v12_pa_gamma(),
                 d_pa_moe_drift_, cfg_.num_moe_layers, strm));
         } else if (adaptive_moe) {
             build_moe_dedup_union_m16_kernel<<<1, 32, 0, strm>>>(
@@ -17608,7 +17608,14 @@ void NemoChonkEngine::step_dflash_fused_c1(
             d_token_ids_, stream_, d_dflash_conf_);
 
         // 5. Immediately run Full 40-Block Trunk Verify on d_token_ids_[0..B-1] (captures new taps into d_dflash_taps_!)
-        const bool use_pa_moe_spec = v12_pa_moe_spec_enabled() && (B >= 4) && (d_dflash_survival_ != nullptr);
+        const int pa_edge_b = v12_pa_edge_budget();
+        const int pa_int_b  = v12_pa_int_budget();
+        const int pa_max_union = B * cfg_.moe.num_experts_per_tok;
+        const bool pa_any_layer_active =
+            (pa_edge_b > 0 && pa_edge_b < pa_max_union) ||
+            (pa_int_b  > 0 && pa_int_b  < pa_max_union);
+        const bool use_pa_moe_spec = v12_pa_moe_spec_enabled() && (B >= 4) &&
+                                     (d_dflash_survival_ != nullptr) && pa_any_layer_active;
         if (use_pa_moe_spec) {
             CHONK_CUDA_CHECK(launch_compute_dflash_survival(d_dflash_probs_, B, d_dflash_survival_, stream_));
             if (d_pa_moe_drift_ != nullptr) {
