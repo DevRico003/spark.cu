@@ -58,6 +58,9 @@ static inline void check_cuda(cudaError_t err, const char* file, int line) {
 #define DFLASH_V10_CUDA_CHECK(call) ::chonk::dflash_v10::check_cuda((call), __FILE__, __LINE__)
 
 static constexpr int    kMaxDraftSlots     = 12;
+static constexpr int    kMaxDraftSlotsV12  = 24; // V12 DFlash3 supports M in {8, 12, 16, 24}
+static constexpr int    kMaxBeamWidthV12   = 3;  // V12 Batched-Beam W in {1, 2, 3}
+static constexpr int    kDSparkSurvHidden  = 64; // V12 EVICT calibrated survival MLP hidden dim
 static constexpr int    kDwConvTaps        = 4;
 static constexpr int    kTrunkDim          = 3072;
 static constexpr int    kDsaNumQHeads      = 16;
@@ -1089,6 +1092,190 @@ __global__ void __launch_bounds__(256, 4) dspark_quantize_wht16_nvfp4_v10_kernel
 }
 
 // ============================================================================
+// 4B. V12 W=2..3 Batched-Beam Persisting-L2 Causal Refiner & Calibrated Survival Kernels
+//
+//     Extends the 9.85 MiB Persisting-L2 DSpark refiner to refine W in {1, 2, 3} beams
+//     of length M <= 24 simultaneously from ONE DFlash3-3L backbone pass (`~0.18 ms`):
+//       - `dspark_l2_batched_beam_causal_mha_v12_kernel`: independent causal 6Q/2KV MHA per beam
+//       - `dspark_l2_batched_beam_refine_v12_kernel`: broadcast shared h_bb across W beams + alpha merge
+//       - `dspark_l2_survival_head_v12_kernel`: calibrated per-(beam, slot) EVICT survival probability
+//       - `dspark_gather_beam_cond_emb_v12_kernel`: GPU-side token embedding gather for W beams
+// ============================================================================
+
+// Independent Causal 6Q / 2KV (head_dim = 128) MHA across W beams of length M <= 24 (0 spills!)
+// Grid: dim3(kDSparkQHeads=6, M, W), Block: 32 (1 warp per (head, slot, beam), 4 elems/lane!)
+__global__ void __launch_bounds__(32, 8) dspark_l2_batched_beam_causal_mha_v12_kernel(
+    const __nv_bfloat16* __restrict__ qkv,  // [W, M, 1280]
+    __nv_bfloat16*       __restrict__ out,  // [W, M, 768]
+    int W,
+    int M) {
+
+    const int h = static_cast<int>(blockIdx.x); // 0..5
+    const int m = static_cast<int>(blockIdx.y); // 0..M-1
+    const int w = static_cast<int>(blockIdx.z); // 0..W-1
+    if (h >= kDSparkQHeads || m >= M || w >= W) return;
+
+    const int kvh  = h / (kDSparkQHeads / kDSparkKvHeads);
+    const int lane = static_cast<int>(threadIdx.x); // 0..31
+    const int d0   = lane << 2;                     // 0, 4, ..., 124
+
+    constexpr int kQDim   = kDSparkQHeads * kDSparkHeadDim;   // 768
+    constexpr int kKvDim  = kDSparkKvHeads * kDSparkHeadDim;  // 256
+    constexpr int kStride = kQDim + 2 * kKvDim;               // 1280
+    constexpr float kScale = 0.0883883476f;                   // 1 / sqrt(128)
+
+    const size_t beam_qkv_base = static_cast<size_t>(w) * M * kStride;
+    const size_t beam_out_base = static_cast<size_t>(w) * M * kQDim;
+
+    const uint2 qv = *reinterpret_cast<const uint2*>(
+        qkv + beam_qkv_base + static_cast<size_t>(m) * kStride + h * kDSparkHeadDim + d0);
+    const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&qv);
+    const float q0  = __bfloat162float(q2[0].x) * kScale;
+    const float q1  = __bfloat162float(q2[0].y) * kScale;
+    const float q2f = __bfloat162float(q2[1].x) * kScale;
+    const float q3  = __bfloat162float(q2[1].y) * kScale;
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+
+    // Strictly causal within beam w: slot m attends to j = 0..m (<= 24 iters!)
+#pragma unroll 1
+    for (int j = 0; j <= m; ++j) {
+        const __nv_bfloat16* row_j = qkv + beam_qkv_base + static_cast<size_t>(j) * kStride;
+        const uint2 kv = *reinterpret_cast<const uint2*>(row_j + kQDim + kvh * kDSparkHeadDim + d0);
+        const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kv);
+
+        float dot = fmaf(q0, __bfloat162float(k2[0].x),
+                    fmaf(q1, __bfloat162float(k2[0].y),
+                    fmaf(q2f, __bfloat162float(k2[1].x),
+                         q3 * __bfloat162float(k2[1].y))));
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+
+        const uint2 vv = *reinterpret_cast<const uint2*>(row_j + kQDim + kKvDim + kvh * kDSparkHeadDim + d0);
+        const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vv);
+
+        const float nm = fmaxf(m_max, dot);
+        const float a  = __expf(m_max - nm);
+        const float p  = __expf(dot - nm);
+        l_sum = fmaf(l_sum, a, p);
+        o0 = fmaf(o0, a, p * __bfloat162float(v2[0].x));
+        o1 = fmaf(o1, a, p * __bfloat162float(v2[0].y));
+        o2 = fmaf(o2, a, p * __bfloat162float(v2[1].x));
+        o3 = fmaf(o3, a, p * __bfloat162float(v2[1].y));
+        m_max = nm;
+    }
+
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    uint2 out_v;
+    __nv_bfloat162* o2p = reinterpret_cast<__nv_bfloat162*>(&out_v);
+    o2p[0] = __floats2bfloat162_rn(o0 * inv_l, o1 * inv_l);
+    o2p[1] = __floats2bfloat162_rn(o2 * inv_l, o3 * inv_l);
+    *reinterpret_cast<uint2*>(out + beam_out_base + static_cast<size_t>(m) * kQDim + h * kDSparkHeadDim + d0) = out_v;
+}
+
+// Batched-Beam Broadcast Combine (mode=0) & Residual Alpha Merge (mode=1), 0 spills!
+//   mode == 0: out[w, m, d] = h_bb_shared[m, d] + (aux_in ? aux_in[w, m, d] : 0) + (param_vec ? param_vec[m, d] : 0)
+//   mode == 1: out[w, m, d] = h_bb_shared[m, d] + (param_vec ? param_vec[d] : 1) * aux_in[w, m, d]
+// Grid: dim3((D + 255) / 256, W), Block: 256
+__global__ void __launch_bounds__(256, 4) dspark_l2_batched_beam_refine_v12_kernel(
+    const __nv_bfloat16* __restrict__ h_bb_shared, // [M, D] (shared across W beams!)
+    const __nv_bfloat16* __restrict__ aux_in,      // [W, M, D] (s_emb in mode=0, delta in mode=1)
+    const __nv_bfloat16* __restrict__ param_vec,   // [M, D] slot_pos in mode=0; [D] dspark_alpha in mode=1
+    __nv_bfloat16*       __restrict__ out,         // [W, M, D]
+    int W,
+    int M,
+    int D,
+    int mode) {
+
+    const int d = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int w = static_cast<int>(blockIdx.y);
+    if (d >= D || w >= W) return;
+
+    const size_t beam_off = static_cast<size_t>(w) * M * D;
+    if (mode == 0) {
+#pragma unroll 1
+        for (int m = 0; m < M; ++m) {
+            const size_t m_off = static_cast<size_t>(m) * D + d;
+            float v = __bfloat162float(h_bb_shared[m_off]);
+            if (aux_in != nullptr)    v += __bfloat162float(aux_in[beam_off + m_off]);
+            if (param_vec != nullptr) v += __bfloat162float(param_vec[m_off]);
+            out[beam_off + m_off] = __float2bfloat16_rn(v);
+        }
+    } else {
+        const float alpha = (param_vec != nullptr) ? __bfloat162float(param_vec[d]) : 1.0f;
+#pragma unroll 1
+        for (int m = 0; m < M; ++m) {
+            const size_t m_off = static_cast<size_t>(m) * D + d;
+            const float base = __bfloat162float(h_bb_shared[m_off]);
+            const float del  = __bfloat162float(aux_in[beam_off + m_off]);
+            out[beam_off + m_off] = __float2bfloat16_rn(fmaf(alpha, del, base));
+        }
+    }
+}
+
+// GPU-Side Batched-Beam Conditioning Token Embedding Gather (CUDA-Graph safe, 0 spills!)
+// Grid: dim3((D + 255) / 256, W * M), Block: 256
+__global__ void __launch_bounds__(256, 4) dspark_gather_beam_cond_emb_v12_kernel(
+    const __nv_bfloat16* __restrict__ tok_embeddings, // [V, D]
+    const int32_t*       __restrict__ beam_cond_ids,  // [W * M] (-1 => zeros)
+    __nv_bfloat16*       __restrict__ out_emb,        // [W * M, D]
+    int total_rows,
+    int D) {
+
+    const int d = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int r = static_cast<int>(blockIdx.y);
+    if (r >= total_rows || d >= D) return;
+    const int32_t tid = beam_cond_ids[r];
+    out_emb[static_cast<size_t>(r) * D + d] = (tid >= 0)
+        ? __ldg(tok_embeddings + static_cast<size_t>(tid) * D + d)
+        : __float2bfloat16_rn(0.0f);
+}
+
+// Calibrated EVICT Per-(Beam, Slot) Survival Head (`d_head=768 -> 64 -> 1`, SiLU + sigmoid)
+// Grid: W * M, Block: 64 (1 thread per hidden unit j in 0..63, < 3 us, 0 spills!)
+__global__ void __launch_bounds__(64, 8) dspark_l2_survival_head_v12_kernel(
+    const __nv_bfloat16* __restrict__ s_norm,      // [W * M, 768] (RMSNorm'd refiner output)
+    const __nv_bfloat16* __restrict__ w1,          // [64, 768]
+    const float*         __restrict__ b1,          // [64]
+    const float*         __restrict__ w2,          // [64]
+    float b2,
+    float logit_scale,
+    float logit_bias,
+    float*               __restrict__ surv_out,    // [W * M] calibrated P(accept) in (0, 1)
+    int total_rows,
+    int Dh) {
+
+    const int row = static_cast<int>(blockIdx.x);
+    const int j   = static_cast<int>(threadIdx.x); // 0..63
+    if (row >= total_rows || j >= kDSparkSurvHidden) return;
+
+    const __nv_bfloat16* xr = s_norm + static_cast<size_t>(row) * Dh;
+    const __nv_bfloat16* wr = w1 + static_cast<size_t>(j) * Dh;
+
+    float acc = (b1 != nullptr) ? __ldg(b1 + j) : 0.0f;
+    for (int d = 0; d < Dh; ++d) {
+        acc = fmaf(__bfloat162float(xr[d]), __bfloat162float(__ldg(wr + d)), acc);
+    }
+    const float h = (acc / (1.0f + __expf(-acc))) * ((w2 != nullptr) ? __ldg(w2 + j) : 0.0f);
+
+    // 2-warp reduction across 64 hidden units
+    const int wid  = j >> 5;
+    const int lane = j & 31;
+    float sum = h;
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+    __shared__ float s_w[2];
+    if (lane == 0) s_w[wid] = sum;
+    __syncthreads();
+
+    if (j == 0) {
+        const float z = s_w[0] + s_w[1] + b2;
+        const float cal = fmaf(logit_scale, z, logit_bias);
+        surv_out[row] = 1.0f / (1.0f + __expf(-cal));
+    }
+}
+
+// ============================================================================
 // 5. KERNEL 4: Dynamic Confidence-Scheduled `M_ver in {4, 6, 8, 12}`
 //
 //    Evaluates exact cumulative draft survival `S_k = prod_{j=0..k-1} p_j` and expected
@@ -1215,7 +1402,7 @@ public:
         return align256(static_cast<size_t>(N) * (K >> 1)) + align256(static_cast<size_t>(N) * (K >> 4));
     }
 
-    static size_t compute_slab_bytes() {
+    static size_t compute_slab_bytes(int max_slots = kMaxDraftSlots, bool include_survival = false) {
         constexpr int Dt = kTrunkDim;
         constexpr int Dh = kDSparkDim;
         constexpr int QKV = kDSparkQHeads * kDSparkHeadDim + 2 * kDSparkKvHeads * kDSparkHeadDim; // 1280
@@ -1225,7 +1412,7 @@ public:
         tot += align256(Dt * sizeof(__nv_bfloat16)); // emb_norm
         tot += align256(Dh * sizeof(__nv_bfloat16)); // out_norm
         tot += align256(Dt * sizeof(__nv_bfloat16)); // dspark_alpha
-        tot += align256(kMaxDraftSlots * Dh * sizeof(__nv_bfloat16)); // slot_pos
+        tot += align256(static_cast<size_t>(max_slots) * Dh * sizeof(__nv_bfloat16)); // slot_pos
         tot += matrix_nvfp4_bytes(Dh, Dt); // proj_in
         tot += matrix_nvfp4_bytes(Dh, Dt); // emb_proj
         tot += matrix_nvfp4_bytes(Dt, Dh); // proj_out
@@ -1238,16 +1425,41 @@ public:
             tot += matrix_nvfp4_bytes(FF, Dh);
             tot += matrix_nvfp4_bytes(Dh, FF);
         }
+        if (include_survival) {
+            tot += align256(static_cast<size_t>(kDSparkSurvHidden) * Dh * sizeof(__nv_bfloat16)); // surv_w1 [64, 768]
+            tot += align256(static_cast<size_t>(kDSparkSurvHidden) * sizeof(float));             // surv_b1 [64]
+            tot += align256(static_cast<size_t>(kDSparkSurvHidden) * sizeof(float));             // surv_w2 [64]
+        }
         return tot;
     }
 
+    static size_t compute_slab_bytes_v12(int max_slots = kMaxDraftSlotsV12) {
+        return compute_slab_bytes(max_slots, /*include_survival=*/true);
+    }
+
     void allocate_and_init_identity(cudaStream_t stream = nullptr) {
+        allocate_impl(kMaxDraftSlots, /*max_beams=*/1, /*include_survival=*/false, stream);
+    }
+
+    void allocate_v12_batched_beam(
+        int max_slots = kMaxDraftSlotsV12,
+        int max_beams = kMaxBeamWidthV12,
+        cudaStream_t stream = nullptr) {
+        allocate_impl(max_slots, max_beams, /*include_survival=*/true, stream);
+    }
+
+private:
+    void allocate_impl(int max_slots, int max_beams, bool include_survival, cudaStream_t stream) {
         destroy();
+        max_slots_ = std::max(1, max_slots);
+        max_beams_ = std::max(1, max_beams);
+        max_total_rows_ = max_slots_ * max_beams_;
+
         int persist_max = 0;
         DFLASH_V10_CUDA_CHECK(cudaDeviceGetAttribute(&persist_max, cudaDevAttrMaxPersistingL2CacheSize, 0));
         max_persist_l2_ = static_cast<size_t>(persist_max);
 
-        l2_slab_bytes_ = compute_slab_bytes();
+        l2_slab_bytes_ = compute_slab_bytes(max_slots_, include_survival);
         if (l2_slab_bytes_ > kDSparkL2LimitBytes) {
             throw std::runtime_error("DSparkL2RefinerV10 slab exceeds 12 MiB L2 budget!");
         }
@@ -1258,6 +1470,11 @@ public:
         auto alloc_bf16 = [&](size_t elems) -> __nv_bfloat16* {
             auto* p = reinterpret_cast<__nv_bfloat16*>(d_l2_slab_ + cur);
             cur += align256(elems * sizeof(__nv_bfloat16));
+            return p;
+        };
+        auto alloc_f32 = [&](size_t elems) -> float* {
+            auto* p = reinterpret_cast<float*>(d_l2_slab_ + cur);
+            cur += align256(elems * sizeof(float));
             return p;
         };
         auto alloc_mat = [&](int N, int K) -> Nvfp4MatrixV10 {
@@ -1277,7 +1494,7 @@ public:
         d_emb_norm_  = alloc_bf16(Dt);
         d_out_norm_  = alloc_bf16(Dh);
         d_alpha_     = alloc_bf16(Dt); // zero-init by memset!
-        d_slot_pos_  = alloc_bf16(static_cast<size_t>(kMaxDraftSlots) * Dh);
+        d_slot_pos_  = alloc_bf16(static_cast<size_t>(max_slots_) * Dh);
 
         proj_in_  = alloc_mat(Dh, Dt);
         emb_proj_ = alloc_mat(Dh, Dt);
@@ -1292,22 +1509,40 @@ public:
             layers_[l].w_down = alloc_mat(Dh, FF);
         }
 
-        // Scratch workspace for M <= 12
+        if (include_survival) {
+            d_surv_w1_ = alloc_bf16(static_cast<size_t>(kDSparkSurvHidden) * Dh);
+            d_surv_b1_ = alloc_f32(kDSparkSurvHidden);
+            d_surv_w2_ = alloc_f32(kDSparkSurvHidden);
+        } else {
+            d_surv_w1_ = nullptr;
+            d_surv_b1_ = nullptr;
+            d_surv_w2_ = nullptr;
+        }
+        surv_b2_ = 0.0f;
+        surv_logit_scale_ = 1.0f;
+        surv_logit_bias_ = 0.0f;
+        has_survival_head_ = false;
+
+        // Scratch workspace sized for W * M <= max_total_rows_ (12 for v10, 72 for v12 W=3, M=24!)
         const int max_k = std::max({Dt, FF, QKV});
-        DFLASH_V10_CUDA_CHECK(cudaMalloc(&d_x_wht_,   static_cast<size_t>(kMaxDraftSlots) * max_k * sizeof(__half)));
-        DFLASH_V10_CUDA_CHECK(cudaMalloc(&d_x_scale_, kMaxDraftSlots * sizeof(float)));
-        DFLASH_V10_CUDA_CHECK(cudaMalloc(&d_norm_dt_, static_cast<size_t>(kMaxDraftSlots) * Dt * sizeof(__nv_bfloat16)));
-        DFLASH_V10_CUDA_CHECK(cudaMalloc(&d_s_cur_,   static_cast<size_t>(kMaxDraftSlots) * Dh * sizeof(__nv_bfloat16)));
-        DFLASH_V10_CUDA_CHECK(cudaMalloc(&d_s_emb_,   static_cast<size_t>(kMaxDraftSlots) * Dh * sizeof(__nv_bfloat16)));
-        DFLASH_V10_CUDA_CHECK(cudaMalloc(&d_s_norm_,  static_cast<size_t>(kMaxDraftSlots) * Dh * sizeof(__nv_bfloat16)));
-        DFLASH_V10_CUDA_CHECK(cudaMalloc(&d_qkv_,     static_cast<size_t>(kMaxDraftSlots) * QKV * sizeof(__nv_bfloat16)));
-        DFLASH_V10_CUDA_CHECK(cudaMalloc(&d_attn_,    static_cast<size_t>(kMaxDraftSlots) * Dh * sizeof(__nv_bfloat16)));
-        DFLASH_V10_CUDA_CHECK(cudaMalloc(&d_gate_,    static_cast<size_t>(kMaxDraftSlots) * FF * sizeof(__nv_bfloat16)));
-        DFLASH_V10_CUDA_CHECK(cudaMalloc(&d_up_,      static_cast<size_t>(kMaxDraftSlots) * FF * sizeof(__nv_bfloat16)));
-        DFLASH_V10_CUDA_CHECK(cudaMalloc(&d_mid_,     static_cast<size_t>(kMaxDraftSlots) * FF * sizeof(__nv_bfloat16)));
-        DFLASH_V10_CUDA_CHECK(cudaMalloc(&d_delta_,   static_cast<size_t>(kMaxDraftSlots) * Dt * sizeof(__nv_bfloat16)));
+        const size_t R = static_cast<size_t>(max_total_rows_);
+        DFLASH_V10_CUDA_CHECK(cudaMalloc(&d_x_wht_,   R * max_k * sizeof(__half)));
+        DFLASH_V10_CUDA_CHECK(cudaMalloc(&d_x_scale_, R * sizeof(float)));
+        DFLASH_V10_CUDA_CHECK(cudaMalloc(&d_norm_dt_, R * Dt * sizeof(__nv_bfloat16)));
+        DFLASH_V10_CUDA_CHECK(cudaMalloc(&d_s_bb_,    static_cast<size_t>(max_slots_) * Dh * sizeof(__nv_bfloat16)));
+        DFLASH_V10_CUDA_CHECK(cudaMalloc(&d_s_cur_,   R * Dh * sizeof(__nv_bfloat16)));
+        DFLASH_V10_CUDA_CHECK(cudaMalloc(&d_s_emb_,   R * Dh * sizeof(__nv_bfloat16)));
+        DFLASH_V10_CUDA_CHECK(cudaMalloc(&d_s_norm_,  R * Dh * sizeof(__nv_bfloat16)));
+        DFLASH_V10_CUDA_CHECK(cudaMalloc(&d_qkv_,     R * QKV * sizeof(__nv_bfloat16)));
+        DFLASH_V10_CUDA_CHECK(cudaMalloc(&d_attn_,    R * Dh * sizeof(__nv_bfloat16)));
+        DFLASH_V10_CUDA_CHECK(cudaMalloc(&d_gate_,    R * FF * sizeof(__nv_bfloat16)));
+        DFLASH_V10_CUDA_CHECK(cudaMalloc(&d_up_,      R * FF * sizeof(__nv_bfloat16)));
+        DFLASH_V10_CUDA_CHECK(cudaMalloc(&d_mid_,     R * FF * sizeof(__nv_bfloat16)));
+        DFLASH_V10_CUDA_CHECK(cudaMalloc(&d_delta_,   R * Dt * sizeof(__nv_bfloat16)));
         initialized_ = true;
     }
+
+public:
 
     void set_l2_pin_enabled(cudaStream_t stream, bool enable) {
         if (!initialized_ || !d_l2_slab_) return;
@@ -1377,6 +1612,108 @@ public:
             d_h_backbone, d_delta_, d_alpha_, d_h_out, M, Dt, /*mode=*/1);
     }
 
+    // V12 W=1..3 Batched-Beam Causal Refinement + Optional Calibrated EVICT Survival Head!
+    //   - `d_h_backbone`   : [M, 3072] shared DFlash3-3L backbone hidden states (projected ONCE!)
+    //   - `d_beam_cond_emb`: optional [W, M, 3072] per-beam causal conditioning token embeddings
+    //   - `d_h_out`        : [W, M, 3072] refined hidden states for all W beams
+    //   - `d_surv_out`     : optional [W, M] calibrated EVICT survival probabilities P(accept)
+    void refine_batched_beams_on_stream(
+        cudaStream_t stream,
+        const __nv_bfloat16* d_h_backbone,
+        const __nv_bfloat16* d_beam_cond_emb,
+        __nv_bfloat16*       d_h_out,
+        float*               d_surv_out,
+        int W,
+        int M,
+        float rms_eps = 1e-5f) {
+
+        if (!initialized_ || W <= 0 || M <= 0) return;
+        const int eff_W = std::min(W, max_beams_);
+        const int eff_M = std::min(M, max_slots_);
+        const int WM    = eff_W * eff_M;
+
+        constexpr int Dt = kTrunkDim;
+        constexpr int Dh = kDSparkDim;
+        constexpr int FF = kDSparkFfDim;
+
+        // 1. Project shared backbone [eff_M, 3072] -> d_s_bb_ [eff_M, 768] ONCE (amortized W times!)
+        dspark_rmsnorm_v10_kernel<<<eff_M, 256, 0, stream>>>(d_h_backbone, d_in_norm_, d_norm_dt_, eff_M, Dt, rms_eps);
+        run_nvfp4<false>(stream, proj_in_, d_norm_dt_, d_s_bb_, eff_M);
+
+        // 2. Project per-beam conditioning embeddings [W*M, 3072] -> d_s_emb_ [W*M, 768]
+        const __nv_bfloat16* emb_ptr = nullptr;
+        if (d_beam_cond_emb != nullptr) {
+            dspark_rmsnorm_v10_kernel<<<WM, 256, 0, stream>>>(d_beam_cond_emb, d_emb_norm_, d_norm_dt_, WM, Dt, rms_eps);
+            run_nvfp4<false>(stream, emb_proj_, d_norm_dt_, d_s_emb_, WM);
+            emb_ptr = d_s_emb_;
+        }
+
+        // 3. Broadcast shared d_s_bb_[m] + d_s_emb_[w, m] + slot_pos[m] -> d_s_cur_[w, m]
+        dspark_l2_batched_beam_refine_v12_kernel<<<dim3((Dh + 255) / 256, eff_W), 256, 0, stream>>>(
+            d_s_bb_, emb_ptr, d_slot_pos_, d_s_cur_, eff_W, eff_M, Dh, /*mode=*/0);
+
+        // 4. Run 2 Causal MHA + SwiGLU layers across all W beams inside Persisting L2!
+        for (int l = 0; l < kDSparkLayers; ++l) {
+            dspark_rmsnorm_v10_kernel<<<WM, 256, 0, stream>>>(
+                d_s_cur_, layers_[l].attn_norm, d_s_norm_, WM, Dh, rms_eps);
+            run_nvfp4<false>(stream, layers_[l].wqkv, d_s_norm_, d_qkv_, WM);
+            dspark_l2_batched_beam_causal_mha_v12_kernel<<<dim3(kDSparkQHeads, eff_M, eff_W), 32, 0, stream>>>(
+                d_qkv_, d_attn_, eff_W, eff_M);
+            run_nvfp4<true>(stream, layers_[l].wo, d_attn_, d_s_cur_, WM);
+
+            dspark_rmsnorm_v10_kernel<<<WM, 256, 0, stream>>>(
+                d_s_cur_, layers_[l].ffn_norm, d_s_norm_, WM, Dh, rms_eps);
+            run_nvfp4<false>(stream, layers_[l].w_gate, d_s_norm_, d_gate_, WM);
+            run_nvfp4<false>(stream, layers_[l].w_up,   d_s_norm_, d_up_,   WM);
+            dspark_l2_swiglu_v10_kernel<<<dim3((FF + 255) / 256, WM), 256, 0, stream>>>(
+                d_gate_, d_up_, d_mid_, WM, FF);
+            run_nvfp4<true>(stream, layers_[l].w_down, d_mid_, d_s_cur_, WM);
+        }
+
+        // 5. Final norm + optional calibrated EVICT survival head + up-project [W*M, 768] -> [W*M, 3072]
+        dspark_rmsnorm_v10_kernel<<<WM, 256, 0, stream>>>(d_s_cur_, d_out_norm_, d_s_norm_, WM, Dh, rms_eps);
+        if (d_surv_out != nullptr && has_survival_head_ && d_surv_w1_ != nullptr) {
+            dspark_l2_survival_head_v12_kernel<<<WM, kDSparkSurvHidden, 0, stream>>>(
+                d_s_norm_, d_surv_w1_, d_surv_b1_, d_surv_w2_,
+                surv_b2_, surv_logit_scale_, surv_logit_bias_,
+                d_surv_out, WM, Dh);
+        }
+        run_nvfp4<false>(stream, proj_out_, d_s_norm_, d_delta_, WM);
+        dspark_l2_batched_beam_refine_v12_kernel<<<dim3((Dt + 255) / 256, eff_W), 256, 0, stream>>>(
+            d_h_backbone, d_delta_, d_alpha_, d_h_out, eff_W, eff_M, Dt, /*mode=*/1);
+    }
+
+    void load_survival_head_from_host(
+        const void* h_w1_bf16,
+        const void* h_b1_f32,
+        const void* h_w2_f32,
+        float b2,
+        float logit_scale,
+        float logit_bias,
+        cudaStream_t stream = nullptr) {
+        if (!initialized_ || d_surv_w1_ == nullptr || h_w1_bf16 == nullptr) return;
+        DFLASH_V10_CUDA_CHECK(cudaMemcpyAsync(
+            d_surv_w1_, h_w1_bf16,
+            static_cast<size_t>(kDSparkSurvHidden) * kDSparkDim * sizeof(__nv_bfloat16),
+            cudaMemcpyHostToDevice, stream));
+        if (h_b1_f32 != nullptr && d_surv_b1_ != nullptr) {
+            DFLASH_V10_CUDA_CHECK(cudaMemcpyAsync(
+                d_surv_b1_, h_b1_f32, kDSparkSurvHidden * sizeof(float), cudaMemcpyHostToDevice, stream));
+        }
+        if (h_w2_f32 != nullptr && d_surv_w2_ != nullptr) {
+            DFLASH_V10_CUDA_CHECK(cudaMemcpyAsync(
+                d_surv_w2_, h_w2_f32, kDSparkSurvHidden * sizeof(float), cudaMemcpyHostToDevice, stream));
+        }
+        surv_b2_          = b2;
+        surv_logit_scale_ = logit_scale;
+        surv_logit_bias_  = logit_bias;
+        has_survival_head_ = true;
+    }
+
+    bool has_survival_head() const { return has_survival_head_; }
+    int  max_slots() const { return max_slots_; }
+    int  max_beams() const { return max_beams_; }
+
     size_t l2_slab_bytes() const { return l2_slab_bytes_; }
     size_t max_persisting_l2_bytes() const { return max_persist_l2_; }
 
@@ -1434,6 +1771,7 @@ public:
         freep(d_x_wht_);
         freep(d_x_scale_);
         freep(d_norm_dt_);
+        freep(d_s_bb_);
         freep(d_s_cur_);
         freep(d_s_emb_);
         freep(d_s_norm_);
@@ -1456,6 +1794,10 @@ private:
     }
 
     bool   initialized_    = false;
+    bool   has_survival_head_ = false;
+    int    max_slots_      = kMaxDraftSlots;
+    int    max_beams_      = 1;
+    int    max_total_rows_ = kMaxDraftSlots;
     size_t max_persist_l2_ = 0;
     size_t l2_slab_bytes_  = 0;
     uint8_t* d_l2_slab_    = nullptr;
@@ -1466,6 +1808,13 @@ private:
     __nv_bfloat16* d_alpha_    = nullptr;
     __nv_bfloat16* d_slot_pos_ = nullptr;
 
+    __nv_bfloat16* d_surv_w1_  = nullptr;
+    float*         d_surv_b1_  = nullptr;
+    float*         d_surv_w2_  = nullptr;
+    float          surv_b2_          = 0.0f;
+    float          surv_logit_scale_ = 1.0f;
+    float          surv_logit_bias_  = 0.0f;
+
     Nvfp4MatrixV10 proj_in_{};
     Nvfp4MatrixV10 emb_proj_{};
     Nvfp4MatrixV10 proj_out_{};
@@ -1474,6 +1823,7 @@ private:
     __half*        d_x_wht_   = nullptr;
     float*         d_x_scale_ = nullptr;
     __nv_bfloat16* d_norm_dt_ = nullptr;
+    __nv_bfloat16* d_s_bb_    = nullptr;
     __nv_bfloat16* d_s_cur_   = nullptr;
     __nv_bfloat16* d_s_emb_   = nullptr;
     __nv_bfloat16* d_s_norm_  = nullptr;

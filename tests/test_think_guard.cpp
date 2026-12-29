@@ -1,7 +1,9 @@
 #include "../src/think_guard.hpp"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 using namespace chonk;
@@ -24,17 +26,24 @@ int main() {
         CHECK(effort_to_thinking_budget("minimal") == 768);
         CHECK(effort_to_thinking_budget("low") == 1536);
         CHECK(effort_to_thinking_budget("medium") == 3072);
-        CHECK(effort_to_thinking_budget("high") == 6144);
-        CHECK(effort_to_thinking_budget("xhigh") == 6144);
-        CHECK(effort_to_thinking_budget("max") == 8192);
-        CHECK(effort_to_thinking_budget("HIGH") == 6144);
+        CHECK(effort_to_thinking_budget("high") == 8192);
+        CHECK(effort_to_thinking_budget("xhigh") == 16384);
+        CHECK(effort_to_thinking_budget("max") == 32768);
+        CHECK(effort_to_thinking_budget("HIGH") == 8192);
+        CHECK(effort_to_thinking_budget("XHIGH") == 16384);
+        CHECK(effort_to_thinking_budget("MAX") == 32768);
+        CHECK(effort_to_thinking_budget("") == 8192);
         CHECK(effort_to_thinking_budget("none") == 0);
         CHECK(effort_to_thinking_budget("off") == 0);
+        CHECK(effort_to_thinking_budget("disabled") == 0);
 
         // Uncapped by large max_tokens
         CHECK(compute_effective_thinking_budget(-1, "low", 16384) == 1536);
-        CHECK(compute_effective_thinking_budget(-1, "max", 32768) == 8192);
+        CHECK(compute_effective_thinking_budget(-1, "high", 32768) == 8192);
+        CHECK(compute_effective_thinking_budget(-1, "xhigh", 65536) == 16384);
+        CHECK(compute_effective_thinking_budget(-1, "max", 65536) == 32768);
         // Capped at 0.75 * max_tokens
+        CHECK(compute_effective_thinking_budget(-1, "max", 32768) == 24576);
         CHECK(compute_effective_thinking_budget(-1, "high", 1000) == 750);
         CHECK(compute_effective_thinking_budget(-1, "max", 2048) == 1536);
         // Explicit override respected and still capped by 0.75 * max_tokens
@@ -250,6 +259,86 @@ int main() {
             CHECK(!act.force_stop);
         }
         std::printf("[PASS] Normal prose & markdown dashes never false-trigger\n");
+    }
+
+    // 9. Speculative pre-entry [THINK] truncation under zero / small thinking budgets
+    {
+        constexpr int32_t kThink = 34;
+
+        // (a) [THINK, t1, t2] with thinking_budget == 0 -> truncates to [THINK] (len 1)
+        {
+            const int32_t emitted[] = {kThink, 1001, 1002};
+            CHECK(truncate_spec_emit_for_think_budget(emitted, 3, kThink, 0) == 1);
+        }
+
+        // (b) [t0, THINK, t1, t2] with thinking_budget == 0 -> truncates to [t0, THINK] (len 2)
+        {
+            const int32_t emitted[] = {1000, kThink, 1001, 1002};
+            CHECK(truncate_spec_emit_for_think_budget(emitted, 4, kThink, 0) == 2);
+        }
+
+        // (c) [THINK, t1, t2, t3] with thinking_budget == 1 -> truncates to [THINK, t1] (len 2)
+        //     and [t0, THINK, t1, t2, t3] with budget == 1 -> truncates to [t0, THINK, t1] (len 3)
+        {
+            const int32_t emitted1[] = {kThink, 1001, 1002, 1003};
+            CHECK(truncate_spec_emit_for_think_budget(emitted1, 4, kThink, 1) == 2);
+            const int32_t emitted2[] = {1000, kThink, 1001, 1002, 1003};
+            CHECK(truncate_spec_emit_for_think_budget(emitted2, 5, kThink, 1) == 3);
+        }
+
+        // (d) No truncation when budget < 0 (unlimited), think_start_token_id < 0,
+        //     budget >= tokens after [THINK], or [THINK] absent; also overflow/edge safety.
+        {
+            const int32_t with_think[] = {1000, kThink, 1001, 1002};
+            CHECK(truncate_spec_emit_for_think_budget(with_think, 4, kThink, -1) == 4);
+            CHECK(truncate_spec_emit_for_think_budget(with_think, 4, -1, 0) == 4);
+            CHECK(truncate_spec_emit_for_think_budget(with_think, 4, kThink, 2) == 4);
+            CHECK(truncate_spec_emit_for_think_budget(with_think, 4, kThink, 6144) == 4);
+            CHECK(truncate_spec_emit_for_think_budget(
+                      with_think, 4, kThink, std::numeric_limits<int32_t>::max()) == 4);
+
+            const int32_t no_think[] = {1000, 1001, 1002, 1003};
+            CHECK(truncate_spec_emit_for_think_budget(no_think, 4, kThink, 0) == 4);
+            CHECK(truncate_spec_emit_for_think_budget(no_think, 4, kThink, 1) == 4);
+
+            CHECK(truncate_spec_emit_for_think_budget(nullptr, 4, kThink, 0) == 4);
+            CHECK(truncate_spec_emit_for_think_budget(with_think, 1, kThink, 0) == 1);
+            CHECK(truncate_spec_emit_for_think_budget(with_think, 0, kThink, 0) == 0);
+        }
+
+        // (e) ThinkGuardState::remaining_think_budget_on_start() across budget states
+        {
+            // reasoning_effort="none" -> enforce_zero_budget=true -> 0
+            ThinkGuardState tg_zero(ThinkGuardState::make_config(-1, "none", 256));
+            CHECK(!tg_zero.in_thinking());
+            CHECK(tg_zero.remaining_think_budget_on_start() == 0);
+
+            // Budget disabled (enforce_zero_budget=false, thinking_budget<=0) -> -1
+            ThinkGuardConfig cfg_unlim;
+            cfg_unlim.thinking_budget = -1;
+            cfg_unlim.enforce_zero_budget = false;
+            ThinkGuardState tg_unlim(cfg_unlim);
+            CHECK(tg_unlim.remaining_think_budget_on_start() == -1);
+            cfg_unlim.thinking_budget = 0;
+            tg_unlim.reset(cfg_unlim);
+            CHECK(tg_unlim.remaining_think_budget_on_start() == -1);
+
+            // Small finite budget + re-entry after partial/full consumption
+            ThinkGuardState tg_small(ThinkGuardState::make_config(2, "high", 256));
+            CHECK(tg_small.remaining_think_budget_on_start() == 2);
+            tg_small.on_token(kThink);
+            tg_small.on_token(2001);
+            tg_small.on_token(35); // [/THINK]
+            CHECK(!tg_small.in_thinking());
+            CHECK(tg_small.remaining_think_budget_on_start() == 1);
+            tg_small.on_token(kThink);
+            tg_small.on_token(2002);
+            tg_small.on_token(35); // [/THINK]
+            CHECK(tg_small.remaining_think_budget_on_start() == 0);
+            auto reentry = tg_small.on_token(kThink);
+            CHECK(reentry.force_close_think);
+        }
+        std::printf("[PASS] Speculative pre-entry [THINK] truncation & remaining_think_budget_on_start\n");
     }
 
     std::printf("ALL THINK-GUARD TESTS PASSED!\n");

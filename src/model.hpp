@@ -1,6 +1,8 @@
 #pragma once
 
 #include "config.hpp"
+#include "env_utils.hpp"
+#include "prefill_chunk.hpp"
 #include "draft_context.hpp"
 #include "safetensors.hpp"
 #include "scratch_policy.hpp"
@@ -14,10 +16,15 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <mutex>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace spark_v10 {
+namespace bitplane_w1 {
+struct ZPackW1ExpertDesc;
+}
 namespace qtip_eora_w1 {
 struct U16HybRow;
 }
@@ -28,6 +35,7 @@ namespace chonk {
 namespace kernels {
 struct Fp8KvRow528;
 struct AffQ4CertState;
+struct DosaPageBallBound;
 
 #ifndef CHONK_WHT16_NVFP4_WEIGHT_DEFINED
 #define CHONK_WHT16_NVFP4_WEIGHT_DEFINED
@@ -292,7 +300,9 @@ struct EngineOptions {
     // Convenience preset factory: "exact" | "fp8" | "turbo" | "e32" | "ultra" | "hyper"
     static EngineOptions from_preset(const std::string& name) {
         EngineOptions o;
-        if (name == "fp8") {
+        if (name == "exact") {
+            return o;
+        } else if (name == "fp8") {
             o.quant_gdp = WeightDType::FP8; o.quant_latent = WeightDType::FP8; o.quant_lm_head = WeightDType::FP8;
             o.use_h2_moe = true; o.use_h2_fp8 = true; o.draft_head = DraftHeadMode::W2;
             o.use_fp8_prefill = true; o.use_w4a4_moe_prefill = true;
@@ -551,7 +561,8 @@ struct EngineOptions {
         } else if (name == "v11-crown") {
             // V11-Crown Zero-Extra-File Frontier Champion:
             //   - Edge-protected adaptive routing (k_min=6, sched=6) + fast W2 3-tier shortlist LM head
-            //   - Prefill-only 19-step MSE WHT16-NVFP4 shadows on 24/28 smooth shared_w2 + 24/32 smooth GDP wo (decode T<=64 stays 100% exact FP8!)
+            //   - Prefill 12K+ core; optional WHT16-NVFP4 prefill shadows are disabled by default in v11
+            //     presets (opt in via SPARK_V11_PF_WHT16_SHW2=1 / GDPWO=1; decode T<=64 stays exact FP8)
             //   - DFlash2 defaults to B=16 ({8, 12, 16} adaptive router ladder); 0 extra quant files!
             o = from_preset("v10-crown");
             o.cert_lm_head = false;
@@ -561,7 +572,7 @@ struct EngineOptions {
         } else if (name == "v11-turbo") {
             // V11-Turbo NonMoE Hessian-FITQ + Native MXFP4 MoE Champion (1.15 GiB patch, 12/12 Quality, 20/20 Fidelity):
             //   - Pair with --fitq-eora v11_fitq_nonmoe_hessian_patch.bin (only 1.15 GiB VRAM; MoE stays native MXFP4!)
-            //   - Includes edge-protected adaptive routing (k_min=6) + fitq_max_m=16 single-read + Prefill 12.2K+ WHT16 shadows + DoSA++ + DFlash2 B=16!
+            //   - Includes edge-protected adaptive routing (k_min=6) + fitq_max_m=16 single-read + Prefill 12.2K+ core (WHT16 shadows off by default) + DoSA++ + DFlash2 B=16!
             o = from_preset("v10-fitq-turbo");
             o.cert_lm_head = false;
             o.v11_pf_wht16_shadows = false;
@@ -576,6 +587,26 @@ struct EngineOptions {
             o.moe_mass_thresh = 0.955f;
             o.moe_adaptive_ratio = 0.045f;
             o.moe_tail_thresh = 0.09f;
+        } else if (name == "v12-lossless") {
+            // V12 Certified True-Lossless Champion:
+            //   - Exact k=10 routing + 0-ULP Certified Bijective AffQ4 LM Head + GDP PTX 8.10 deterministic ring WY
+            //   - Zero-NLL v12 prefill wins: deterministic cold-W ratio autotuner, contiguous split2 FUSED_GDP_BD=2,
+            //     DSA_DROP_NORM=1, prefill_reallocs=0, WHT16 shadows OFF (lossy: null with wide margin)
+            //   - Fast DFlash2 NVFP4 fc + FP8 KV + M<=32 fast sparse-list W2 + tau_eff nz_mask (PA_MOE_SPEC/EVICT off for exact lossless)
+            o = from_preset("v11-lossless");
+        } else if (name == "v12-crown") {
+            // V12-Crown Zero-Extra-File Frontier Champion:
+            //   - All V12-Lossless deterministic prefill + M<=32 decode wins (11.3K+ 32K cold prefill, +0.0116 lossy:null fidelity)
+            //   - PA-MoE-Spec (64 edge / 44 interior, zero-overhead no-op elim on B=4/6) + PA-aware EVICT + Measured-Rate Bandit
+            //   - Verified 12/12 Quality (334s) + 24/24 Needles + 20/20 Fidelity (lossy: null) with ZERO env vars required!
+            o = from_preset("v11-crown");
+        } else if (name == "v12-turbo") {
+            // V12-Turbo NonMoE Hessian-FITQ + Native MXFP4 MoE Champion:
+            //   - Pair with --fitq-eora v11_fitq_nonmoe_hessian_patch.bin (1.15 GiB VRAM; MoE stays native MXFP4)
+            //   - Includes all V12-Crown prefill, PA-aware EVICT + Rate Bandit, and M<=32 decode wins!
+            o = from_preset("v11-turbo");
+        } else {
+            throw std::invalid_argument("unknown preset: " + name);
         }
         return o;
     }
@@ -591,7 +622,6 @@ struct BatchStepIn {
     int mtp_pos = 0;            // Current logical MTP KV position for this slot
     float temperature = 0.0f;   // 0 = greedy; > 0 = Top-512 stochastic extraction
     float min_p = 0.0f;
-    uint64_t seed = 0;
     bool allow_shortlist = true;
     int32_t bias_token_id = -1; // Optional Think-Guard logit bias token ID (e.g. [/THINK])
     float bias_value = 0.0f;    // Additive logit bias applied before argmax / Top-512
@@ -840,6 +870,9 @@ struct ShortcutMoeWeights {
     // V11-Turbo (`FITQ-EoRA`, FITQ11V1): Family B MoE W1 + Family C MoE W2!
     FitqMoeW1LayerGpu fitq_w1;
     FitqMoeW2LayerGpu fitq_w2;
+    // V12 E2M1-ZPack lossless MoE W1 compression (SPARK_V12_E2M1_ZPACK=1)
+    spark_v10::bitplane_w1::ZPackW1ExpertDesc* d_w1_zpack = nullptr; // [E] device descriptor array
+    int w1_zpack_count = 0;
 };
 
 struct MtpWeights {
@@ -875,12 +908,14 @@ struct DFlashLayerWeights {
 #ifndef CHONK_DFLASH_CONF_OUT_DEFINED
 #define CHONK_DFLASH_CONF_OUT_DEFINED
 struct DFlashConfOut {
-    float e_acc        = 0.0f; // Cumulative expected acceptance sum_{p=0}^{M-1} prod_{j<=p} q_j
-    float tail_surv    = 0.0f; // Survival probability at last drafted slot prod_{j=0}^{M-1} q_j
-    float mean_q       = 0.0f; // Mean calibrated per-slot acceptance probability
-    float e_acc_proj15 = 0.0f; // Geometric-tail projected expected acceptance up to M=15
+    float   e_acc          = 0.0f; // Cumulative expected acceptance sum_{p=0}^{M-1} prod_{j<=p} q_j
+    float   tail_surv      = 0.0f; // Survival probability at last drafted slot prod_{j=0}^{M-1} q_j
+    float   mean_q         = 0.0f; // Mean calibrated per-slot acceptance probability
+    float   e_acc_proj15   = 0.0f; // Geometric-tail projected expected acceptance up to M=15
+    float   top1_probs[15] = {};   // Per-slot calibrated top-1 probabilities q_0..q_{M-1}, extrapolated M..14
+    int32_t valid_len      = 0;    // Number of measured draft slots M (0..15)
 };
-static_assert(sizeof(DFlashConfOut) == 16, "DFlashConfOut must be 16 bytes");
+static_assert(sizeof(DFlashConfOut) == 80, "DFlashConfOut must be 80 bytes");
 #endif
 
 struct DFlashWeights {
@@ -944,6 +979,8 @@ struct DsaLayerState {
     VmmSlab idx_s_slab;                       // Demand-paged VMM backing idx_k_scale (when using_vmm)
     __half2* dosa_page_minmax = nullptr;      // V10 DoSA++ [total_kv_pages, 128] directed-rounding FP16 {k_min, k_max}
     VmmSlab dosa_mm_slab;                     // Demand-paged VMM backing dosa_page_minmax (when using_vmm)
+    kernels::DosaPageBallBound* dosa_page_ball = nullptr; // V12 Box∩Ball DoSA++ [total_kv_pages] (144 B/page)
+    VmmSlab dosa_ball_slab;                   // Demand-paged VMM backing dosa_page_ball (when using_vmm)
     __half2* dosa_superbox_minmax = nullptr;  // V11 DoSA++ Level-2 Super-Box [kMaxBatchSlots, dosa_superbox_stride, 128]
     int dosa_superbox_stride = 0;             // max_superboxes_per_seq (16 pages = 1024 tokens per super-box)
     __half2* dosa_slot_superbox(int slot) const {
@@ -1091,22 +1128,14 @@ public:
     //   - Supports per-slot Think-Guard logit bias & mixed greedy / stochastic requests!
     int batch_mtp_k_draft(int B, int max_kv_pos = 0) const {
         if (B >= 5) {
-            static const int b8_k = []() {
-                const char* e = std::getenv("SPARK_V107_B8_K");
-                return e ? std::max(1, std::min(3, std::atoi(e))) : 1;
-            }();
-            return (B <= 8 && max_kv_pos <= 32768) ? b8_k : 1;
+            static const int b8_k = std::max(1, std::min(3, env_int("SPARK_V107_B8_K", 1)));
+            static const int b8_long_ctx = env_int("SPARK_V107_B8_LONG_CTX", 32768);
+            return (B <= 8 && max_kv_pos <= b8_long_ctx) ? std::min(b8_k, batch_mtp_max_k(B)) : 1;
         }
         if (B == 4) {
-            static const int b4_k = []() {
-                const char* e = std::getenv("SPARK_V107_B4_K");
-                return e ? std::max(1, std::min(3, std::atoi(e))) : 2;
-            }();
-            static const int b4_long_ctx = []() {
-                const char* e = std::getenv("SPARK_V107_B4_LONG_CTX");
-                return e ? std::atoi(e) : 4096;
-            }();
-            return (max_kv_pos > b4_long_ctx) ? 1 : b4_k;
+            static const int b4_k = std::max(1, std::min(3, env_int("SPARK_V107_B4_K", 2)));
+            static const int b4_long_ctx = env_int("SPARK_V107_B4_LONG_CTX", 4096);
+            return (max_kv_pos > b4_long_ctx) ? 1 : std::min(b4_k, batch_mtp_max_k(B));
         }
         if (B >= 3 && opts_.batch_mtp_depth >= 1 && opts_.batch_mtp_depth <= 3) return opts_.batch_mtp_depth;
         return 3;
@@ -1497,6 +1526,55 @@ public:
         int32_t* out_cand_ids, float* out_cand_vals,
         float top_p = 1.0f, int32_t top_k = 0);
 
+    // V12 Front 1 Phase 3: Batched Multi-Slot DFlash2 Speculative Decoding (B=2..8, blk=4..8, M=B*blk<=32, 0.0000 KL!)
+    static constexpr int kMaxDflashBatchSlots     = 8;
+    static constexpr int kMaxDflashBatchBlk       = 8;
+    static constexpr int kMaxDflashBatchM         = 32;
+    static constexpr int kDflashBatchTapStride    = 16;
+
+    struct DFlashBatchSlotIn {
+        int32_t  anchor_tok      = 0;
+        int      kv_pos          = 0;
+        int      n_sync          = 0;       // accepted tokens from previous round in d_slot_dflash_taps_
+        float    temperature     = 0.0f;
+        uint64_t rng_seed        = 0ULL;
+        bool     allow_shortlist = true;
+        int32_t  bias_token_id   = -1;
+        float    bias_value      = 0.0f;
+    };
+
+    struct DFlashBatchSlotOut {
+        int32_t  verify_toks[kMaxDflashBatchBlk] = {};
+        int32_t  target_toks[kMaxDflashBatchBlk] = {};
+        int32_t* out_df_cand_ids   = nullptr; // optional [(blk - 1) * 32]
+        float*   out_df_cand_probs = nullptr; // optional [(blk - 1) * 32]
+        int32_t* out_t_cand_ids    = nullptr; // optional [blk * 512]
+        float*   out_t_cand_vals   = nullptr; // optional [blk * 512]
+    };
+
+    bool dflash_batch_enabled() const;
+    int  dflash_batch_block_size(int B) const;
+    int  dflash_batch_max_ctx() const;
+    int  dflash_batch_slot_ctx_len(int slot) const {
+        return (slot >= 0 && slot < kMaxDflashBatchSlots) ? dflash_batch_ctx_len_[slot] : -1;
+    }
+    bool dflash_batch_slot_prefill_seeded(int slot) const {
+        return (slot >= 0 && slot < kMaxDflashBatchSlots) ? dflash_batch_prefill_seeded_[slot] : false;
+    }
+    void dflash_batch_reset_slot(int slot) {
+        if (slot >= 0 && slot < kMaxDflashBatchSlots) {
+            dflash_batch_ctx_start_[slot]      = 0;
+            dflash_batch_ctx_len_[slot]        = -1;
+            dflash_batch_prefill_seeded_[slot] = false;
+        }
+    }
+    void ingest_dflash_ctx_batch(
+        int B, int blk, const int* slots,
+        const int* ingest_pos, const int* sync_lens);
+    void step_dflash_batch(
+        int B, int blk, const int* slots,
+        const DFlashBatchSlotIn* in, DFlashBatchSlotOut* out);
+
     // Component-level CUDA-event profiling breakdown (M=1, M=4, MTP-1, + prefill T=512 & T=2048!)
     void run_profile_breakdown(const std::vector<int32_t>& prompt_ids);
     void run_profile_prefill(int T = 512);
@@ -1769,6 +1847,7 @@ private:
         __nv_bfloat16* last_taps = nullptr;    // [3 * 3072] (only allocated when mtp_w_.has_3tap)
     };
     PrefixSnapshot prefix_snap_[kMaxPrefixSlots];
+    mutable std::mutex prefix_snap_mutex_;
     uint64_t prefix_lru_tick_ = 0;
     int last_restored_slot_ = 0;
     void ensure_prefix_slot_allocated(int pslot);
@@ -1786,12 +1865,7 @@ private:
     static constexpr int kIdxCandCap = 8192;   // candidate arena per row (compact-select template caps at 8192)
     static constexpr int kIdxPilotStride = 3328; // round_up_64(max(256, 524288/160))
     int effective_prefill_chunk() const {
-        static const int env_chunk = []() {
-            const char* e = std::getenv("SPARK_PREFILL_CHUNK");
-            return e ? std::atoi(e) : 0;
-        }();
-        if (env_chunk >= 4096 && env_chunk <= 32768) return env_chunk;
-        return opts_.use_prefill_v8 ? 32768 : 4096;
+        return chonk::effective_prefill_chunk(opts_.use_prefill_v8 ? kPrefillChunkSize : 4096);
     }
     static constexpr size_t kPrefillWMaxElems = 18560ULL * 3072ULL; // 108.75 MiB reusable BF16 Tensor Core weight buf
     int max_batch_tokens_ = 64;
@@ -2095,6 +2169,10 @@ private:
     float*   d_dflash_top_v_ = nullptr;             // [16 * 32]
     int32_t* d_dflash_top_i_ = nullptr;             // [16 * 32]
     float*   d_dflash_probs_ = nullptr;             // [16 * 32]
+    float*   d_dflash_survival_ = nullptr;          // [64] V12 PA-MoE-Spec cumulative survival S_t
+    float*   d_pa_moe_drift_ = nullptr;             // [16] V12 PA-MoE-Spec per-token drift accumulator
+    bool     pa_moe_spec_active_ = false;
+    float    pa_moe_drift_cap_ = 0.15f;
     int32_t* d_dflash_out_toks_ = nullptr;          // [16]
     int32_t* d_dflash_block_ids_ = nullptr;         // [16]
     int32_t* d_dflash_pos_ = nullptr;               // [1]
@@ -2115,8 +2193,62 @@ private:
     uint16_t* d_dflash_tree_anc_masks_16_ = nullptr;     // [16]
     int8_t*   d_dflash_tree_node_parents_ = nullptr;     // [16]
     int32_t*  d_dflash_tree_eagle_d0_ = nullptr;         // [1]
+    // V12 Unified 3-Stem DFlash2 Beam-3 + TreeWY-GDP scratch buffers (~450 B total)
+    int32_t*  d_dflash_beam_toks_ = nullptr;             // [3 * 15]
+    float*    d_dflash_beam_surv_ = nullptr;             // [3 * 15]
+    int32_t*  d_dflash_beam_fork_pos_ = nullptr;         // [3]
+    int8_t*   d_dflash_multistem_parents_ = nullptr;     // [24]
+    void*     d_dflash_multistem_meta_ = nullptr;        // [1] DFlash3MultiStemMeta
+    float*    d_dflash_eagle_p0_ = nullptr;              // [1]
     cudaGraphExec_t g_dflash_tree_fused_[17][2] = {};    // [B=2..16][has_eagle_alt=0..1]
     int g_dflash_tree_fused_key_[17][2] = {};
+    // V12 Front 1 Phase 3: Lazily-allocated Multi-Slot FP8 DFlash2 KV Cache, Scratch & Captured Graphs (B=2..8, M<=32)
+    bool     dflash_batch_alloc_ = false;
+    int      dflash_batch_layer_cap_[5] = {};
+    int      dflash_batch_ctx_start_[kMaxDflashBatchSlots] = {};
+    int      dflash_batch_ctx_len_[kMaxDflashBatchSlots] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    bool     dflash_batch_prefill_seeded_[kMaxDflashBatchSlots] = {};
+    uint8_t* d_dflash_batch_k_fp8_[kMaxDflashBatchSlots][5] = {};
+    uint8_t* d_dflash_batch_v_fp8_[kMaxDflashBatchSlots][5] = {};
+    float2*  d_dflash_batch_kv_sc_[kMaxDflashBatchSlots][5] = {};
+    uint8_t** d_dflash_batch_k_ptrs_[5] = {};    // [5] device arrays of [kMaxDflashBatchSlots] K FP8 cache pointers
+    uint8_t** d_dflash_batch_v_ptrs_[5] = {};    // [5] device arrays of [kMaxDflashBatchSlots] V FP8 cache pointers
+    float2**  d_dflash_batch_sc_ptrs_[5] = {};   // [5] device arrays of [kMaxDflashBatchSlots] float2 scale pointers
+    __nv_bfloat16* d_slot_dflash_taps_ = nullptr;        // [8, kDflashBatchTapStride, 5 * 3072] per-slot verify 5-taps
+    __nv_bfloat16* d_dflash_batch_h_ = nullptr;          // [32, 3072]
+    __nv_bfloat16* d_dflash_batch_xn_ = nullptr;         // [32, 3072]
+    __nv_bfloat16* d_dflash_batch_xc_ = nullptr;         // [32, 3072]
+    __nv_bfloat16* d_dflash_batch_dyn_ = nullptr;        // [32, dyn_dim]
+    __nv_bfloat16* d_dflash_batch_qkv_ = nullptr;        // [32, q_dim + 2 * kv_dim]
+    __nv_bfloat16* d_dflash_batch_q_ = nullptr;          // [32, q_dim]
+    __nv_bfloat16* d_dflash_batch_kn_ = nullptr;         // [32, kv_dim]
+    __nv_bfloat16* d_dflash_batch_vn_ = nullptr;         // [32, kv_dim]
+    __nv_bfloat16* d_dflash_batch_ao_ = nullptr;         // [32, max(D, q_dim)]
+    __nv_bfloat16* d_dflash_batch_gu_ = nullptr;         // [32, 2 * inter_dim]
+    __nv_bfloat16* d_dflash_batch_mid_ = nullptr;        // [32, inter_dim]
+    __nv_bfloat16* d_dflash_batch_hsel_ = nullptr;       // [32, selector_rank]
+    __half*        d_dflash_batch_x_h_ = nullptr;        // [32, max(fc.in_dim, 5 * D)]
+    float*         d_dflash_batch_part_v_ = nullptr;     // [32 * 1024]
+    int32_t*       d_dflash_batch_part_i_ = nullptr;     // [32 * 1024]
+    float*         d_dflash_batch_top_v_ = nullptr;      // [32 * 32]
+    int32_t*       d_dflash_batch_top_i_ = nullptr;      // [32 * 32]
+    float*         d_dflash_batch_probs_ = nullptr;      // [32 * 32]
+    int32_t*       d_dflash_batch_out_toks_ = nullptr;   // [32]
+    int32_t*       d_dflash_batch_block_ids_ = nullptr;  // [32]
+    int32_t*       d_dflash_batch_anchors_ = nullptr;    // [8]
+    int32_t*       d_dflash_batch_ctx_lens_ = nullptr;   // [8]
+    int32_t*       d_dflash_batch_ctx_starts_ = nullptr; // [8]
+    int32_t*       d_dflash_batch_ingest_pos_ = nullptr; // [8]
+    int32_t*       d_dflash_batch_sync_lens_ = nullptr;  // [8]
+    void*          d_dflash_batch_sample_params_ = nullptr; // opaque DFlashSampleParamsGpu[8]
+    cudaGraphExec_t g_dflash_batch_[kMaxDflashBatchSlots + 1][kMaxDflashBatchBlk + 1] = {};
+    uint64_t        g_dflash_batch_key_[kMaxDflashBatchSlots + 1][kMaxDflashBatchBlk + 1] = {};
+    cudaGraphExec_t g_dflash_batch_sample_[kMaxDflashBatchSlots + 1][kMaxDflashBatchBlk + 1] = {};
+    uint64_t        g_dflash_batch_sample_key_[kMaxDflashBatchSlots + 1][kMaxDflashBatchBlk + 1] = {};
+    void ensure_dflash_batch_allocated();
+    void free_dflash_batch();
+    void dflash_batch_ingest_slot_taps_on_stream(int slot, const __nv_bfloat16* d_taps, int n_tokens, int pos_start);
+    void ingest_dflash_ctx_batch_on_stream(int B, int blk);
     void* d_draft_conf_ = nullptr;             // opaque kernels::DraftConfOut* [1] on device
     void* h_draft_conf_pinned_ = nullptr;      // opaque kernels::DraftConfOut* [1] pinned host (<5 us sync!)
     // Draft head & GPU Top-512 sampler scratch

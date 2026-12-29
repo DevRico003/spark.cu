@@ -41,7 +41,10 @@ CORE_HDRS   := $(SRC_DIR)/json_min.hpp $(SRC_DIR)/config.hpp $(SRC_DIR)/safetens
                $(SRC_DIR)/prefix_plan.hpp $(SRC_DIR)/kv_budget.hpp $(SRC_DIR)/draft_context.hpp \
                $(SRC_DIR)/image_decode.hpp $(SRC_DIR)/suffix_automaton.hpp \
                $(SRC_DIR)/vmm_slab.hpp $(SRC_DIR)/kv_disk_store.hpp $(SRC_DIR)/cpu_affinity.hpp \
-               $(SRC_DIR)/scratch_policy.hpp $(SRC_DIR)/scratch_vram_budget.hpp $(SRC_DIR)/mtp_adaptive.hpp
+               $(SRC_DIR)/env_utils.hpp $(SRC_DIR)/content_hint.hpp $(SRC_DIR)/mxfp8_chunk.hpp \
+               $(SRC_DIR)/prefill_chunk.hpp $(SRC_DIR)/batched_suffix.hpp \
+               $(SRC_DIR)/scratch_policy.hpp $(SRC_DIR)/scratch_vram_budget.hpp $(SRC_DIR)/mtp_adaptive.hpp \
+               $(SRC_DIR)/stop_sequences.hpp $(SRC_DIR)/hybrid_radix_cache.hpp
 KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DIR)/kernels_fp8.cuh \
                $(SRC_DIR)/kernels_gdp.cuh $(SRC_DIR)/kernels_dsa.cuh $(SRC_DIR)/kernels_misc.cuh \
                $(SRC_DIR)/kernels_sm121_prefill.cuh $(SRC_DIR)/prefill_fp8.cuh $(SRC_DIR)/prefill_nvfp4.cuh \
@@ -57,13 +60,14 @@ KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DI
                $(SRC_DIR)/v10_qtip_eora_format.hpp $(SRC_DIR)/kernels_qtip_eora_w1_v10.cuh \
                $(SRC_DIR)/v11_fitq_eora_format.hpp $(SRC_DIR)/kernels_fitq_eora_v11.cuh
 
-.PHONY: all host cuda bench engine spark-cu test_host test_loader test_tekken test_http_server \
-        test_spec_tree test_suffix_automaton test_scratch_policy test_scratch_vram_budget test_sparse_w2 test_nvfp4_wht16 test_gdp_v8 test_prefill_v8 \
-        test_topk_equiv test_v107_wr_race test_router_bias_fix test_affq4_lm_head test_v11_prefill_wave2c test_v11_prefill_12k test_v11_prefill_125k test_v11_tree_dflash_dosa test_v11_entropy_k16 test_v11_decode_b16 test_v11_fitq_hmma_m16 test_draft_context test_batched_suffix test_mtp_adaptive bench_indexer test_gemv_bf16_m32 clean
+.PHONY: all host cuda bench engine spark-cu test_host test_loader test_tekken test_http_server test_scheduler \
+        test_spec_tree test_suffix_automaton test_scratch_policy test_scratch_vram_budget test_json_min test_think_guard test_stop_sequences test_sparse_w2 test_nvfp4_wht16 test_gdp_v8 test_prefill_v8 \
+        test_topk_equiv test_v107_wr_race test_router_bias_fix test_v11_env_chunk test_affq4_lm_head test_v11_prefill_wave2c test_v11_prefill_12k test_v11_prefill_125k test_v11_tree_dflash_dosa test_v11_entropy_k16 test_v11_decode_b16 test_v11_fitq_hmma_m16 test_draft_context test_batched_suffix test_mtp_adaptive bench_indexer test_gemv_bf16_m32 test_c32_lm_moe \
+        test_v12_evict test_v12_prefix_plan test_v12_sam_tree test_hybrid_radix_cache clean
 
 all: engine
 
-host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_tool_key_filter $(BUILD_DIR)/test_tool_key_schema $(BUILD_DIR)/test_json_prefix $(BUILD_DIR)/test_image_embed_cache $(BUILD_DIR)/unique_keys $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_suffix_automaton $(BUILD_DIR)/test_scratch_policy $(BUILD_DIR)/test_scratch_vram_budget
+host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_scheduler $(BUILD_DIR)/test_suffix_automaton $(BUILD_DIR)/test_scratch_policy $(BUILD_DIR)/test_scratch_vram_budget $(BUILD_DIR)/test_json_min $(BUILD_DIR)/test_think_guard $(BUILD_DIR)/test_stop_sequences $(BUILD_DIR)/test_mtp_adaptive $(BUILD_DIR)/test_v11_env_chunk $(BUILD_DIR)/test_prefix_plan $(BUILD_DIR)/test_kv_headroom $(BUILD_DIR)/test_draft_context $(BUILD_DIR)/test_batched_suffix $(BUILD_DIR)/test_v12_evict $(BUILD_DIR)/test_v12_prefix_plan $(BUILD_DIR)/test_v12_sam_tree $(BUILD_DIR)/test_hybrid_radix_cache $(BUILD_DIR)/test_image_embed_cache $(BUILD_DIR)/test_json_prefix $(BUILD_DIR)/test_tool_key_schema $(BUILD_DIR)/unique_keys $(BUILD_DIR)/test_tool_key_filter
 
 cuda: bench engine
 
@@ -81,8 +85,10 @@ test_nvfp4_wht16: $(BUILD_DIR)/test_nvfp4_wht16
 test_gdp_v8: $(BUILD_DIR)/test_gdp_v8
 test_prefill_v8: $(BUILD_DIR)/test_prefill_v8
 test_prefix_plan: $(BUILD_DIR)/test_prefix_plan
+	./$(BUILD_DIR)/test_prefix_plan
 test_scheduler: $(BUILD_DIR)/test_scheduler
 test_kv_headroom: $(BUILD_DIR)/test_kv_headroom
+	./$(BUILD_DIR)/test_kv_headroom
 test_v107_wr_race: $(BUILD_DIR)/test_v107_wr_race
 test_router_bias_fix: $(BUILD_DIR)/test_router_bias_fix
 test_affq4_lm_head: $(BUILD_DIR)/test_affq4_lm_head
@@ -99,8 +105,25 @@ test_batched_suffix: $(BUILD_DIR)/test_batched_suffix
 	./$(BUILD_DIR)/test_batched_suffix
 test_mtp_adaptive: $(BUILD_DIR)/test_mtp_adaptive
 	./$(BUILD_DIR)/test_mtp_adaptive
+test_v11_env_chunk: $(BUILD_DIR)/test_v11_env_chunk
+	./$(BUILD_DIR)/test_v11_env_chunk
+test_v12_evict: $(BUILD_DIR)/test_v12_evict
+	./$(BUILD_DIR)/test_v12_evict
+test_v12_prefix_plan: $(BUILD_DIR)/test_v12_prefix_plan
+	./$(BUILD_DIR)/test_v12_prefix_plan
+test_v12_sam_tree: $(BUILD_DIR)/test_v12_sam_tree
+	./$(BUILD_DIR)/test_v12_sam_tree
+test_hybrid_radix_cache: $(BUILD_DIR)/test_hybrid_radix_cache
+	./$(BUILD_DIR)/test_hybrid_radix_cache
 test_gemv_bf16_m32: $(BUILD_DIR)/test_gemv_bf16_m32
+test_c32_lm_moe: $(BUILD_DIR)/test_c32_lm_moe
 test_scratch_policy: $(BUILD_DIR)/test_scratch_policy
+test_json_min: $(BUILD_DIR)/test_json_min
+	./$(BUILD_DIR)/test_json_min
+test_think_guard: $(BUILD_DIR)/test_think_guard
+	./$(BUILD_DIR)/test_think_guard
+test_stop_sequences: $(BUILD_DIR)/test_stop_sequences
+	./$(BUILD_DIR)/test_stop_sequences
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -126,13 +149,13 @@ $(BUILD_DIR)/unique_keys: $(TEST_DIR)/unique_keys.cpp $(SRC_DIR)/unique_keys.hpp
 $(BUILD_DIR)/test_tool_key_filter: $(TEST_DIR)/test_tool_key_filter.cpp $(SRC_DIR)/tool_key_filter.hpp $(SRC_DIR)/tool_envelope.hpp $(SRC_DIR)/json_prefix.hpp $(SRC_DIR)/unique_keys.hpp $(SRC_DIR)/tool_key_schema.hpp $(SRC_DIR)/json_min.hpp $(SRC_DIR)/tekken.cpp $(SRC_DIR)/tekken.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< $(SRC_DIR)/tekken.cpp $(LDFLAGS) -o $@
 
-$(BUILD_DIR)/test_http_server: $(TEST_DIR)/test_http_server.cpp $(SRC_DIR)/tool_key_schema.hpp $(SRC_DIR)/json_min.hpp $(SRC_DIR)/http_server.cpp $(SRC_DIR)/http_server.hpp $(SRC_DIR)/tekken.cpp $(SRC_DIR)/tekken.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/test_http_server: $(TEST_DIR)/test_http_server.cpp $(SRC_DIR)/json_min.hpp $(SRC_DIR)/tool_key_schema.hpp $(SRC_DIR)/http_server.cpp $(SRC_DIR)/http_server.hpp $(SRC_DIR)/stop_sequences.hpp $(SRC_DIR)/tekken.cpp $(SRC_DIR)/tekken.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_http_server.cpp $(SRC_DIR)/http_server.cpp $(SRC_DIR)/tekken.cpp $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/test_prefix_plan: $(TEST_DIR)/test_prefix_plan.cpp $(SRC_DIR)/prefix_plan.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_prefix_plan.cpp $(LDFLAGS) -o $@
 
-$(BUILD_DIR)/test_scheduler: $(TEST_DIR)/test_scheduler.cpp $(SRC_DIR)/scheduler.cpp $(SRC_DIR)/scheduler.hpp $(SRC_DIR)/http_server.cpp $(SRC_DIR)/http_server.hpp $(SRC_DIR)/tekken.cpp $(SRC_DIR)/tekken.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/test_scheduler: $(TEST_DIR)/test_scheduler.cpp $(SRC_DIR)/scheduler.cpp $(SRC_DIR)/scheduler.hpp $(SRC_DIR)/json_min.hpp $(SRC_DIR)/tool_key_schema.hpp $(SRC_DIR)/prefill_chunk.hpp $(SRC_DIR)/think_guard.hpp $(SRC_DIR)/http_server.cpp $(SRC_DIR)/http_server.hpp $(SRC_DIR)/stop_sequences.hpp $(SRC_DIR)/tekken.cpp $(SRC_DIR)/tekken.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_scheduler.cpp $(SRC_DIR)/scheduler.cpp $(SRC_DIR)/http_server.cpp $(SRC_DIR)/tekken.cpp $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/test_kv_headroom: $(TEST_DIR)/test_kv_headroom.cpp $(SRC_DIR)/kv_budget.hpp | $(BUILD_DIR)
@@ -147,6 +170,21 @@ $(BUILD_DIR)/test_batched_suffix: $(TEST_DIR)/test_batched_suffix.cpp $(SRC_DIR)
 $(BUILD_DIR)/test_mtp_adaptive: $(TEST_DIR)/test_mtp_adaptive.cpp $(SRC_DIR)/mtp_adaptive.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_mtp_adaptive.cpp $(LDFLAGS) -o $@
 
+$(BUILD_DIR)/test_v11_env_chunk: $(TEST_DIR)/test_v11_env_chunk.cpp $(SRC_DIR)/env_utils.hpp $(SRC_DIR)/mxfp8_chunk.hpp $(SRC_DIR)/content_hint.hpp $(SRC_DIR)/prefill_chunk.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_v11_env_chunk.cpp $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/test_v12_evict: $(TEST_DIR)/test_v12_evict.cpp $(SRC_DIR)/mtp_adaptive.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_v12_evict.cpp $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/test_v12_prefix_plan: $(TEST_DIR)/test_v12_prefix_plan.cpp $(SRC_DIR)/prefix_plan.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_v12_prefix_plan.cpp $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/test_v12_sam_tree: $(TEST_DIR)/test_v12_sam_tree.cpp $(SRC_DIR)/suffix_automaton.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_v12_sam_tree.cpp $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/test_hybrid_radix_cache: $(TEST_DIR)/test_hybrid_radix_cache.cpp $(SRC_DIR)/hybrid_radix_cache.hpp $(SRC_DIR)/kv_disk_store.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_hybrid_radix_cache.cpp $(LDFLAGS) -o $@
+
 $(BUILD_DIR)/test_scratch_policy: $(TEST_DIR)/test_scratch_policy.cpp $(SRC_DIR)/scratch_policy.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_scratch_policy.cpp $(LDFLAGS) -o $@
 
@@ -155,10 +193,22 @@ $(BUILD_DIR)/test_scratch_vram_budget: $(TEST_DIR)/test_scratch_vram_budget.cpp 
 
 test_scratch_vram_budget: $(BUILD_DIR)/test_scratch_vram_budget
 
-test_host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_tool_key_filter $(BUILD_DIR)/test_tool_key_schema $(BUILD_DIR)/test_json_prefix $(BUILD_DIR)/test_image_embed_cache $(BUILD_DIR)/unique_keys $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_draft_context $(BUILD_DIR)/test_batched_suffix $(BUILD_DIR)/test_mtp_adaptive $(BUILD_DIR)/test_scratch_policy $(BUILD_DIR)/test_scratch_vram_budget
+$(BUILD_DIR)/test_json_min: $(TEST_DIR)/test_json_min.cpp $(SRC_DIR)/json_min.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_json_min.cpp $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/test_think_guard: $(TEST_DIR)/test_think_guard.cpp $(SRC_DIR)/think_guard.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_think_guard.cpp $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/test_stop_sequences: $(TEST_DIR)/test_stop_sequences.cpp $(SRC_DIR)/stop_sequences.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_stop_sequences.cpp $(LDFLAGS) -o $@
+
+TEKKEN_JSON ?= $(firstword $(wildcard ../meta/tekken.json) $(wildcard models/NemoChonk-Nano-95B-A7B-Preview/tekken.json))
+
+test_host: $(BUILD_DIR)/test_image_embed_cache $(BUILD_DIR)/test_json_prefix $(BUILD_DIR)/test_tool_key_schema $(BUILD_DIR)/unique_keys $(BUILD_DIR)/test_tool_key_filter $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_scheduler $(BUILD_DIR)/test_suffix_automaton $(BUILD_DIR)/test_prefix_plan $(BUILD_DIR)/test_kv_headroom $(BUILD_DIR)/test_draft_context $(BUILD_DIR)/test_batched_suffix $(BUILD_DIR)/test_mtp_adaptive $(BUILD_DIR)/test_v11_env_chunk $(BUILD_DIR)/test_scratch_policy $(BUILD_DIR)/test_scratch_vram_budget $(BUILD_DIR)/test_json_min $(BUILD_DIR)/test_think_guard $(BUILD_DIR)/test_stop_sequences $(BUILD_DIR)/test_v12_evict $(BUILD_DIR)/test_v12_prefix_plan $(BUILD_DIR)/test_v12_sam_tree $(BUILD_DIR)/test_hybrid_radix_cache
 	./$(BUILD_DIR)/test_loader
-	./$(BUILD_DIR)/test_tekken
-	./$(BUILD_DIR)/test_http_server
+	./$(BUILD_DIR)/test_suffix_automaton
+	./$(BUILD_DIR)/test_prefix_plan
+	./$(BUILD_DIR)/test_kv_headroom
 	./$(BUILD_DIR)/test_image_embed_cache
 	./$(BUILD_DIR)/test_json_prefix
 	./$(BUILD_DIR)/test_tool_key_schema
@@ -167,8 +217,23 @@ test_host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_t
 	./$(BUILD_DIR)/test_draft_context
 	./$(BUILD_DIR)/test_batched_suffix
 	./$(BUILD_DIR)/test_mtp_adaptive
+	./$(BUILD_DIR)/test_v11_env_chunk
 	./$(BUILD_DIR)/test_scratch_policy
 	./$(BUILD_DIR)/test_scratch_vram_budget
+	./$(BUILD_DIR)/test_json_min
+	./$(BUILD_DIR)/test_think_guard
+	./$(BUILD_DIR)/test_stop_sequences
+	./$(BUILD_DIR)/test_v12_evict
+	./$(BUILD_DIR)/test_v12_prefix_plan
+	./$(BUILD_DIR)/test_v12_sam_tree
+	./$(BUILD_DIR)/test_hybrid_radix_cache
+	@if [ -n "$(TEKKEN_JSON)" ] && [ -f "$(TEKKEN_JSON)" ]; then \
+	  ./$(BUILD_DIR)/test_tekken "$(TEKKEN_JSON)" && \
+	  ./$(BUILD_DIR)/test_http_server "$(TEKKEN_JSON)" && \
+	  ./$(BUILD_DIR)/test_scheduler "$(TEKKEN_JSON)"; \
+	else \
+	  echo "SKIP tokenizer tests: set TEKKEN_JSON=/path/to/tekken.json (default ../meta/tekken.json)"; \
+	fi
 
 $(BUILD_DIR)/bench_mxfp4_fp8: $(TEST_DIR)/bench_mxfp4_fp8.cu $(KERNEL_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@
@@ -243,6 +308,9 @@ $(BUILD_DIR)/test_gemv_bf16_m32: $(TEST_DIR)/test_gemv_bf16_m32.cu $(KERNEL_HDRS
 	$(NVCC) $(NVCCFLAGS) $< -o $@
 
 $(BUILD_DIR)/test_router_bias_fix: $(TEST_DIR)/test_router_bias_fix.cu $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $< -o $@
+
+$(BUILD_DIR)/test_c32_lm_moe: $(TEST_DIR)/test_c32_lm_moe.cu $(KERNEL_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@
 
 clean:

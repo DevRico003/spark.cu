@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "../src/tekken.hpp"
 
 #include <cassert>
@@ -27,7 +28,7 @@ static std::vector<std::string> split_v15(std::string_view s) {
 
 int main(int argc, char** argv) {
     const std::string tekken_path =
-        (argc > 1) ? std::string(argv[1]) : std::string("../meta/tekken.json");
+        (argc > 1) ? std::string(argv[1]) : (std::getenv("TEKKEN_JSON") ? std::string(std::getenv("TEKKEN_JSON")) : std::string("../meta/tekken.json"));
 
     // 1. Pre-tokenizer n4-v6 unit tests
     {

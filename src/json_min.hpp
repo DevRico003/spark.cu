@@ -110,6 +110,9 @@ public:
         skip_ws();
         Value v = parse_value();
         skip_ws();
+        if (pos_ != len_) {
+            throw std::runtime_error("json: trailing characters at offset " + std::to_string(pos_));
+        }
         return v;
     }
 
@@ -117,6 +120,8 @@ private:
     const char* data_;
     size_t len_;
     size_t pos_;
+    size_t depth_ = 0;
+    static constexpr size_t kMaxDepth = 256;
 
     void skip_ws() {
         while (pos_ < len_) {
@@ -189,6 +194,7 @@ private:
                 return out;
             }
             if (c == '\\') break;
+            if (c < 0x20u) throw std::runtime_error("json: unescaped control character in string");
             ++pos_;
         }
         // Slow path with escape handling.
@@ -208,43 +214,52 @@ private:
                     case 'r':  out.push_back('\r'); break;
                     case 't':  out.push_back('\t'); break;
                     case 'u': {
-                        auto read_unit = [&]() {
-                            if (pos_ + 4 > len_) throw std::runtime_error("json: short \\u escape");
-                            uint32_t cp = 0;
-                            for (int i = 0; i < 4; ++i) {
-                                char h = next();
-                                cp <<= 4;
-                                if (h >= '0' && h <= '9') cp |= static_cast<uint32_t>(h - '0');
-                                else if (h >= 'a' && h <= 'f') cp |= static_cast<uint32_t>(10 + h - 'a');
-                                else if (h >= 'A' && h <= 'F') cp |= static_cast<uint32_t>(10 + h - 'A');
-                                else throw std::runtime_error("json: invalid hex in \\u escape");
+                        auto try_parse_hex4 = [&](size_t off, uint32_t& val) -> bool {
+                            if (off + 4 > len_) return false;
+                            uint32_t v = 0;
+                            for (size_t i = 0; i < 4; ++i) {
+                                char h = data_[off + i];
+                                v <<= 4;
+                                if (h >= '0' && h <= '9') v |= static_cast<uint32_t>(h - '0');
+                                else if (h >= 'a' && h <= 'f') v |= static_cast<uint32_t>(10 + h - 'a');
+                                else if (h >= 'A' && h <= 'F') v |= static_cast<uint32_t>(10 + h - 'A');
+                                else return false;
                             }
-                            return cp;
+                            val = v;
+                            return true;
                         };
-                        uint32_t cp = read_unit();
-                        if (cp >= 0xd800 && cp <= 0xdbff && pos_ + 6 <= len_ &&
-                            data_[pos_] == '\\' && data_[pos_ + 1] == 'u') {
-                            pos_ += 2;
-                            const uint32_t low = read_unit();
-                            if (low >= 0xdc00 && low <= 0xdfff)
-                                cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
-                            else
-                                pos_ -= 6;
+                        if (pos_ + 4 > len_) throw std::runtime_error("json: short \\u escape");
+                        uint32_t cp = 0;
+                        if (!try_parse_hex4(pos_, cp)) {
+                            throw std::runtime_error("json: invalid hex in \\u escape");
                         }
-                        if (cp < 0x80) {
+                        pos_ += 4;
+                        if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                            uint32_t lo = 0;
+                            if (pos_ + 6 <= len_ && data_[pos_] == '\\' && data_[pos_ + 1] == 'u'
+                                && try_parse_hex4(pos_ + 2, lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
+                                pos_ += 6;
+                                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                            } else {
+                                cp = 0xFFFDu;
+                            }
+                        } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                            cp = 0xFFFDu;
+                        }
+                        if (cp < 0x80u) {
                             out.push_back(static_cast<char>(cp));
-                        } else if (cp < 0x800) {
-                            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                        } else if (cp < 0x10000) {
-                            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-                            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                        } else if (cp < 0x800u) {
+                            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+                            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                        } else if (cp < 0x10000u) {
+                            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+                            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
                         } else {
-                            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
-                            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-                            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+                            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+                            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
                         }
                         break;
                     }
@@ -252,6 +267,9 @@ private:
                         throw std::runtime_error("json: invalid escape sequence");
                 }
             } else {
+                if (static_cast<unsigned char>(c) < 0x20u) {
+                    throw std::runtime_error("json: unescaped control character in string");
+                }
                 out.push_back(c);
             }
         }
@@ -262,16 +280,32 @@ private:
         size_t start = pos_;
         bool is_float = false;
         if (data_[pos_] == '-') ++pos_;
-        while (pos_ < len_ && data_[pos_] >= '0' && data_[pos_] <= '9') ++pos_;
+        if (pos_ >= len_ || data_[pos_] < '0' || data_[pos_] > '9') {
+            throw std::runtime_error("json: invalid number at offset " + std::to_string(start));
+        }
+        if (data_[pos_] == '0') {
+            ++pos_;
+            if (pos_ < len_ && data_[pos_] >= '0' && data_[pos_] <= '9') {
+                throw std::runtime_error("json: leading zero in number at offset " + std::to_string(start));
+            }
+        } else {
+            while (pos_ < len_ && data_[pos_] >= '0' && data_[pos_] <= '9') ++pos_;
+        }
         if (pos_ < len_ && data_[pos_] == '.') {
             is_float = true;
             ++pos_;
+            if (pos_ >= len_ || data_[pos_] < '0' || data_[pos_] > '9') {
+                throw std::runtime_error("json: missing fraction digits at offset " + std::to_string(start));
+            }
             while (pos_ < len_ && data_[pos_] >= '0' && data_[pos_] <= '9') ++pos_;
         }
         if (pos_ < len_ && (data_[pos_] == 'e' || data_[pos_] == 'E')) {
             is_float = true;
             ++pos_;
             if (pos_ < len_ && (data_[pos_] == '+' || data_[pos_] == '-')) ++pos_;
+            if (pos_ >= len_ || data_[pos_] < '0' || data_[pos_] > '9') {
+                throw std::runtime_error("json: missing exponent digits at offset " + std::to_string(start));
+            }
             while (pos_ < len_ && data_[pos_] >= '0' && data_[pos_] <= '9') ++pos_;
         }
         std::string tmp(data_ + start, pos_ - start);
@@ -288,11 +322,13 @@ private:
 
     Value parse_array() {
         next(); // '['
+        if (++depth_ > kMaxDepth) throw std::runtime_error("json: maximum nesting depth exceeded");
         Value v;
         v.type = Type::Array;
         skip_ws();
         if (peek() == ']') {
             ++pos_;
+            --depth_;
             return v;
         }
         while (true) {
@@ -302,16 +338,19 @@ private:
             if (c == ']') break;
             if (c != ',') throw std::runtime_error("json: expected ',' or ']' in array");
         }
+        --depth_;
         return v;
     }
 
     Value parse_object() {
         next(); // '{'
+        if (++depth_ > kMaxDepth) throw std::runtime_error("json: maximum nesting depth exceeded");
         Value v;
         v.type = Type::Object;
         skip_ws();
         if (peek() == '}') {
             ++pos_;
+            --depth_;
             return v;
         }
         while (true) {
@@ -325,6 +364,7 @@ private:
             if (c == '}') break;
             if (c != ',') throw std::runtime_error("json: expected ',' or '}' in object");
         }
+        --depth_;
         return v;
     }
 };

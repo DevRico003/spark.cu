@@ -900,6 +900,72 @@ CHDF_HDR_FMT = "<8sIIIIIII28s"
 CHDF_HDR_SIZE = struct.calcsize(CHDF_HDR_FMT)
 
 
+def compute_tekken_v15_assistant_mask(
+    toks: np.ndarray,
+    einst_token_id: int = 4,
+    bos_token_id: int = 1,
+    eos_token_id: int = 2,
+    inst_token_id: int = 3,
+) -> np.ndarray:
+    """Compute exact Tekken v15 per-token assistant mask across packed multi-doc sequences.
+
+    State transitions:
+      - `[/INST]` (4): marked 0 itself; subsequent tokens become 1.
+      - `<s>` (1), `[INST]` (3), `</s>` (2): marked 0 and reset state to 0.
+    Strictly tokens after `[/INST]` and before `</s>` / `<s>` / `[INST]` are 1, preventing
+    any cross-doc boundary or EOS-padding leakage.
+    """
+    arr = np.asarray(toks)
+    sl = int(arr.shape[0])
+    if sl == 0:
+        return np.zeros((0,), dtype=np.bool_)
+    is_einst = (arr == einst_token_id)
+    is_off = (arr == bos_token_id) | (arr == inst_token_id) | (arr == eos_token_id)
+    is_ctrl = is_einst | is_off
+    idx = np.arange(sl, dtype=np.int64)
+    last_ctrl = np.maximum.accumulate(np.where(is_ctrl, idx, -1))
+    return (~is_ctrl) & (last_ctrl >= 0) & is_einst[np.maximum(last_ctrl, 0)]
+
+
+def valid_anchor_positions(
+    toks: np.ndarray,
+    sl: int,
+    l_ctx: int,
+    m_pos: int,
+    assistant_only: bool = True,
+    einst_token_id: int = 4,
+    fallback_if_empty: bool = True,
+) -> np.ndarray:
+    """Return all valid anchor indices `p in [l_ctx, sl - m_pos)` for a (possibly packed) sequence.
+
+    When `assistant_only=True`, keeps every `p` where `asst_mask[p : p + m_pos + 1].all()` so
+    anchors are sampled uniformly across ALL packed documents with zero cross-doc leakage.
+    Falls back cleanly to `[l_ctx, sl - m_pos)` only if a sequence has zero valid assistant spans
+    (when `fallback_if_empty=True`).
+    """
+    lo = int(l_ctx)
+    hi = int(sl - m_pos)
+    if hi <= lo:
+        if not fallback_if_empty:
+            return np.empty((0,), dtype=np.int64)
+        lo_safe = min(lo, max(1, sl - m_pos - 1))
+        hi_safe = max(lo_safe + 1, hi)
+        return np.arange(lo_safe, hi_safe, dtype=np.int64)
+    win = int(m_pos) + 1
+    if assistant_only:
+        valid_tok = compute_tekken_v15_assistant_mask(toks, einst_token_id=einst_token_id)
+    else:
+        valid_tok = (toks != 2)
+    cs = np.empty(sl + 1, dtype=np.int32)
+    cs[0] = 0
+    np.cumsum(valid_tok, out=cs[1:])
+    window_sums = cs[lo + win : hi + win] - cs[lo : hi]
+    valid_pos = np.flatnonzero(window_sums == win).astype(np.int64) + lo
+    if valid_pos.size == 0 and fallback_if_empty:
+        return np.arange(lo, hi, dtype=np.int64)
+    return valid_pos
+
+
 class Chdf5TapDataset:
     """Zero-RAM-bloat multi-shard streaming memmap reader for `spark-cu --dump-dflash2-5tap`
     supporting both `CHDF0005` (5-tap hidden states) and `CHDF0006` (5-tap + exact Top-K FP16 teacher logits)."""
@@ -1005,34 +1071,34 @@ class Chdf5TapDataset:
             rem -= n_s
         raise IndexError(g_idx)
 
-    def _anchor_bounds(self, toks: np.ndarray, sl: int, l_ctx: int, m_pos: int) -> Tuple[int, int]:
-        lo = l_ctx
-        hi = sl - m_pos
-        a_start = 0
-        if self.assistant_only:
-            # Sample strictly inside assistant completion after last [/INST] (token 4 in Tekken v15)
-            hits = np.flatnonzero(toks == self.einst_token_id)
-            if len(hits) > 0:
-                a_start = int(hits[-1]) + 1
-                lo = max(lo, a_start)
-        # Never sample anchors or targets inside trailing EOS (token 2) padding!
-        eos_hits = np.flatnonzero(toks[a_start:] == 2)
-        if len(eos_hits) > 0:
-            eos_pos = a_start + int(eos_hits[0])
-            hi = min(hi, eos_pos - m_pos)
-        return lo, hi
+    def _valid_anchor_positions(
+        self, toks: np.ndarray, sl: int, l_ctx: int, m_pos: int, fallback_if_empty: bool = False
+    ) -> np.ndarray:
+        return valid_anchor_positions(
+            toks,
+            sl=sl,
+            l_ctx=l_ctx,
+            m_pos=m_pos,
+            assistant_only=self.assistant_only,
+            einst_token_id=self.einst_token_id,
+            fallback_if_empty=fallback_if_empty,
+        )
 
     def _sample_valid_seq(self, l_ctx: int, m_pos: int, min_span: int = 1):
+        best_nonempty = None
         for _ in range(32):
             s = int(self.rng.integers(0, self.n_seqs))
             toks, taps_u16, topk_ids, topk_logits, sl = self._get_seq(s)
-            lo, hi = self._anchor_bounds(toks, sl, l_ctx, m_pos)
-            if hi - lo >= min_span:
-                return toks, taps_u16, topk_ids, topk_logits, sl, lo, hi
-        # Fallback if all 32 tries were short: use last attempt clamped safely
-        lo = min(l_ctx, max(1, sl - m_pos - 1))
-        hi = max(lo + 1, sl - m_pos)
-        return toks, taps_u16, topk_ids, topk_logits, sl, lo, hi
+            valid_pos = self._valid_anchor_positions(toks, sl, l_ctx, m_pos, fallback_if_empty=False)
+            if valid_pos.size >= min_span:
+                return toks, taps_u16, topk_ids, topk_logits, sl, valid_pos
+            if valid_pos.size > 0 and (best_nonempty is None or valid_pos.size > best_nonempty[-1].size):
+                best_nonempty = (toks, taps_u16, topk_ids, topk_logits, sl, valid_pos)
+        if best_nonempty is not None:
+            return best_nonempty
+        # Fallback cleanly to [l_ctx, sl - m_pos) only if sampled sequences had zero valid assistant spans
+        valid_pos = self._valid_anchor_positions(toks, sl, l_ctx, m_pos, fallback_if_empty=True)
+        return toks, taps_u16, topk_ids, topk_logits, sl, valid_pos
 
     def _maybe_print_topk_sanity(self, target_ids: torch.Tensor, teacher_ids: torch.Tensor) -> None:
         if self._printed_topk_sanity:
@@ -1065,8 +1131,8 @@ class Chdf5TapDataset:
             t_ids_out = torch.empty((B, M, self.topk), dtype=torch.int64) if self.has_topk else None
             t_log_out = torch.empty((B, M, self.topk), dtype=torch.float16) if self.has_topk else None
             for b in range(B):
-                toks, taps_u16, topk_ids, topk_logits, sl, lo, hi = self._sample_valid_seq(L, M, min_span=1)
-                anc_pos = int(self.rng.integers(lo, max(lo + 1, hi)))
+                toks, taps_u16, topk_ids, topk_logits, sl, valid_pos = self._sample_valid_seq(L, M, min_span=1)
+                anc_pos = int(valid_pos[int(self.rng.integers(0, valid_pos.size))])
                 ctx_slice = taps_u16[anc_pos - L : anc_pos].copy()
                 taps_bf16 = torch.from_numpy(ctx_slice).view(torch.bfloat16)
                 taps_out[b] = taps_bf16.to(dtype)
@@ -1091,12 +1157,11 @@ class Chdf5TapDataset:
         seqs_data = []
         anc_pos_arr = np.empty((B, A), dtype=np.int64)
         for b in range(B):
-            toks, taps_u16, topk_ids, topk_logits, sl, lo, hi = self._sample_valid_seq(L, M, min_span=A)
-            span = max(1, hi - lo)
-            if span >= A:
-                chosen = np.sort(self.rng.choice(np.arange(lo, hi, dtype=np.int64), size=A, replace=False))
+            toks, taps_u16, topk_ids, topk_logits, sl, valid_pos = self._sample_valid_seq(L, M, min_span=A)
+            if valid_pos.size >= A:
+                chosen = np.sort(self.rng.choice(valid_pos, size=A, replace=False))
             else:
-                chosen = np.sort(self.rng.integers(lo, max(lo + 1, hi), size=A, dtype=np.int64))
+                chosen = np.sort(self.rng.choice(valid_pos, size=A, replace=True))
             anc_pos_arr[b] = chosen
             seqs_data.append((toks, taps_u16, topk_ids, topk_logits, sl))
 
@@ -1293,20 +1358,24 @@ def evaluate_val_batches(
     n = max(1, len(val_batches))
     with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
         for b in val_batches:
-            logits, h_draft = _forward_batch(model, b)
+            b_dev = {
+                k: (v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) and v.device != device else v)
+                for k, v in b.items()
+            }
+            logits, h_draft = _forward_batch(model, b_dev)
             l_u, m = compute_streak_weighted_ce(
-                logits.float(), b["target_ids"], decay_gamma=decay_gamma, early_positions=early_positions, early_boost=early_boost
+                logits.float(), b_dev["target_ids"], decay_gamma=decay_gamma, early_positions=early_positions, early_boost=early_boost
             )
-            if "teacher_ids" in b and "teacher_logits" in b:
+            if "teacher_ids" in b_dev and "teacher_logits" in b_dev:
                 l_kl = compute_soft_kl_topk_loss(
-                    logits, b["teacher_ids"], b["teacher_logits"],
-                    targets=b["target_ids"], kl_temp=kl_temp,
+                    logits, b_dev["teacher_ids"], b_dev["teacher_logits"],
+                    targets=b_dev["target_ids"], kl_temp=kl_temp,
                     decay_gamma=decay_gamma, early_positions=early_positions, early_boost=early_boost,
                 )
                 tot_kl += float(l_kl.item())
                 has_kl = True
             l_s, e_s = compute_selector_bilinear_loss(
-                model, logits, h_draft, b["anchor_ids"], b["target_ids"],
+                model, logits, h_draft, b_dev["anchor_ids"], b_dev["target_ids"],
                 decay_gamma=decay_gamma, early_positions=early_positions, early_boost=early_boost,
             )
             tot_loss += float(l_u.item())
@@ -1337,9 +1406,51 @@ def _build_dflash2_param_groups(model: DFlash2DraftModel, lr: float, weight_deca
         else:
             main_p.append(p)
     groups = [{"params": main_p, "lr": lr, "weight_decay": weight_decay, "lr_scale": 1.0}]
-    if cb_p:
+    if cb_p and cb_lr_scale > 0.0:
         groups.append({"params": cb_p, "lr": lr * cb_lr_scale, "weight_decay": 0.0, "lr_scale": cb_lr_scale})
     return groups
+
+
+def _save_ema_pretrained(
+    model: DFlash2DraftModel,
+    ema_shadow: Sequence[Tuple[torch.nn.Parameter, torch.Tensor]],
+    ema_dir: str | Path,
+    extra_meta: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Temporarily swap EMA shadow tensors into `model`, save pretrained checkpoint, then restore."""
+    backups: List[Tuple[torch.nn.Parameter, torch.Tensor]] = []
+    try:
+        with torch.no_grad():
+            for p, sh in ema_shadow:
+                backups.append((p, p.data.clone()))
+                p.data.copy_(sh.to(device=p.device, dtype=p.dtype))
+        return model.save_pretrained(ema_dir, extra_meta=extra_meta)
+    finally:
+        with torch.no_grad():
+            for p, orig in backups:
+                p.data.copy_(orig)
+
+
+def _eval_ema_val_batches(
+    model: DFlash2DraftModel,
+    ema_shadow: Sequence[Tuple[torch.nn.Parameter, torch.Tensor]],
+    val_batches: Sequence[Dict[str, Any]],
+    decay_gamma: float,
+    early_positions: int,
+    early_boost: float,
+    kl_temp: float,
+) -> Dict[str, float]:
+    backups: List[Tuple[torch.nn.Parameter, torch.Tensor]] = []
+    try:
+        with torch.no_grad():
+            for p, sh in ema_shadow:
+                backups.append((p, p.data.clone()))
+                p.data.copy_(sh.to(device=p.device, dtype=p.dtype))
+        return evaluate_val_batches(model, val_batches, decay_gamma, early_positions, early_boost, kl_temp=kl_temp)
+    finally:
+        with torch.no_grad():
+            for p, orig in backups:
+                p.data.copy_(orig)
 
 
 def train_stock_v2(
@@ -1361,6 +1472,9 @@ def train_stock_v2(
     val_batches: Optional[Sequence[Dict[str, Any]]] = None,
     eval_every: int = 500,
     out_dir: Optional[str | Path] = None,
+    cb_lr_scale: float = 0.25,
+    sp_reg: float = 0.0,
+    ema_decay: float = 0.0,
 ) -> List[Dict[str, float]]:
     """Train DFlash2-v2/v3 (`all_sliding=True`, WHT16-NVFP4 QAT, optional Soft-KL Top-K + Multi-Anchor, joint selector CE)."""
     model.cfg.set_all_sliding(True)
@@ -1368,19 +1482,43 @@ def train_stock_v2(
         p.requires_grad_(True)
     model.embed_tokens.weight.requires_grad_(False)
     model.lm_head.weight.requires_grad_(False)
+    if cb_lr_scale <= 0.0:
+        model.selector_pred_cb.requires_grad_(False)
+        model.selector_succ_cb.requires_grad_(False)
 
     device = next(model.parameters()).device
     use_bf16 = device.type == "cuda"
     in_dtype = torch.bfloat16 if use_bf16 else torch.float32
     opt = torch.optim.AdamW(
-        _build_dflash2_param_groups(model, lr=lr, weight_decay=weight_decay, cb_lr_scale=0.25),
+        _build_dflash2_param_groups(model, lr=lr, weight_decay=weight_decay, cb_lr_scale=cb_lr_scale),
         betas=(0.9, 0.95),
     )
+
+    # Optional L2-SP anchor weights (stored in BF16 on device only when sp_reg > 0)
+    sp_init: Optional[List[Tuple[torch.nn.Parameter, torch.Tensor, float]]] = None
+    if sp_reg > 0.0:
+        sp_init = []
+        for pg in opt.param_groups:
+            pg_scale = float(pg.get("lr_scale", 1.0))
+            for p in pg["params"]:
+                sp_init.append((p, p.detach().to(device=p.device, dtype=torch.bfloat16).clone(), pg_scale))
+
+    # Optional EMA shadow weights (FP32 on device for stall-free updates when ema_decay > 0)
+    ema_shadow: Optional[List[Tuple[torch.nn.Parameter, torch.Tensor]]] = None
+    if ema_decay > 0.0:
+        ema_shadow = [
+            (p, p.detach().float().clone())
+            for pg in opt.param_groups
+            for p in pg["params"]
+        ]
+
     model.train()
     history: List[Dict[str, float]] = []
     warmup = max(1, steps // 15)
     t0 = time.time()
     best_e_sel = -1.0
+    best_ema_e_sel = -1.0
+    saved_ema = False
     if val_batches:
         v0 = evaluate_val_batches(model, val_batches, decay_gamma, early_positions, early_boost, kl_temp=kl_temp)
         best_e_sel = v0["val_e_sel"]
@@ -1388,8 +1526,9 @@ def train_stock_v2(
         print(f"  [stock-v2 VAL step    0] val_loss={v0['val_loss']:.4f}{kl_s} | sel_loss={v0['val_sel_loss']:.4f} | E[L]_raw={v0['val_e_raw']:.3f} | E[L]_sel={v0['val_e_sel']:.3f}", flush=True)
     for step in range(steps):
         mult = cosine_lr_multiplier(step, steps, warmup_steps=warmup)
+        cur_lr = float(lr * mult)
         for pg in opt.param_groups:
-            pg["lr"] = lr * mult * pg.get("lr_scale", 1.0)
+            pg["lr"] = cur_lr * pg.get("lr_scale", 1.0)
 
         opt.zero_grad(set_to_none=True)
         loss_acc = 0.0
@@ -1436,16 +1575,27 @@ def train_stock_v2(
             metrics = m
         torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
         opt.step()
+        if sp_init is not None:
+            with torch.no_grad():
+                for p, p_init, pg_scale in sp_init:
+                    sp_alpha = min(1.0, float(cur_lr * pg_scale * sp_reg))
+                    if sp_alpha > 0.0:
+                        p.data.lerp_(p_init.to(dtype=p.dtype), sp_alpha)
+        if ema_shadow is not None:
+            one_minus_ema = 1.0 - float(ema_decay)
+            with torch.no_grad():
+                for p, sh in ema_shadow:
+                    sh.lerp_(p.detach().float(), one_minus_ema)
         metrics["loss"] = loss_acc
         metrics["ce_loss"] = ce_acc
         if used_kl:
             metrics["kl_loss"] = kl_acc
         metrics["e_sel"] = esel_acc
-        metrics["lr"] = float(lr * mult)
+        metrics["lr"] = cur_lr
         history.append(metrics)
         if log_every > 0 and (step == 0 or (step + 1) % log_every == 0 or step + 1 == steps):
             kl_str = f" | ce={ce_acc:.4f} kl={kl_acc:.4f}" if used_kl else ""
-            print(f"  [stock-v2] step {step+1:4d}/{steps} | loss={loss_acc:.4f}{kl_str} | E[L]_raw={metrics['e_streak']:.2f} | E[L]_sel={esel_acc:.2f} | lr={lr*mult:.2e} | {time.time()-t0:.1f}s", flush=True)
+            print(f"  [stock-v2] step {step+1:4d}/{steps} | loss={loss_acc:.4f}{kl_str} | E[L]_raw={metrics['e_streak']:.2f} | E[L]_sel={esel_acc:.2f} | lr={cur_lr:.2e} | {time.time()-t0:.1f}s", flush=True)
         if val_batches and eval_every > 0 and ((step + 1) % eval_every == 0 or step + 1 == steps):
             vm = evaluate_val_batches(model, val_batches, decay_gamma, early_positions, early_boost, kl_temp=kl_temp)
             tag = ""
@@ -1453,9 +1603,34 @@ def train_stock_v2(
                 best_e_sel = vm["val_e_sel"]
                 tag = " *BEST*"
                 if out_dir is not None:
-                    model.save_pretrained(out_dir, extra_meta={"mode": "stock-v2", "best_step": str(step + 1), "val_e_sel": f"{best_e_sel:.4f}"})
+                    best_meta = {"mode": "stock-v2", "best_step": str(step + 1), "val_e_sel": f"{best_e_sel:.4f}"}
+                    model.save_pretrained(Path(out_dir) / "best", extra_meta=best_meta)
+                    model.save_pretrained(out_dir, extra_meta=best_meta)
             kl_s = f" | val_kl={vm['val_kl']:.4f}" if "val_kl" in vm else ""
-            print(f"  [stock-v2 VAL step {step+1:4d}] val_loss={vm['val_loss']:.4f}{kl_s} | sel_loss={vm['val_sel_loss']:.4f} | E[L]_raw={vm['val_e_raw']:.3f} | E[L]_sel={vm['val_e_sel']:.3f}{tag}", flush=True)
+            ema_s = ""
+            if ema_shadow is not None:
+                v_ema = _eval_ema_val_batches(model, ema_shadow, val_batches, decay_gamma, early_positions, early_boost, kl_temp)
+                ema_tag = ""
+                if v_ema["val_e_sel"] > best_ema_e_sel:
+                    best_ema_e_sel = v_ema["val_e_sel"]
+                    ema_tag = " *EMA-BEST*"
+                    if out_dir is not None:
+                        _save_ema_pretrained(
+                            model,
+                            ema_shadow,
+                            Path(out_dir) / "ema",
+                            extra_meta={"mode": "stock-v2-ema", "ema_decay": str(ema_decay), "best_step": str(step + 1), "val_e_sel": f"{best_ema_e_sel:.4f}"},
+                        )
+                        saved_ema = True
+                ema_s = f" | EMA_E[L]_sel={v_ema['val_e_sel']:.3f}{ema_tag}"
+            print(f"  [stock-v2 VAL step {step+1:4d}] val_loss={vm['val_loss']:.4f}{kl_s} | sel_loss={vm['val_sel_loss']:.4f} | E[L]_raw={vm['val_e_raw']:.3f} | E[L]_sel={vm['val_e_sel']:.3f}{tag}{ema_s}", flush=True)
+    if ema_shadow is not None and out_dir is not None and not saved_ema:
+        _save_ema_pretrained(
+            model,
+            ema_shadow,
+            Path(out_dir) / "ema",
+            extra_meta={"mode": "stock-v2-ema", "ema_decay": str(ema_decay), "step": str(steps)},
+        )
     return history
 
 
@@ -1891,6 +2066,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--base-model-dir", type=str, default="", help="Target base model directory to load frozen embed_tokens & lm_head")
     ap.add_argument("--data-path", type=str, default="", help="On-policy trace dump (CHDF0005/CHDF0006 .bin or comma-separated shards, .pt, or .jsonl)")
     ap.add_argument("--val-path", type=str, default="", help="Optional held-out CHDF0005/CHDF0006 .bin validation file for periodic E[L]_sel eval & best-checkpoint saving")
+    ap.add_argument("--val-anchors", type=int, default=4, help="Number of distinct anchor blocks per validation sequence (default: 4)")
     ap.add_argument("--eval-every", type=int, default=500, help="Evaluate on --val-path every N steps")
     ap.add_argument("--out-dir", type=str, default="", help="Output directory for spark.cu --dflash compatible checkpoint")
     ap.add_argument("--batch-size", type=int, default=4, help="Micro-batch sequences for CHDF0005/CHDF0006 streaming")
@@ -1910,6 +2086,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--grad-checkpoint", action="store_true", default=True, help="Use use_reentrant=False gradient checkpointing")
     ap.add_argument("--steps", type=int, default=1000, help="Total steps for --mode stock-v2")
     ap.add_argument("--lr", type=float, default=3e-4, help="Peak LR for --mode stock-v2")
+    ap.add_argument("--cb-lr-scale", type=float, default=0.25, help="LR scale for selector predecessor/successor codebooks (pass 0.05 or 0.0 to protect pretrained rare bigram rows)")
+    ap.add_argument("--sp-reg", type=float, default=0.0, help="L2-SP anchor pull toward theta_init via decoupled lerp after opt.step() (0.0 disables)")
+    ap.add_argument("--ema-decay", type=float, default=0.0, help="EMA shadow weight decay (e.g. 0.995; saved to ema/model.safetensors alongside best/model.safetensors)")
     ap.add_argument("--stage1-steps", type=int, default=300, help="Stage 1 frozen-5L steps (--mode blackfrost-adapter)")
     ap.add_argument("--stage2-steps", type=int, default=700, help="Stage 2 unfrozen cosine steps (--mode blackfrost-adapter)")
     ap.add_argument("--stage1-lr", type=float, default=1e-3, help="Stage 1 LR (--mode blackfrost-adapter)")
@@ -1932,6 +2111,15 @@ def main() -> int:
         return 2
     if args.anchors_per_seq < 1:
         print(f"Error: --anchors-per-seq must be >= 1, got {args.anchors_per_seq}", file=sys.stderr)
+        return 2
+    if args.val_anchors < 1:
+        print(f"Error: --val-anchors must be >= 1, got {args.val_anchors}", file=sys.stderr)
+        return 2
+    if not (0.0 <= args.ema_decay < 1.0):
+        print(f"Error: --ema-decay must be in [0.0, 1.0), got {args.ema_decay}", file=sys.stderr)
+        return 2
+    if args.sp_reg < 0.0:
+        print(f"Error: --sp-reg must be >= 0.0, got {args.sp_reg}", file=sys.stderr)
         return 2
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1988,13 +2176,18 @@ def main() -> int:
             assistant_only=args.assistant_only, seed=999,
         )
         v_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
-        val_batches_list = [vds.sample_batch(8, device=device, dtype=v_dtype) for _ in range(32)]
+        val_batches_list = [
+            vds.sample_batch(8, device=torch.device("cpu"), dtype=v_dtype, anchors_per_seq=args.val_anchors)
+            for _ in range(32)
+        ]
 
     print(
         f"[train_dflash2_v11] mode={args.mode} | layers={cfg.num_hidden_layers} | "
         f"all_sliding={cfg.all_sliding} | qat_fc={args.qat_fc} | qat_all={args.qat_all_layers} | "
         f"kl_w={eff_kl_weight:.2f} (T={args.kl_temp}) | anchors/seq={args.anchors_per_seq} | "
-        f"sel_w={args.selector_weight} | data={n_batches_desc} | device={device}"
+        f"val_anchors={args.val_anchors} | sel_w={args.selector_weight} | "
+        f"cb_lr_scale={args.cb_lr_scale} | sp_reg={args.sp_reg} | ema_decay={args.ema_decay} | "
+        f"data={n_batches_desc} | device={device}"
     )
 
     if args.mode == "stock-v2":
@@ -2004,14 +2197,15 @@ def main() -> int:
             batch_size=args.batch_size, grad_accum=args.grad_accum,
             selector_weight=args.selector_weight, kl_weight=eff_kl_weight, kl_temp=args.kl_temp,
             anchors_per_seq=args.anchors_per_seq, val_batches=val_batches_list,
-            eval_every=args.eval_every, out_dir=args.out_dir if val_batches_list else None,
+            eval_every=args.eval_every, out_dir=args.out_dir,
+            cb_lr_scale=args.cb_lr_scale, sp_reg=args.sp_reg, ema_decay=args.ema_decay,
         )
         print(
             f"  [stock-v2] Done {len(hist)} steps in {time.time() - t0:.1f}s | "
             f"loss {hist[0]['loss']:.4f} -> {hist[-1]['loss']:.4f} | E[L]_raw={hist[-1]['e_streak']:.2f} | E[L]_sel={hist[-1]['e_sel']:.2f}"
         )
-        if val_batches_list and (Path(args.out_dir) / "model.safetensors").exists():
-            print(f"[train_dflash2_v11] Best validation checkpoint saved to {args.out_dir}!")
+        if val_batches_list and (Path(args.out_dir) / "best" / "model.safetensors").exists():
+            print(f"[train_dflash2_v11] Best validation checkpoint saved to {args.out_dir}/best (and {args.out_dir})!")
             return 0
     else:
         h1, h2 = train_blackfrost_adapter(

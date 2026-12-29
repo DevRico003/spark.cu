@@ -920,7 +920,7 @@ def main() -> None:
             levels=levels,
             effort=args.effort,
             max_tokens=600,
-            temperature=0.0,
+            temperature=args.conc_temp,
         )
 
     if args.suite in ("gsm8k", "all"):

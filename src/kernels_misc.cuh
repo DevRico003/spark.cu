@@ -9,6 +9,7 @@
 //   - MTP concat([RMSNorm(e, norm_e), RMSNorm(h, norm_h)]) & plain residual add
 //   - Exact 0-ULP 16-segment Cauchy-Schwarz L2-resident lm_head pruner (262,144 x 3,072)
 
+#include "env_utils.hpp"
 #include "kernels_fp8.cuh"
 
 #include <cuda_runtime.h>
@@ -280,7 +281,7 @@ __global__ void f32_to_rmsnorm_bf16_kernel(
         float sum_sq = 0.0f;
         int k = 0;
         for (int i = tid; i < n_f4; i += blockDim.x) {
-            const float4 xv = ld_nc_f4(x_f4 + i);
+            const float4 xv = x_f4[i];
             const float r0 = __bfloat162float(__float2bfloat16_rn(xv.x));
             const float r1 = __bfloat162float(__float2bfloat16_rn(xv.y));
             const float r2 = __bfloat162float(__float2bfloat16_rn(xv.z));
@@ -5828,8 +5829,7 @@ __global__ void rescore_candidates_int4_g32_batch_kernel(
 // ============================================================================
 inline bool spark_v11_cert_lm_head_enabled(bool preset_default = false) {
     static const int env_override = []() {
-        const char* e = std::getenv("SPARK_V11_CERT_LM_HEAD");
-        return (e == nullptr) ? -1 : ((std::atoi(e) != 0) ? 1 : 0);
+        return env_is_set("SPARK_V11_CERT_LM_HEAD") ? (env_bool("SPARK_V11_CERT_LM_HEAD", false) ? 1 : 0) : -1;
     }();
     return (env_override >= 0) ? (env_override != 0) : preset_default;
 }

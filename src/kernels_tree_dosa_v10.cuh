@@ -4022,6 +4022,134 @@ inline void launch_dosa_update_superbox_bounds_dpos_v11(
 }
 
 // ----------------------------------------------------------------------------
+// V12 Device-pos (`d_pos_start`) Exact Euclidean-Ball Page Bounds Updater
+//   CUDA-Graph-safe companion to `launch_dosa_update_page_ball_bounds_v12` for
+//   tree/decode dpos paths (`run_dsa_tree16_devmask`, etc.) -> 0.0000 KL!
+//   Templated on `BallBoundT` (`DosaPageBallBound`) to avoid header cycles.
+// ----------------------------------------------------------------------------
+template <typename BallBoundT>
+__global__ void __launch_bounds__(128, 4) dosa_update_page_ball_bounds_dpos_v12_kernel(
+    const uint8_t* __restrict__ k_cache_fp8,   // [pool_tokens, 128] FP8 E4M3
+    const float*   __restrict__ k_cache_scale, // [pool_tokens] FP32 >= 0
+    BallBoundT*    __restrict__ page_ball,     // [max_phys_pages] DosaPageBallBound
+    const int32_t* __restrict__ d_pos_start,
+    int T,
+    const int32_t* __restrict__ page_table = nullptr) {
+
+    const int d = static_cast<int>(threadIdx.x); // 0..127
+    if (T <= 0 || d >= kDosaHeadDim) return;
+
+    const int pos_start = detail_dosa_v11::ld_coh_i32(d_pos_start);
+    if (pos_start < 0) return;
+
+    const int page_lo  = pos_start >> 6;
+    const int pos_end  = pos_start + T;
+    const int page_hi  = (pos_end - 1) >> 6;
+    const int log_page = page_lo + static_cast<int>(blockIdx.x);
+    if (log_page > page_hi) return;
+
+    const int page_base = log_page << 6;
+    const int tok_hi    = min(page_base + kDosaPageSize, pos_end);
+    const int n_tok     = tok_hi - page_base;
+    if (n_tok <= 0) return;
+
+    const int phys_page = (page_table == nullptr)
+        ? log_page
+        : detail_dosa_v11::ld_coh_i32(page_table + log_page);
+    if (phys_page < 0) return;
+    const int phys_base = phys_page << 6;
+
+    __shared__ float s_red[4];
+    const int warp = d >> 5;
+    const int lane = d & 31;
+
+    // Pass 1: Exact page mean centroid c_mean[d] -> FP8 E4M3 c_fp8[d] * c_scale_f32
+    float sum_d = 0.0f;
+    for (int off = 0; off < n_tok; ++off) {
+        const int phys_s = phys_base + off;
+        const float sc   = detail_dosa_v11::ld_coh_f32(k_cache_scale + phys_s);
+        const uint8_t qb = detail_dosa_v11::ld_coh_u8(k_cache_fp8 + static_cast<size_t>(phys_s) * kDosaHeadDim + d);
+        sum_d += detail_dosa_v10::fp8_e4m3_to_f32_scalar(qb) * sc;
+    }
+    const float mean_d = sum_d / static_cast<float>(n_tok);
+
+    float amax = fabsf(mean_d);
+#if defined(__CUDA_ARCH__)
+#pragma unroll
+#endif
+    for (int sh = 16; sh > 0; sh >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, sh));
+    if (lane == 0) s_red[warp] = amax;
+    __syncthreads();
+    const float amax_c = fmaxf(fmaxf(s_red[0], s_red[1]), fmaxf(s_red[2], s_red[3]));
+    __syncthreads();
+
+    const float c_scale_f32 = (amax_c > 1e-30f) ? (amax_c * (1.0f / 448.0f)) : 0.0f;
+    const float c_inv       = (c_scale_f32 > 0.0f) ? (1.0f / c_scale_f32) : 0.0f;
+    uint8_t c_byte = 0u;
+    if (c_scale_f32 > 0.0f) {
+        const float qv = mean_d * c_inv;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+        uint16_t h;
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %1;" : "=h"(h) : "f"(qv));
+        c_byte = static_cast<uint8_t>(h & 0xFFu);
+#else
+        c_byte = static_cast<uint8_t>(__nv_fp8_e4m3(qv).__x);
+#endif
+    }
+    // Reconstruct EXACT stored centroid value so ALL quantization error is absorbed into r_ru!
+    const float c_exact = detail_dosa_v10::fp8_e4m3_to_f32_scalar(c_byte) * c_scale_f32;
+
+    // Pass 2: Exact directed-rounding (+inf) Euclidean radius r_max_ru >= max_i ||k_i - c_exact||_2
+    float r_max_ru = 0.0f;
+    for (int off = 0; off < n_tok; ++off) {
+        const int phys_s = phys_base + off;
+        const float sc   = detail_dosa_v11::ld_coh_f32(k_cache_scale + phys_s);
+        const uint8_t qb = detail_dosa_v11::ld_coh_u8(k_cache_fp8 + static_cast<size_t>(phys_s) * kDosaHeadDim + d);
+        const float kv   = detail_dosa_v10::fp8_e4m3_to_f32_scalar(qb) * sc;
+        const float diff_hi = fmaxf(__fsub_ru(kv, c_exact), __fsub_ru(c_exact, kv));
+        float d2 = __fmul_ru(diff_hi, diff_hi);
+#if defined(__CUDA_ARCH__)
+#pragma unroll
+#endif
+        for (int sh = 16; sh > 0; sh >>= 1) {
+            d2 = __fadd_ru(d2, __shfl_xor_sync(0xFFFFFFFFu, d2, sh));
+        }
+        if (lane == 0) s_red[warp] = d2;
+        __syncthreads();
+        if (d == 0) {
+            const float sum_d2 = __fadd_ru(__fadd_ru(s_red[0], s_red[1]), __fadd_ru(s_red[2], s_red[3]));
+            r_max_ru = fmaxf(r_max_ru, __fsqrt_ru(sum_d2));
+        }
+        __syncthreads();
+    }
+
+    BallBoundT* dst = page_ball + phys_page;
+    dst->c_fp8[d] = c_byte;
+    if (d == 0) {
+        dst->c_scale_f16 = __float2half_rn(c_scale_f32);
+        dst->r_ru        = detail_dosa_v10::f32_to_f16_ru(r_max_ru);
+        dst->c_scale_f32 = c_scale_f32;
+        dst->r_ru_f32    = r_max_ru;
+        dst->_pad        = 0u;
+    }
+}
+
+template <typename BallBoundT>
+inline void launch_dosa_update_page_ball_bounds_dpos_v12(
+    const uint8_t* k_cache_fp8,
+    const float*   k_cache_scale,
+    BallBoundT*    page_ball,
+    const int32_t* d_pos_start,
+    int T,
+    const int32_t* page_table = nullptr,
+    cudaStream_t stream = nullptr) {
+    if (T <= 0 || page_ball == nullptr || d_pos_start == nullptr) return;
+    const int max_blocks = ((T + kDosaPageSize - 1) >> 6) + 1;
+    dosa_update_page_ball_bounds_dpos_v12_kernel<BallBoundT><<<max_blocks, 128, 0, stream>>>(
+        k_cache_fp8, k_cache_scale, page_ball, d_pos_start, T, page_table);
+}
+
+// ----------------------------------------------------------------------------
 // V11 1-Level Device-pos (`d_pos_start`) DoSA++ Kernels (`SPARK_V11_DOSA_DPOS=1`)
 // ----------------------------------------------------------------------------
 __global__ void __launch_bounds__(128, 4) dosa_compute_page_ub_dpos_v11_kernel(

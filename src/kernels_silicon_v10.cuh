@@ -2127,7 +2127,7 @@ __global__ void __launch_bounds__(128) v10_build_mlp768_chunks_kernel(
     g_v10_mlp_num_chunks = n;
 }
 
-template <typename ActT>
+template <typename ActT, bool USE_NZ_MASK = false>
 __global__ void __launch_bounds__(192, 4) moe_w2_mlp768_det_v10_kernel(
     const uint8_t* __restrict__ w2_col,         // [E, N_mid, 384]
     S2ColS2View s2,
@@ -2136,6 +2136,7 @@ __global__ void __launch_bounds__(192, 4) moe_w2_mlp768_det_v10_kernel(
     const int32_t* __restrict__ d_u_slots,      // unique slot id in [0, M * top_k)
     const float*   __restrict__ d_u_rws,
     const ActT*    __restrict__ h_mid,          // [M * top_k, N_mid]
+    const uint32_t* __restrict__ d_h_nz_mask,   // optional [M * top_k, KG] 1-bit active mask (used iff USE_NZ_MASK)
     float*         __restrict__ slot_partials,  // [M * top_k, 768] L2-resident (disjoint per slot!)
     int max_cnt_stride,
     int D_lat,
@@ -2199,15 +2200,25 @@ __global__ void __launch_bounds__(192, 4) moe_w2_mlp768_det_v10_kernel(
             ((((inv0 - 0x01010101u) & ~inv0 & 0x80808080u) |
               ((inv1 - 0x01010101u) & ~inv1 & 0x80808080u)) != 0u);
 
-        // Phase 1: Cooperative 6-warp h_mid __ballot_sync scan into s_mask[128]
-        for (int kg = warp; kg < s2.KG; kg += 6) {
-            const int k = (kg << 5) + lane;
-            bool act = (detail_v10::ld_coh_act_f32(h_mid + static_cast<size_t>(s_slots[0]) * N_mid + k) > tau_eff);
-            if (cnt >= 2) act = act || (detail_v10::ld_coh_act_f32(h_mid + static_cast<size_t>(s_slots[1]) * N_mid + k) > tau_eff);
-            if (cnt >= 3) act = act || (detail_v10::ld_coh_act_f32(h_mid + static_cast<size_t>(s_slots[2]) * N_mid + k) > tau_eff);
-            if (cnt >= 4) act = act || (detail_v10::ld_coh_act_f32(h_mid + static_cast<size_t>(s_slots[3]) * N_mid + k) > tau_eff);
-            const uint32_t m = __ballot_sync(0xFFFFFFFFu, act);
-            if (lane == 0) s_mask[kg] = m;
+        // Phase 1: Build active bitmask s_mask[0..KG-1] (16x faster 1-bit W1->W2 handoff when USE_NZ_MASK!)
+        if constexpr (USE_NZ_MASK) {
+            if (tid < s2.KG) {
+                uint32_t m = detail_v8::ld_coh_u32(d_h_nz_mask + static_cast<size_t>(s_slots[0]) * s2.KG + tid);
+                if (cnt >= 2) m |= detail_v8::ld_coh_u32(d_h_nz_mask + static_cast<size_t>(s_slots[1]) * s2.KG + tid);
+                if (cnt >= 3) m |= detail_v8::ld_coh_u32(d_h_nz_mask + static_cast<size_t>(s_slots[2]) * s2.KG + tid);
+                if (cnt >= 4) m |= detail_v8::ld_coh_u32(d_h_nz_mask + static_cast<size_t>(s_slots[3]) * s2.KG + tid);
+                s_mask[tid] = m;
+            }
+        } else {
+            for (int kg = warp; kg < s2.KG; kg += 6) {
+                const int k = (kg << 5) + lane;
+                bool act = (detail_v10::ld_coh_act_f32(h_mid + static_cast<size_t>(s_slots[0]) * N_mid + k) > tau_eff);
+                if (cnt >= 2) act = act || (detail_v10::ld_coh_act_f32(h_mid + static_cast<size_t>(s_slots[1]) * N_mid + k) > tau_eff);
+                if (cnt >= 3) act = act || (detail_v10::ld_coh_act_f32(h_mid + static_cast<size_t>(s_slots[2]) * N_mid + k) > tau_eff);
+                if (cnt >= 4) act = act || (detail_v10::ld_coh_act_f32(h_mid + static_cast<size_t>(s_slots[3]) * N_mid + k) > tau_eff);
+                const uint32_t m = __ballot_sync(0xFFFFFFFFu, act);
+                if (lane == 0) s_mask[kg] = m;
+            }
         }
         __syncthreads();
 
@@ -2402,7 +2413,9 @@ inline cudaError_t launch_moe_w2_mlp768_det_v10(
     bool zero_out = true,
     const int32_t* d_topk_ids = nullptr,  // optional: pass for zero-memset adaptive MoE!
     bool enable_pdl = false,
-    cudaStream_t stream = nullptr)
+    cudaStream_t stream = nullptr,
+    const uint32_t* d_h_nz_mask = nullptr, // optional: 1-bit W1->W2 active mask [M * top_k, KG]
+    bool nz_mask_tau_filtered = false)     // true when W1 already filtered d_h_nz_mask & h_mid by tau_eff
 {
     if (M_tokens <= 0 || D_lat != 768 || N_mid <= 0 || s2.KG > 128 || !slot_partials || !out_lat) {
         return cudaErrorInvalidValue;
@@ -2418,16 +2431,26 @@ inline cudaError_t launch_moe_w2_mlp768_det_v10(
 
     const uint32_t pdl_mode = enable_pdl ? 1u : 0u;
     const float tau_eff = (act_scale > 0.0f) ? (relu2_tau / act_scale) : relu2_tau;
+    const bool use_nz_mask = (d_h_nz_mask != nullptr && (tau_eff <= 0.0f || nz_mask_tau_filtered) &&
+                              (N_mid & 31) == 0 && s2.KG == (N_mid >> 5));
 
     v10_build_mlp768_chunks_kernel<<<1u, 128u, 0, stream>>>(d_num_unique, d_u_cnt);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return err;
 
-    err = launch_pdl(enable_pdl, dim3(192u), dim3(192u), 0u, stream,
-        moe_w2_mlp768_det_v10_kernel<ActT>,
-        w2_col_slab, make_s2_col_s2_view(s2),
-        d_u_exp, d_u_cnt, d_u_slots, d_u_rws,
-        h_mid, slot_partials, max_cnt_stride, D_lat, N_mid, tau_eff, act_scale, pdl_mode);
+    if (use_nz_mask) {
+        err = launch_pdl(enable_pdl, dim3(192u), dim3(192u), 0u, stream,
+            moe_w2_mlp768_det_v10_kernel<ActT, true>,
+            w2_col_slab, make_s2_col_s2_view(s2),
+            d_u_exp, d_u_cnt, d_u_slots, d_u_rws,
+            h_mid, d_h_nz_mask, slot_partials, max_cnt_stride, D_lat, N_mid, tau_eff, act_scale, pdl_mode);
+    } else {
+        err = launch_pdl(enable_pdl, dim3(192u), dim3(192u), 0u, stream,
+            moe_w2_mlp768_det_v10_kernel<ActT, false>,
+            w2_col_slab, make_s2_col_s2_view(s2),
+            d_u_exp, d_u_cnt, d_u_slots, d_u_rws,
+            h_mid, static_cast<const uint32_t*>(nullptr), slot_partials, max_cnt_stride, D_lat, N_mid, tau_eff, act_scale, pdl_mode);
+    }
     if (err != cudaSuccess) return err;
 
     return launch_pdl(enable_pdl, dim3(static_cast<unsigned int>(M_tokens)), dim3(192u), 0u, stream,

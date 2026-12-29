@@ -36,6 +36,12 @@ struct SlotDescriptor {
     // Remaining thinking tokens before the hard budget; >=0 caps multi-token rounds before commit
     // so the forced [/THINK] always starts and is fed in its own round. -1 = uncapped.
     int32_t remaining_think_tokens = -1;
+    // Pre-entry Think-Guard cap when not yet inside [THINK] under a finite budget (>=0,
+    // including 0 for enforce_zero_budget / reasoning_effort="none"): speculative backends
+    // truncate rounds containing `think_start_token_id` to at most `think_budget_on_start`
+    // tokens after it BEFORE committing GPU GDP/KV state. -1 = disabled / already in thinking.
+    int32_t think_start_token_id = -1;
+    int32_t think_budget_on_start = -1;
 };
 
 struct PrefillResult {
@@ -226,13 +232,13 @@ public:
     // Signal mid-stream client disconnect / cancellation (thread-safe, lock-free atomic flag).
     void cancel();
 
-    bool is_cancelled() const { return !state_->client_alive.load(std::memory_order_acquire); }
-    bool is_finished() const { return state_->finished.load(std::memory_order_acquire); }
-    uint64_t seq() const { return state_->seq; }
-
     // Stream tokens on the caller's thread (e.g., HTTP handler thread) immediately as they arrive.
-    // If `emit_token(tok)` returns false, cancels the request immediately and returns.
-    void stream(const TokenEmitFn& emit_token, GenerationStats& stats_out);
+    // If `emit_token(tok)` returns false, or optional `is_client_alive()` returns false while
+    // waiting/streaming (e.g. client TCP disconnect during queue, prefill, or non-streaming),
+    // cancels the request immediately and returns.
+    void stream(const TokenEmitFn& emit_token,
+                GenerationStats& stats_out,
+                const ClientAliveFn& is_client_alive = nullptr);
 
     // Block until request completes (when using direct `ScheduledRequest::on_token` or non-streaming).
     GenerationStats wait();
@@ -267,18 +273,39 @@ public:
     // submits `req`, streams emitted tokens on caller's thread via `emit_token`, populates `stats_out`.
     void submit_and_stream(ScheduledRequest req,
                            const TokenEmitFn& emit_token,
-                           GenerationStats& stats_out);
+                           GenerationStats& stats_out,
+                           const ClientAliveFn& is_client_alive = nullptr);
 
     // IRequestScheduler overrides for seamless HttpServer concurrent integration.
     void submit_and_stream_request(const GenerationRequest& req,
                                    const TokenEmitFn& emit_token,
                                    GenerationStats& stats_out) override;
+    void submit_and_stream_request(const GenerationRequest& req,
+                                   const TokenEmitFn& emit_token,
+                                   GenerationStats& stats_out,
+                                   const ClientAliveFn& is_client_alive) override;
     void snapshot_tokens(TokenCounters& out) const override;
     uint64_t waiting_count() const override {
         return waiting_count_.load(std::memory_order_relaxed);
     }
+    SchedulerTelemetry telemetry() const override {
+        SchedulerTelemetry t;
+        t.active_slots = active_slots_count_.load(std::memory_order_relaxed);
+        t.prefilling_slots = prefilling_slots_count_.load(std::memory_order_relaxed);
+        t.waiting_requests = waiting_count_.load(std::memory_order_relaxed);
+        t.total_admitted = total_admitted_.load(std::memory_order_relaxed);
+        t.total_completed = total_completed_.load(std::memory_order_relaxed);
+        t.total_cancelled = total_cancelled_.load(std::memory_order_relaxed);
+        t.total_failed = total_failed_.load(std::memory_order_relaxed);
+        t.total_batch_steps = total_batch_steps_.load(std::memory_order_relaxed);
+        t.max_concurrent_batch_observed = max_concurrent_batch_.load(std::memory_order_relaxed);
+        return t;
+    }
     bool compute_prompt_logprobs(const std::vector<int32_t>& prompt_ids,
                                  PromptLogprobsResult& out) override;
+    bool compute_prompt_logprobs(const std::vector<int32_t>& prompt_ids,
+                                 PromptLogprobsResult& out,
+                                 const ClientAliveFn& is_client_alive) override;
 
     SchedulerStats stats() const;
 
@@ -305,6 +332,7 @@ private:
     };
 
     void scheduler_loop();
+    void fail_prompt_logprobs_queue(const std::string& reason);
     void wake_loop();
     // failed=true marks a backend/server-side failure (counted apart from completed/cancelled).
     void finish_slot(ActiveSlot& slot, const char* reason, bool cancelled, bool failed = false);
@@ -328,6 +356,7 @@ private:
     struct PromptLogprobsTask {
         std::vector<int32_t> prompt_ids;
         PromptLogprobsResult result;
+        std::atomic<bool> client_alive{true};
         bool done = false;
         std::mutex mu;
         std::condition_variable cv;

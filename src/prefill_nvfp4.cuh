@@ -1805,8 +1805,14 @@ public:
         static constexpr int kPrefillOnlyMBuckets[] = {4096, 2048, 1024, 512, 256, 128, 64};
         // Large-M (8192), contiguous/fused GDP, WHT16-shadow Shared/GDP, and DFlash2 shapes kept at their exact buckets
         static constexpr struct { int M, N, K, ldc; } kLargeAndSpecialShapes[] = {
+            {2048,  9216,  3072,  9216}, // 32x GDP wqkv_gate M=2048 (contiguous 2-split, ldc=9216)
             {4096,  9216,  3072,  9216}, // 32x GDP wqkv_gate (contiguous 2-split, ldc=9216)
             {8192,  9216,  3072,  9216}, // 32x GDP wqkv_gate M=8192 (contiguous 2-split, ldc=9216)
+            {2048,  9344,  3072,  9344}, // 32x GDP fused wqkv_gate+w_bd upper half M=2048 (contiguous split2)
+            {4096,  9344,  3072,  9344}, // 32x GDP fused wqkv_gate+w_bd upper half M=4096 (contiguous split2)
+            {8192,  9344,  3072,  9344}, // 32x GDP fused wqkv_gate+w_bd upper half M=8192 (contiguous split2)
+            {8192,  9216,  3072, 18560}, // 32x GDP fused wqkv_gate+w_bd strided fallback lower half M=8192
+            {8192,  9344,  3072, 18560}, // 32x GDP fused wqkv_gate+w_bd strided fallback upper half M=8192
             {8192,  3072,  1536,  3072}, // 24x/32x GDP wo M=8192 (V11 WHT16-NVFP4 shadow + SPARK_V11_PF_GDP_WO_8K)
             {8192,  3072,  4096,  3072}, // 24x/28x Shared w2 / 8x DSA wo M=8192 (V11 WHT16-NVFP4 shadow)
             {8192,  4096,  3072,  4096}, // 24x/28x Shared w1 M=8192
@@ -1869,9 +1875,29 @@ public:
         cudaMemsetAsync(d_w_scales_, 0x38, w_scale_cap_, stream);
         cudaMemsetAsync(d_x_e2m1_,   0x22, x_data_cap_,  stream);
         cudaMemsetAsync(d_x_scales_, 0x38, x_scale_cap_, stream);
-        // V11 Boost-Locked Order: tune Large-M (8192/4096) GDP/DFlash shapes FIRST while GB10
-        // is at settled peak boost clock (NEVER after tiny M=64..128 shapes let P-state drop!),
-        // eliminating the boot-to-boot 150 ms vs 216 ms (-61 ms!) 32x GDP Projections swing!
+        // V12 Cold-W Ring (>= 48 MiB, up to 96 MiB): rotates W across >= 2-3 distinct offsets
+        // exceeding GB10's 24 MiB L2 so DRAM streaming matches real 32-layer GDP! Freed right after prewarm.
+        static constexpr size_t kColdRingTries[] = {
+            96ULL * 1024ULL * 1024ULL,
+            64ULL * 1024ULL * 1024ULL,
+            48ULL * 1024ULL * 1024ULL,
+        };
+        uint8_t* d_w_ring_tmp = nullptr;
+        size_t   w_ring_bytes = 0;
+        for (size_t try_b : kColdRingTries) {
+            if (cudaMalloc(&d_w_ring_tmp, try_b) == cudaSuccess) {
+                w_ring_bytes = try_b;
+                cudaMemsetAsync(d_w_ring_tmp, 0x22, w_ring_bytes, stream); // E2M1 +1.0
+                break;
+            }
+        }
+        cold_w_ring_        = d_w_ring_tmp;
+        cold_w_ring_bytes_  = w_ring_bytes;
+        cold_w_ring_cursor_ = 0;
+
+        // V11 Boost-Locked Order + V12 Force-Tune: tune Large-M (8192/4096) GDP/DFlash shapes FIRST
+        // with force_tune=true so M=8192 ACTUALLY autotunes its own optimal algo instead of blindly
+        // inheriting M=4096 via try_adopt_bucket_algo!
         for (const auto& s : kLargeAndSpecialShapes) {
             if (!can_run(s.M, s.N, s.K)) continue;
             const size_t ye = static_cast<size_t>(s.M) * static_cast<size_t>(s.ldc);
@@ -1879,7 +1905,8 @@ public:
             (void)get_or_create_plan(
                 s.M, s.N, s.K, s.ldc,
                 d_w_scales_, d_x_scales_,
-                d_w_e2m1_, d_x_e2m1_, y_ptr, stream);
+                d_w_e2m1_, d_x_e2m1_, y_ptr, stream,
+                /*force_tune=*/true);
         }
         for (int mb : kTrunkMBuckets) {
             for (const auto& s : kTrunkShapes) {
@@ -1889,7 +1916,8 @@ public:
                 (void)get_or_create_plan(
                     mb, s.N, s.K, s.ldc,
                     d_w_scales_, d_x_scales_,
-                    d_w_e2m1_, d_x_e2m1_, y_ptr, stream);
+                    d_w_e2m1_, d_x_e2m1_, y_ptr, stream,
+                    /*force_tune=*/true);
             }
         }
         for (int mb : kPrefillOnlyMBuckets) {
@@ -1900,12 +1928,17 @@ public:
                 (void)get_or_create_plan(
                     mb, s.N, s.K, s.ldc,
                     d_w_scales_, d_x_scales_,
-                    d_w_e2m1_, d_x_e2m1_, y_ptr, stream);
+                    d_w_e2m1_, d_x_e2m1_, y_ptr, stream,
+                    /*force_tune=*/true);
             }
         }
-        if (d_y_tmp) {
+        cold_w_ring_        = nullptr;
+        cold_w_ring_bytes_  = 0;
+        cold_w_ring_cursor_ = 0;
+        if (d_y_tmp || d_w_ring_tmp) {
             cudaStreamSynchronize(stream);
-            cudaFree(d_y_tmp);
+            if (d_y_tmp)      cudaFree(d_y_tmp);
+            if (d_w_ring_tmp) cudaFree(d_w_ring_tmp);
         }
     }
 
@@ -2088,35 +2121,39 @@ public:
             W_e2m1, W_scales, X_e2m1, X_scales, Y_bf16, M, N, K, N, stream);
     }
 
-    // V10.6 Contiguous 2-Split NVFP4 Matmul (`ldc = N/2`, e.g. 2 x [M, 9216] for GDP `wqkv_gate`):
-    // Writes lower half [0..N/2) into contiguous `Y_lo [M, N/2]` and upper half [N/2..N) into
-    // contiguous `Y_hi [M, N/2]`, eliminating strided `ldc = 18432` epilogue stalls!
-    // Requires `(N & 255) == 0` so `N/2` is an exact multiple of 128 (clean 128x4 scale slice).
+    // V10.6 / V12 Contiguous 2-Split NVFP4 Matmul:
+    // Writes lower [0..N0) into contiguous `Y_lo [M, N0]` (`ldc = N0`) and upper [N0..N) into
+    // contiguous `Y_hi [M, N1]` (`ldc = N1`), eliminating strided `ldc = 18432/18560` epilogue stalls!
+    // Default `N_lo = -1` splits symmetrically (`N0 = N1 = N/2`, e.g. 2x9216 for N=18432);
+    // explicit `N_lo = 9216` splits fused N=18560 into contiguous `9216 + 9344` (both multiples of 128!).
     cublasStatus_t matmul_nvfp4_split2_to_bf16(
         const uint8_t* W_e2m1, const __nv_fp8_e4m3* W_scales, const float* d_scale_w,
         const uint8_t* X_e2m1, const __nv_fp8_e4m3* X_scales, const float* d_scale_x,
         __nv_bfloat16* Y_lo,
         __nv_bfloat16* Y_hi,
         int M, int N, int K,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        int N_lo = -1) {
 
-        if ((N & 255) != 0 || N > kNvfp4MaxN) return CUBLAS_STATUS_NOT_SUPPORTED;
-        const int N_half = N >> 1;
-        if (!can_run(M, N_half, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+        if (N <= 0 || N > kNvfp4MaxN) return CUBLAS_STATUS_NOT_SUPPORTED;
+        const int N0 = (N_lo > 0) ? N_lo : (N >> 1);
+        const int N1 = N - N0;
+        if (N0 <= 0 || N1 <= 0 || (N0 & 127) != 0 || (N1 & 127) != 0) return CUBLAS_STATUS_NOT_SUPPORTED;
+        if (!can_run(M, N0, K) || !can_run(M, N1, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
         if (!W_e2m1 || !W_scales || !d_scale_w || !X_e2m1 || !X_scales || !d_scale_x || !Y_lo || !Y_hi) {
             return CUBLAS_STATUS_INVALID_VALUE;
         }
 
         nvfp4_mul_scales_kernel<<<1, 1, 0, stream>>>(d_scale_w, d_scale_x, d_alpha_);
 
-        const size_t w_half_bytes = static_cast<size_t>(N_half) * (static_cast<size_t>(K) >> 1);
-        const size_t s_half_bytes = static_cast<size_t>(N_half) * nvfp4_pad4(K >> 4);
+        const size_t w0_bytes = static_cast<size_t>(N0) * (static_cast<size_t>(K) >> 1);
+        const size_t s0_bytes = static_cast<size_t>(N0) * nvfp4_pad4(K >> 4);
         cublasStatus_t st = run_single_matmul_strided(
-            W_e2m1, W_scales, X_e2m1, X_scales, Y_lo, M, N_half, K, N_half, stream);
+            W_e2m1, W_scales, X_e2m1, X_scales, Y_lo, M, N0, K, N0, stream);
         if (st != CUBLAS_STATUS_SUCCESS) return st;
         return run_single_matmul_strided(
-            W_e2m1 + w_half_bytes, W_scales + s_half_bytes,
-            X_e2m1, X_scales, Y_hi, M, N_half, K, N_half, stream);
+            W_e2m1 + w0_bytes, W_scales + s0_bytes,
+            X_e2m1, X_scales, Y_hi, M, N1, K, N1, stream);
     }
 
     // V9 Single-Pass Fused WHT16-NVFP4 GEMM (ZERO intermediate d_x_wht_bf16_, optional external-amax or pre-packed NVFP4 X!)
@@ -2154,9 +2191,10 @@ public:
             Y_bf16, eff_pad, W.N, W.K, stream, allow_n_split);
     }
 
-    // V10.6 Contiguous 2-Split Fused WHT16-NVFP4 GEMM for GDP `wqkv_gate` (`N=18432 -> 2x9216, ldc=9216`)!
+    // V10.6 / V12 Contiguous 2-Split Fused WHT16-NVFP4 GEMM for GDP `wqkv_gate` (`N=18432 -> 2x9216`)
+    // and fused `wqkv_gate+w_bd` (`N=18560 -> 9216 + 9344`, `N_lo=9216`)!
     // Packs X once into internal NVFP4 scratch (`M_pad` up to 8192 with ZERO reallocation) — or consumes
-    // external WideResid-emitted NVFP4 X directly — and writes two contiguous `[M_pad, N/2]` buffers `Y_lo`/`Y_hi`!
+    // external WideResid-emitted NVFP4 X directly — and writes two contiguous `[M_pad, N0]` / `[M_pad, N1]` buffers!
     cublasStatus_t gemm_nvfp4_wht16_split2_to_bf16(
         const Nvfp4PackedWeight& W,
         const __nv_bfloat16* X_bf16,
@@ -2171,18 +2209,21 @@ public:
         float external_amax_mult = 4.0f,
         const uint8_t* ext_x_e2m1 = nullptr,
         const __nv_fp8_e4m3* ext_x_scales = nullptr,
-        const float* ext_d_scale_x = nullptr) {
+        const float* ext_d_scale_x = nullptr,
+        int N_lo = -1) {
         const int eff_pad = (M_pad >= M_valid) ? M_pad : M_valid;
-        if (M_valid <= 0 || (W.N & 255) != 0 || W.N > kNvfp4MaxN) return CUBLAS_STATUS_NOT_SUPPORTED;
-        const int N_half = W.N >> 1;
-        if (!can_run(eff_pad, N_half, W.K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+        if (M_valid <= 0 || W.N <= 0 || W.N > kNvfp4MaxN) return CUBLAS_STATUS_NOT_SUPPORTED;
+        const int N0 = (N_lo > 0) ? N_lo : (W.N >> 1);
+        const int N1 = W.N - N0;
+        if (N0 <= 0 || N1 <= 0 || (N0 & 127) != 0 || (N1 & 127) != 0) return CUBLAS_STATUS_NOT_SUPPORTED;
+        if (!can_run(eff_pad, N0, W.K) || !can_run(eff_pad, N1, W.K)) return CUBLAS_STATUS_NOT_SUPPORTED;
         const bool use_ext = (ext_x_e2m1 != nullptr && ext_x_scales != nullptr && ext_d_scale_x != nullptr);
         if (!Y_lo || !Y_hi || (!use_ext && !reuse_x && !X_bf16)) return CUBLAS_STATUS_INVALID_VALUE;
         if (use_ext) {
             return matmul_nvfp4_split2_to_bf16(
                 W.w_e2m1, reinterpret_cast<const __nv_fp8_e4m3*>(W.s_ue4m3), W.d_global_scale,
                 ext_x_e2m1, ext_x_scales, ext_d_scale_x,
-                Y_lo, Y_hi, eff_pad, W.N, W.K, stream);
+                Y_lo, Y_hi, eff_pad, W.N, W.K, stream, N0);
         }
         if (!reuse_x) {
             if (!ensure_x_cap(eff_pad, W.K)) return CUBLAS_STATUS_ALLOC_FAILED;
@@ -2192,7 +2233,7 @@ public:
         return matmul_nvfp4_split2_to_bf16(
             W.w_e2m1, reinterpret_cast<const __nv_fp8_e4m3*>(W.s_ue4m3), W.d_global_scale,
             d_x_e2m1_, d_x_scales_, d_scale_x_,
-            Y_lo, Y_hi, eff_pad, W.N, W.K, stream);
+            Y_lo, Y_hi, eff_pad, W.N, W.K, stream, N0);
     }
 
     // V9 Single-Pass Fused ClampedReLU2 + WHT16 -> NVFP4 GEMM for Shared Expert / Dense W2!
@@ -2554,6 +2595,11 @@ private:
                 cublasLtMatmulPreferenceSetAttribute(
                     pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                     &workspace_bytes_, sizeof(workspace_bytes_));
+                const uint32_t red_mask =
+                    CUBLASLT_REDUCTION_SCHEME_NONE | CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+                cublasLtMatmulPreferenceSetAttribute(
+                    pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
+                    &red_mask, sizeof(red_mask));
                 cublasLtMatmulHeuristicResult_t heurs[16]{};
                 int returned = 0;
                 cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
@@ -2616,25 +2662,67 @@ private:
         return false;
     }
 
+    static bool nvfp4_algo_log_enabled() {
+        static const bool en = []() {
+            const char* e = std::getenv("SPARK_NVFP4_ALGO_LOG");
+            return (e != nullptr) && (std::atoi(e) != 0);
+        }();
+        return en;
+    }
+
+    static void log_winning_algo(
+        int M, int N, int K, int ldc,
+        const cublasLtMatmulAlgo_t& algo,
+        int best_idx, int returned,
+        float ratio_vs_h0, float best_ms) {
+        int32_t  algo_id    = -1;
+        uint32_t tile_id    = 0;
+        uint32_t stages_id  = 0;
+        int32_t  splitk     = 0;
+        uint32_t cta_swiz   = 0;
+        uint16_t cluster_id = 0;
+        size_t   sz         = 0;
+        (void)cublasLtMatmulAlgoConfigGetAttribute(&algo, CUBLASLT_ALGO_CONFIG_ID,               &algo_id,    sizeof(algo_id),    &sz);
+        (void)cublasLtMatmulAlgoConfigGetAttribute(&algo, CUBLASLT_ALGO_CONFIG_TILE_ID,          &tile_id,    sizeof(tile_id),    &sz);
+        (void)cublasLtMatmulAlgoConfigGetAttribute(&algo, CUBLASLT_ALGO_CONFIG_STAGES_ID,        &stages_id,  sizeof(stages_id),  &sz);
+        (void)cublasLtMatmulAlgoConfigGetAttribute(&algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,       &splitk,     sizeof(splitk),     &sz);
+        (void)cublasLtMatmulAlgoConfigGetAttribute(&algo, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING,    &cta_swiz,   sizeof(cta_swiz),   &sz);
+        (void)cublasLtMatmulAlgoConfigGetAttribute(&algo, CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID, &cluster_id, sizeof(cluster_id), &sz);
+        const double flops  = 2.0 * static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
+        const double tflops = (best_ms > 0.0f) ? (flops / (static_cast<double>(best_ms) * 1e9)) : 0.0;
+        std::fprintf(
+            stderr,
+            "[NVFP4_ALGO] M=%d N=%d K=%d ldc=%d | heur=%d/%d ID=%d TILE=%u STAGES=%u SPLITK=%d SWIZ=%u CLUSTER=%u | ratio_vs_h0=%.4f ms=%.4f TFLOPS=%.1f\n",
+            M, N, K, ldc, best_idx, returned,
+            static_cast<int>(algo_id), static_cast<unsigned>(tile_id), static_cast<unsigned>(stages_id),
+            static_cast<int>(splitk), static_cast<unsigned>(cta_swiz), static_cast<unsigned>(cluster_id),
+            static_cast<double>(ratio_vs_h0), static_cast<double>(best_ms), tflops);
+    }
+
     CachedPlan* get_or_create_plan(
         int M, int N, int K, int ldc,
         const void* init_sa, const void* init_sb,
         const uint8_t* W_e2m1, const uint8_t* X_e2m1, __nv_bfloat16* Y_bf16,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        bool force_tune = false) {
 
         const ShapeKey key{M, N, K, ldc};
         const ShapeKey bkey{m_bucket(M), N, K, ldc};
         auto it = plan_cache_.find(key);
         if (it != plan_cache_.end()) {
-            // If cached inside graph capture earlier (untuned), reuse bucket algo or autotune once!
-            if (it->second.valid && !it->second.tuned && autotune_enabled_) {
-                if (!try_adopt_bucket_algo(it->second, bkey)) {
+            // If cached inside graph capture earlier (untuned), or adopted from another bucket
+            // and now explicitly force_tune'd during prewarm, autotune once!
+            if (it->second.valid &&
+                (!it->second.tuned || (force_tune && it->second.from_bucket_cache)) &&
+                autotune_enabled_) {
+                if (force_tune || !try_adopt_bucket_algo(it->second, bkey)) {
                     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
                     if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
                         cap_st == cudaStreamCaptureStatusNone) {
-                        autotune_plan(it->second, init_sa, init_sb, W_e2m1, X_e2m1, Y_bf16, stream);
+                        autotune_plan(it->second, M, N, K, ldc, init_sa, init_sb, W_e2m1, X_e2m1, Y_bf16, stream);
                         if (it->second.valid && it->second.tuned) {
-                            algo_cache_.emplace(bkey, CachedBucketAlgo{it->second.algo, workspace_bytes_, true});
+                            it->second.from_bucket_cache = false;
+                            algo_cache_[bkey] = CachedBucketAlgo{it->second.algo, workspace_bytes_, true};
                         }
                     }
                 }
@@ -2680,43 +2768,54 @@ private:
         if (st == CUBLAS_STATUS_SUCCESS)
             st = cublasLtMatrixLayoutCreate(&plan.c_desc, CUDA_R_16BF,    N, M, ldc);
 
-        // V10.4 M-Bucket Algo Reuse: if a nearby M in the same M-bucket was already tuned,
-        // verify with cublasLtMatmulAlgoCheck and adopt with ZERO autotune GEMMs / ZERO sync!
-        if (st == CUBLAS_STATUS_SUCCESS && !try_adopt_bucket_algo(plan, bkey)) {
+        // V10.4 M-Bucket Algo Reuse (bypassed when force_tune=true during prewarm so each bucket
+        // tunes its own optimal tile instead of blindly inheriting M=4096!).
+        if (st == CUBLAS_STATUS_SUCCESS && (force_tune || !try_adopt_bucket_algo(plan, bkey))) {
             cublasLtMatmulPreference_t pref = nullptr;
             if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
                 cublasLtMatmulPreferenceSetAttribute(
                     pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                     &workspace_bytes_, sizeof(workspace_bytes_));
+                const uint32_t red_mask =
+                    CUBLASLT_REDUCTION_SCHEME_NONE | CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+                cublasLtMatmulPreferenceSetAttribute(
+                    pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
+                    &red_mask, sizeof(red_mask));
 
-                cublasLtMatmulHeuristicResult_t heurs[32]{};
+                cublasLtMatmulHeuristicResult_t heurs[64]{};
                 int returned = 0;
                 cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
                     handle_, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
-                    pref, 32, heurs, &returned);
+                    pref, 64, heurs, &returned);
                 cublasLtMatmulPreferenceDestroy(pref);
 
                 if (hs == CUBLAS_STATUS_SUCCESS && returned > 0) {
+                    int first_valid = -1;
                     for (int i = 0; i < returned; ++i) {
-                        if (heurs[i].state == CUBLAS_STATUS_SUCCESS) {
-                            plan.algo  = heurs[i].algo;
-                            plan.valid = true;
+                        if (heurs[i].state == CUBLAS_STATUS_SUCCESS &&
+                            heurs[i].workspaceSize <= workspace_bytes_) {
+                            plan.algo   = heurs[i].algo;
+                            plan.valid  = true;
+                            first_valid = i;
                             break;
                         }
                     }
-                    // Autotune across heurs[0..min(15, returned-1)] outside CUDA graph capture!
+                    // Autotune across heurs[0..min(63, returned-1)] outside CUDA graph capture!
                     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
                     if (plan.valid && autotune_enabled_ && returned > 1 &&
                         W_e2m1 != nullptr && X_e2m1 != nullptr && Y_bf16 != nullptr &&
                         cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
                         cap_st == cudaStreamCaptureStatusNone) {
                         select_fastest_heuristic(
-                            plan, heurs, returned, W_e2m1, X_e2m1, Y_bf16, stream);
+                            plan, M, N, K, ldc, heurs, returned, W_e2m1, X_e2m1, Y_bf16, stream);
                     } else if (plan.valid && (!autotune_enabled_ || returned <= 1)) {
                         plan.tuned = true;
+                        if (nvfp4_algo_log_enabled() && first_valid >= 0) {
+                            log_winning_algo(M, N, K, ldc, plan.algo, first_valid, returned, 1.0f, 0.0f);
+                        }
                     }
                     if (plan.valid && plan.tuned) {
-                        algo_cache_.emplace(bkey, CachedBucketAlgo{plan.algo, workspace_bytes_, true});
+                        algo_cache_[bkey] = CachedBucketAlgo{plan.algo, workspace_bytes_, true};
                     }
                 }
             }
@@ -2728,6 +2827,7 @@ private:
 
     void autotune_plan(
         CachedPlan& plan,
+        int M, int N, int K, int ldc,
         const void* sa, const void* sb,
         const uint8_t* W_e2m1, const uint8_t* X_e2m1, __nv_bfloat16* Y_bf16,
         cudaStream_t stream) {
@@ -2745,14 +2845,19 @@ private:
         cublasLtMatmulPreferenceSetAttribute(
             pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
             &workspace_bytes_, sizeof(workspace_bytes_));
-        cublasLtMatmulHeuristicResult_t heurs[32]{};
+        const uint32_t red_mask =
+            CUBLASLT_REDUCTION_SCHEME_NONE | CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+        cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
+            &red_mask, sizeof(red_mask));
+        cublasLtMatmulHeuristicResult_t heurs[64]{};
         int returned = 0;
         cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
             handle_, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
-            pref, 32, heurs, &returned);
+            pref, 64, heurs, &returned);
         cublasLtMatmulPreferenceDestroy(pref);
         if (hs == CUBLAS_STATUS_SUCCESS && returned > 1) {
-            select_fastest_heuristic(plan, heurs, returned, W_e2m1, X_e2m1, Y_bf16, stream);
+            select_fastest_heuristic(plan, M, N, K, ldc, heurs, returned, W_e2m1, X_e2m1, Y_bf16, stream);
         } else {
             plan.tuned = true;
         }
@@ -2805,6 +2910,7 @@ private:
 
     void select_fastest_heuristic(
         CachedPlan& plan,
+        int M, int N, int K, int ldc,
         const cublasLtMatmulHeuristicResult_t* heurs,
         int returned,
         const uint8_t* W_e2m1, const uint8_t* X_e2m1, __nv_bfloat16* Y_bf16,
@@ -2825,46 +2931,61 @@ private:
             ev = local_ev;
         }
 
-        const int limit = (returned < 32) ? returned : 32;
+        const int limit = (returned < 64) ? returned : 64;
+        int ref_idx = -1;
+        for (int i = 0; i < limit; ++i) {
+            if (heurs[i].state == CUBLAS_STATUS_SUCCESS &&
+                heurs[i].workspaceSize <= workspace_bytes_) {
+                ref_idx = i;
+                break;
+            }
+        }
+        if (ref_idx < 0) {
+            if (use_local) {
+                for (int e = 0; e < 4; ++e) cudaEventDestroy(local_ev[e]);
+            }
+            plan.tuned = true;
+            return;
+        }
+
+        const size_t w_bytes      = nvfp4_data_bytes(N, K);
+        const size_t slot_stride  = nvfp4_align256(w_bytes);
+        const size_t n_ring_slots =
+            (slot_stride > 0 && cold_w_ring_ != nullptr && cold_w_ring_bytes_ >= 2ULL * slot_stride)
+                ? (cold_w_ring_bytes_ / slot_stride)
+                : 0ULL;
+        auto next_w_cold = [&]() -> const uint8_t* {
+            if (n_ring_slots < 2ULL) return W_e2m1;
+            const size_t slot = (cold_w_ring_cursor_++) % n_ring_slots;
+            return cold_w_ring_ + slot * slot_stride;
+        };
 
         // Full boost-clock burn-in + convergence gate on first autotune call!
         if (!clocks_warmed_) {
-            for (int i = 0; i < limit; ++i) {
-                if (heurs[i].state == CUBLAS_STATUS_SUCCESS &&
-                    heurs[i].workspaceSize <= workspace_bytes_) {
-                    warm_gpu_clocks_to_boost(plan, heurs[i].algo, W_e2m1, X_e2m1, Y_bf16, ev, stream);
-                    break;
-                }
-            }
+            warm_gpu_clocks_to_boost(plan, heurs[ref_idx].algo, W_e2m1, X_e2m1, Y_bf16, ev, stream);
         } else {
             // Short 4-launch boost keep-alive before screening candidate 0 so clocks never sag between shapes
-            for (int i = 0; i < limit; ++i) {
-                if (heurs[i].state == CUBLAS_STATUS_SUCCESS &&
-                    heurs[i].workspaceSize <= workspace_bytes_) {
-                    for (int w = 0; w < 4; ++w) {
-                        if (cublasLtMatmul(
-                                handle_, plan.op_desc, d_alpha_,
-                                W_e2m1, plan.a_desc, X_e2m1, plan.b_desc, d_beta_,
-                                Y_bf16, plan.c_desc, Y_bf16, plan.c_desc,
-                                &heurs[i].algo, d_workspace_, workspace_bytes_, stream) != CUBLAS_STATUS_SUCCESS) {
-                            break;
-                        }
-                    }
+            for (int w = 0; w < 4; ++w) {
+                if (cublasLtMatmul(
+                        handle_, plan.op_desc, d_alpha_,
+                        next_w_cold(), plan.a_desc, X_e2m1, plan.b_desc, d_beta_,
+                        Y_bf16, plan.c_desc, Y_bf16, plan.c_desc,
+                        &heurs[ref_idx].algo, d_workspace_, workspace_bytes_, stream) != CUBLAS_STATUS_SUCCESS) {
                     break;
                 }
             }
         }
 
-        struct CandScore { float ms; int idx; };
-        CandScore cands[32];
+        struct CandScore { float ratio; float cand_ms; int idx; };
+        CandScore cands[64];
         int n_cands = 0;
 
-        auto time_algo_burst = [&](const cublasLtMatmulAlgo_t& algo, int n_warm, int n_rep) -> float {
+        auto time_algo_burst_cold = [&](const cublasLtMatmulAlgo_t& algo, int n_warm, int n_rep) -> float {
             cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
             for (int w = 0; w < n_warm; ++w) {
                 st = cublasLtMatmul(
                     handle_, plan.op_desc, d_alpha_,
-                    W_e2m1, plan.a_desc, X_e2m1, plan.b_desc, d_beta_,
+                    next_w_cold(), plan.a_desc, X_e2m1, plan.b_desc, d_beta_,
                     Y_bf16, plan.c_desc, Y_bf16, plan.c_desc,
                     &algo, d_workspace_, workspace_bytes_, stream);
                 if (st != CUBLAS_STATUS_SUCCESS) return -1.0f;
@@ -2873,7 +2994,7 @@ private:
             for (int r = 0; r < n_rep; ++r) {
                 st = cublasLtMatmul(
                     handle_, plan.op_desc, d_alpha_,
-                    W_e2m1, plan.a_desc, X_e2m1, plan.b_desc, d_beta_,
+                    next_w_cold(), plan.a_desc, X_e2m1, plan.b_desc, d_beta_,
                     Y_bf16, plan.c_desc, Y_bf16, plan.c_desc,
                     &algo, d_workspace_, workspace_bytes_, stream);
                 if (st != CUBLAS_STATUS_SUCCESS) return -1.0f;
@@ -2885,80 +3006,114 @@ private:
             return (total_ms > 0.0f) ? (total_ms / static_cast<float>(n_rep)) : -1.0f;
         };
 
+        // V12 Phase 1: Clock-Invariant Back-to-Back Screening (t_cand / t_ref in same ~5 ms window!)
+        // Every candidate runs 1 warm + 3 reps immediately followed by reference heurs[ref_idx]
+        // (1 warm + 3 reps) in a single stream burst -> cancels GB10 65W TDP clock swings to <0.5%!
         for (int i = 0; i < limit; ++i) {
             if (heurs[i].state != CUBLAS_STATUS_SUCCESS) continue;
             if (heurs[i].workspaceSize > workspace_bytes_) continue;
 
-            // 2 untimed warmups (cubin load / boost keep-alive / L2 settle) + 3 individually timed launches -> median-of-3!
-            // Safe because beta == 0.0f (pure overwrite of Y_bf16), only 1 host sync per candidate!
-            cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
-            for (int w = 0; w < 2; ++w) {
-                st = cublasLtMatmul(
-                    handle_, plan.op_desc, d_alpha_,
-                    W_e2m1, plan.a_desc, X_e2m1, plan.b_desc, d_beta_,
-                    Y_bf16, plan.c_desc, Y_bf16, plan.c_desc,
-                    &heurs[i].algo, d_workspace_, workspace_bytes_, stream);
-                if (st != CUBLAS_STATUS_SUCCESS) break;
+            if (i == ref_idx) {
+                const float t_ref = time_algo_burst_cold(heurs[ref_idx].algo, 1, 3);
+                if (t_ref > 0.0f) {
+                    cands[n_cands++] = CandScore{1.0f, t_ref, i};
+                }
+                continue;
             }
+
+            cublasStatus_t st = cublasLtMatmul(
+                handle_, plan.op_desc, d_alpha_,
+                next_w_cold(), plan.a_desc, X_e2m1, plan.b_desc, d_beta_,
+                Y_bf16, plan.c_desc, Y_bf16, plan.c_desc,
+                &heurs[i].algo, d_workspace_, workspace_bytes_, stream);
             if (st != CUBLAS_STATUS_SUCCESS) continue;
 
             cudaEventRecord(ev[0], stream);
             for (int r = 0; r < 3; ++r) {
                 st = cublasLtMatmul(
                     handle_, plan.op_desc, d_alpha_,
-                    W_e2m1, plan.a_desc, X_e2m1, plan.b_desc, d_beta_,
+                    next_w_cold(), plan.a_desc, X_e2m1, plan.b_desc, d_beta_,
                     Y_bf16, plan.c_desc, Y_bf16, plan.c_desc,
                     &heurs[i].algo, d_workspace_, workspace_bytes_, stream);
                 if (st != CUBLAS_STATUS_SUCCESS) break;
-                cudaEventRecord(ev[r + 1], stream);
             }
             if (st != CUBLAS_STATUS_SUCCESS) continue;
+            cudaEventRecord(ev[1], stream);
+
+            st = cublasLtMatmul(
+                handle_, plan.op_desc, d_alpha_,
+                next_w_cold(), plan.a_desc, X_e2m1, plan.b_desc, d_beta_,
+                Y_bf16, plan.c_desc, Y_bf16, plan.c_desc,
+                &heurs[ref_idx].algo, d_workspace_, workspace_bytes_, stream);
+            if (st != CUBLAS_STATUS_SUCCESS) continue;
+
+            cudaEventRecord(ev[2], stream);
+            for (int r = 0; r < 3; ++r) {
+                st = cublasLtMatmul(
+                    handle_, plan.op_desc, d_alpha_,
+                    next_w_cold(), plan.a_desc, X_e2m1, plan.b_desc, d_beta_,
+                    Y_bf16, plan.c_desc, Y_bf16, plan.c_desc,
+                    &heurs[ref_idx].algo, d_workspace_, workspace_bytes_, stream);
+                if (st != CUBLAS_STATUS_SUCCESS) break;
+            }
+            if (st != CUBLAS_STATUS_SUCCESS) continue;
+            cudaEventRecord(ev[3], stream);
             if (cudaEventSynchronize(ev[3]) != cudaSuccess) continue;
 
-            float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f;
-            cudaEventElapsedTime(&t0, ev[0], ev[1]);
-            cudaEventElapsedTime(&t1, ev[1], ev[2]);
-            cudaEventElapsedTime(&t2, ev[2], ev[3]);
-            const float med_ms = (t0 <= t1)
-                ? ((t1 <= t2) ? t1 : ((t0 <= t2) ? t2 : t0))
-                : ((t0 <= t2) ? t0 : ((t1 <= t2) ? t2 : t1));
-
-            if (med_ms > 0.0f) {
-                cands[n_cands++] = CandScore{med_ms, i};
+            float cand_tot = 0.0f, ref_tot = 0.0f;
+            cudaEventElapsedTime(&cand_tot, ev[0], ev[1]);
+            cudaEventElapsedTime(&ref_tot,  ev[2], ev[3]);
+            if (cand_tot > 0.0f && ref_tot > 0.0f) {
+                cands[n_cands++] = CandScore{cand_tot / ref_tot, cand_tot * (1.0f / 3.0f), i};
             }
         }
 
-        // V11 Deterministic 2-Pass Top-6 Verification: re-time the top-6 candidates back-to-back in
-        // 2 alternating passes (5 launches each) so dynamic boost-clock transitions NEVER lock in a slow algo!
-        int best_idx = -1;
+        // V12 Phase 2: Deterministic 2-Pass Alternating Top-8 Cold-W Verification (i=0..7 then 7..0)
+        // Rotates W across the >=48 MiB cold-W ring so L2/DRAM streaming matches real 32-layer GDP!
+        int   best_idx   = -1;
+        float best_ms    = 0.0f;
+        float best_ratio = 1.0f;
         if (n_cands == 1) {
-            best_idx = cands[0].idx;
+            best_idx   = cands[0].idx;
+            best_ms    = cands[0].cand_ms;
+            best_ratio = cands[0].ratio;
         } else if (n_cands > 1) {
             for (int a = 0; a < n_cands; ++a) {
                 for (int b = a + 1; b < n_cands; ++b) {
-                    if (cands[b].ms < cands[a].ms) {
+                    if (cands[b].ratio < cands[a].ratio ||
+                        (cands[b].ratio == cands[a].ratio && cands[b].idx < cands[a].idx)) {
                         CandScore tmp = cands[a];
                         cands[a] = cands[b];
                         cands[b] = tmp;
                     }
                 }
             }
-            const int top_k = (n_cands < 6) ? n_cands : 6;
-            float sum_ms[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            const int top_k = (n_cands < 8) ? n_cands : 8;
+            float sum_ms[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
             for (int pass = 0; pass < 2; ++pass) {
                 for (int k = 0; k < top_k; ++k) {
                     const int slot_k = (pass == 0) ? k : (top_k - 1 - k);
-                    const float m = time_algo_burst(heurs[cands[slot_k].idx].algo, 1, 5);
+                    const float m = time_algo_burst_cold(heurs[cands[slot_k].idx].algo, 1, 5);
                     sum_ms[slot_k] += (m > 0.0f) ? m : 1e6f;
                 }
             }
-            float best_sum = 1e30f;
+            int   best_slot = -1;
+            int   ref_slot  = -1;
+            float best_sum  = 1e30f;
             for (int k = 0; k < top_k; ++k) {
-                if (best_idx < 0 || sum_ms[k] < best_sum * 0.995f ||
-                    (sum_ms[k] <= best_sum * 1.005f && cands[k].idx < best_idx)) {
-                    best_sum = sum_ms[k];
-                    best_idx = cands[k].idx;
+                if (cands[k].idx == ref_idx) ref_slot = k;
+                if (best_slot < 0 || sum_ms[k] < best_sum * 0.995f ||
+                    (sum_ms[k] <= best_sum * 1.005f && cands[k].idx < cands[best_slot].idx)) {
+                    best_sum  = sum_ms[k];
+                    best_slot = k;
                 }
+            }
+            if (best_slot >= 0 && best_sum < 1e5f) {
+                best_idx   = cands[best_slot].idx;
+                best_ms    = best_sum * 0.5f;
+                best_ratio = (ref_slot >= 0 && sum_ms[ref_slot] > 0.0f && sum_ms[ref_slot] < 1e5f)
+                                 ? (best_sum / sum_ms[ref_slot])
+                                 : cands[best_slot].ratio;
             }
         }
         if (use_local) {
@@ -2967,32 +3122,38 @@ private:
 
         if (best_idx >= 0) {
             plan.algo = heurs[best_idx].algo;
+            if (nvfp4_algo_log_enabled()) {
+                log_winning_algo(M, N, K, ldc, plan.algo, best_idx, returned, best_ratio, best_ms);
+            }
         }
         plan.tuned = true;
     }
 
-    cublasLtHandle_t handle_          = nullptr;
-    void*            d_workspace_     = nullptr;
-    size_t           workspace_bytes_ = 0;
-    uint8_t*         d_ctrl_slab_     = nullptr;
-    float*           d_alpha_         = nullptr;
-    float*           d_beta_          = nullptr;
-    float*           d_scale_w_       = nullptr;
-    float*           d_scale_x_       = nullptr;
-    uint32_t*        d_amax_w_        = nullptr;
-    uint32_t*        d_amax_x_        = nullptr;
-    uint8_t*         d_w_e2m1_        = nullptr;
-    __nv_fp8_e4m3*   d_w_scales_      = nullptr;
-    size_t           w_data_cap_      = 0;
-    size_t           w_scale_cap_     = 0;
-    uint8_t*         d_x_e2m1_        = nullptr;
-    __nv_fp8_e4m3*   d_x_scales_      = nullptr;
-    size_t           x_data_cap_      = 0;
-    size_t           x_scale_cap_     = 0;
-    cudaEvent_t      autotune_ev_[4]  = {nullptr, nullptr, nullptr, nullptr};
-    bool             clocks_warmed_   = false;
-    bool             initialized_     = false;
-    bool             autotune_enabled_= true;
+    cublasLtHandle_t handle_           = nullptr;
+    void*            d_workspace_      = nullptr;
+    size_t           workspace_bytes_  = 0;
+    uint8_t*         d_ctrl_slab_      = nullptr;
+    float*           d_alpha_          = nullptr;
+    float*           d_beta_           = nullptr;
+    float*           d_scale_w_        = nullptr;
+    float*           d_scale_x_        = nullptr;
+    uint32_t*        d_amax_w_         = nullptr;
+    uint32_t*        d_amax_x_         = nullptr;
+    uint8_t*         d_w_e2m1_         = nullptr;
+    __nv_fp8_e4m3*   d_w_scales_       = nullptr;
+    size_t           w_data_cap_       = 0;
+    size_t           w_scale_cap_      = 0;
+    uint8_t*         d_x_e2m1_         = nullptr;
+    __nv_fp8_e4m3*   d_x_scales_       = nullptr;
+    size_t           x_data_cap_       = 0;
+    size_t           x_scale_cap_      = 0;
+    const uint8_t*   cold_w_ring_      = nullptr;
+    size_t           cold_w_ring_bytes_= 0;
+    size_t           cold_w_ring_cursor_= 0;
+    cudaEvent_t      autotune_ev_[4]   = {nullptr, nullptr, nullptr, nullptr};
+    bool             clocks_warmed_    = false;
+    bool             initialized_      = false;
+    bool             autotune_enabled_ = true;
     std::unordered_map<ShapeKey, CachedPlan, ShapeKeyHash> plan_cache_;
     std::unordered_map<ShapeKey, CachedBucketAlgo, ShapeKeyHash> algo_cache_;
 };

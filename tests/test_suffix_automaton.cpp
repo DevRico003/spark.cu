@@ -286,6 +286,46 @@ int main() {
     }
 
     // -----------------------------------------------------------------------
+    // Test 6: propose_split() separate slot/global thresholds + from_global flag
+    // -----------------------------------------------------------------------
+    {
+        SuffixAutomaton global_sam(8192);
+        std::vector<int32_t> pat = {
+            6001, 6002, 6003, 6004, 6005, 6006, 6010, 6011, 6012, 6013,
+            6014, 6015, 6016, 6017, 6018, 6019
+        };
+        HybridSuffixDrafter::feed_global(global_sam, pat);
+        HybridSuffixDrafter drafter(4096, &global_sam);
+        for (int32_t t = 6001; t <= 6006; ++t) drafter.feed_one(t);
+
+        // Slot has no repeated match (threshold 8), but global match_len=6 >= global_min=6.
+        auto dg = drafter.propose_split(16, 8, 6);
+        CHECK(dg.from_global);
+        CHECK(dg.match_len == 6);
+        CHECK(dg.len >= 6 && dg.tokens[0] == 6010);
+
+        // Same query with global threshold 7 rejects the 6-token global match.
+        auto dmiss = drafter.propose_split(16, 8, 7);
+        CHECK(!dmiss.from_global && dmiss.len == 0);
+
+        // Slot match wins over global on a tie/longer match (from_global=false).
+        SuffixAutomaton g2(8192);
+        HybridSuffixDrafter::feed_global(g2, {7001, 7002, 7003, 7004, 7005, 7006, 7007, 7008, 7101, 7102});
+        HybridSuffixDrafter dr2(4096, &g2);
+        std::vector<int32_t> slot_hist = {
+            7201, 7202, 7203, 7204, 7205, 7206, 7207, 7208,
+            7301, 7302, 7303, 7304, 7305, 7306, 7307, 7308,
+            7201, 7202, 7203, 7204, 7205, 7206, 7207, 7208
+        };
+        dr2.feed(slot_hist);
+        auto ds = dr2.propose_split(16, 8, 6);
+        CHECK(!ds.from_global);
+        CHECK(ds.match_len == 8);
+        CHECK(ds.len >= 8 && ds.tokens[0] == 7301);
+        std::printf("[PASS] Test 6: propose_split thresholds and from_global routing\n");
+    }
+
+    // -----------------------------------------------------------------------
     // Test 5: Performance & Memory Benchmarks
     //         - 8,192-token prompt index (< 1.5 ms target, < 2.0 ms hard check)
     //         - 1,000 incremental feed_one + propose decode steps (< 5 us/step)

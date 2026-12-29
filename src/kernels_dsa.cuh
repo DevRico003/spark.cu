@@ -1024,6 +1024,7 @@ __device__ __forceinline__ bool select_topk_pairs_desc(
 
     if (sh_chosen_c == 1u && sh_remaining == 1) {
         const uint32_t pfx = sh_prefix;
+        __syncthreads();
         for (int i = tid; i < n; i += 256) {
             const uint32_t key = tp_key(a[i]);
             if ((key & 0xFFE00000u) == pfx) sh_prefix = key;
@@ -1053,6 +1054,7 @@ __device__ __forceinline__ bool select_topk_pairs_desc(
 
         if (sh_chosen_c == 1u && sh_remaining == 1) {
             const uint32_t pfx = sh_prefix;
+            __syncthreads();
             for (int i = tid; i < n; i += 256) {
                 const uint32_t key = tp_key(a[i]);
                 if ((key & 0xFFFFFC00u) == pfx) sh_prefix = key;
@@ -1627,6 +1629,7 @@ __global__ void __launch_bounds__(256, 4) dsa_indexer_select_topk_fast_kernel(
             for (int pass = 0; pass < 3; ++pass) {
                 if (sh_chosen_cnt == 1u && sh_rem == 1) {
                     const uint32_t pfx = sh_pfx;
+                    __syncthreads();
                     for (int i = tid; i < n_p_i; i += 256) {
                         const uint32_t key = tp_key(s_p0[i]);
                         if ((key & kMasks[pass]) == pfx) sh_pfx = key;
@@ -1656,6 +1659,7 @@ __global__ void __launch_bounds__(256, 4) dsa_indexer_select_topk_fast_kernel(
         // Optional tie-only index selection (descending ~idx -> smallest `needed` indices win).
         uint32_t thresh_idx = 0xFFFFFFFFu;
         if (has_ties) {
+            __syncthreads();
             const bool fit21 = (seq_len <= (1 << 21));
             if (tid == 0) {
                 sh_pfx = fit21 ? 0xFFE00000u : 0u;
@@ -2171,6 +2175,7 @@ __global__ void __launch_bounds__(256, 4) dsa_indexer_pilot_thresh_kernel(
             }
             const uint32_t my_beg = w_incl - local_sum;
             const uint32_t rem_u = remaining_k;
+            __syncwarp();
             if (my_beg < rem_u && rem_u <= w_incl) {
                 uint32_t rem_cur = rem_u - my_beg;
                 uint32_t chosen = 0u;
@@ -2399,6 +2404,7 @@ __global__ void __launch_bounds__(256, 4) dsa_indexer_select_compact_kernel(
             for (int pass = 0; pass < 3; ++pass) {
                 if (sh_chosen_cnt == 1u && sh_rem == 1) {
                     const uint32_t pfx = sh_pfx;
+                    __syncthreads();
                     for (int i = tid; i < n_p_i; i += 256) {
                         const uint32_t key = tp_key(s_p0[i]);
                         if ((key & kMasks[pass]) == pfx) sh_pfx = key;
@@ -2427,6 +2433,7 @@ __global__ void __launch_bounds__(256, 4) dsa_indexer_select_compact_kernel(
 
         uint32_t thresh_idx = 0xFFFFFFFFu;
         if (has_ties) {
+            __syncthreads();
             const bool fit21 = (seq_len <= (1 << 21));
             if (tid == 0) {
                 sh_pfx = fit21 ? 0xFFE00000u : 0u;
@@ -2495,6 +2502,7 @@ __global__ void __launch_bounds__(256, 4) dsa_indexer_select_compact_kernel(
         uint32_t thresh_idx = 0xFFFFFFFFu;
 
         if (has_ties) {
+            __syncthreads();
             if (tid == 0) { sh_pfx = 0u; sh_chosen_cnt = eq_count; sh_rem = needed; }
             __syncthreads();
             auto run_idx_pass = [&](int shift, uint32_t pfx_mask, uint32_t bin_mask) {

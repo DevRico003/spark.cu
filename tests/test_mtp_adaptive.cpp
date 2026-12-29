@@ -63,8 +63,8 @@ int main() {
         assert(choose_batched_mtp_k(ema2, valid, 4, 2, 3, cfg) == 2); // min desired(0.4)->2
     }
 
-    // Conservative raising: B<=4 may raise by at most +1; B>=5 stays at tuned base_k=1
-    // unless lowered (not possible below 1). Uninitialized slots anchor at base.
+    // Conservative raising: B<=8 may raise by at most +1 (v12 M<=32 fused MoE); B>=9 stays at
+    // tuned base_k=1 unless lowered. Uninitialized slots anchor at base.
     {
         MtpAdaptiveConfig cfg;
         float ema[32];
@@ -74,9 +74,11 @@ int main() {
         assert(choose_batched_mtp_k(ema, valid, 4, 2, 3, cfg) == 3);
         // B=4 long-ctx base=1 -> max raise +1 => 2 (not 3)
         assert(choose_batched_mtp_k(ema, valid, 4, 1, 3, cfg) == 2);
-        // B>=5 base=1 stays at 1 even with perfect EMA
-        assert(choose_batched_mtp_k(ema, valid, 5, 1, 3, cfg) == 1);
-        assert(choose_batched_mtp_k(ema, valid, 8, 1, 3, cfg) == 1);
+        // B=5..8 base=1 raises by +1 => 2 with high EMA (v12 max_raise_batch=8)
+        assert(choose_batched_mtp_k(ema, valid, 5, 1, 3, cfg) == 2);
+        assert(choose_batched_mtp_k(ema, valid, 8, 1, 3, cfg) == 2);
+        // B>=9 base=1 stays at 1 even with perfect EMA
+        assert(choose_batched_mtp_k(ema, valid, 9, 1, 3, cfg) == 1);
         assert(choose_batched_mtp_k(ema, valid, 16, 1, 3, cfg) == 1);
         assert(choose_batched_mtp_k(ema, valid, 17, 1, 2, cfg) == 1);
         assert(choose_batched_mtp_k(ema, valid, 32, 1, 1, cfg) == 1);

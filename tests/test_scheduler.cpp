@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "../src/scheduler.hpp"
 #include "../src/json_min.hpp"
 
@@ -259,6 +260,113 @@ public:
     void free_slot(int32_t) override {}
 };
 
+// Mock speculative backend that simulates GPU GDP/KV commit tracking and honors
+// SlotDescriptor::think_start_token_id / think_budget_on_start via
+// truncate_spec_emit_for_think_budget(). Asserts kv_pos and last_token never desync
+// between committed backend state and ContinuousBatchScheduler across rounds.
+class SpecThinkEntryMockBackend : public IBatchBackend {
+public:
+    explicit SpecThinkEntryMockBackend(std::vector<int32_t> round1_draft)
+        : round1_draft_(std::move(round1_draft)) {}
+
+    int32_t max_batch_size() const override { return 1; }
+
+    PrefillResult prefill_slot(int32_t, const std::vector<int32_t>& prompt_ids,
+                               const SamplingParams&, const std::vector<ImageAttachment>&) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        PrefillResult pr;
+        pr.first_token = 7000; // non-[THINK] token so slot starts decode with !in_thinking()
+        pr.prompt_tokens = static_cast<int32_t>(prompt_ids.size());
+        pr.ok = true;
+        committed_kv_pos_ = pr.prompt_tokens;
+        committed_last_tok_ = pr.first_token;
+        return pr;
+    }
+
+    std::vector<BatchStepOutput> step_batch(const std::vector<SlotDescriptor>& active_slots) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        const SlotDescriptor& d = active_slots[0];
+        if (d.kv_pos != committed_kv_pos_ || d.last_token != committed_last_tok_) {
+            desync_detected_ = true;
+        }
+        kv_pos_seen_.push_back(d.kv_pos);
+        force_close_seen_.push_back(d.force_close_think);
+        budget_on_start_seen_.push_back(d.think_budget_on_start);
+
+        int32_t emitted[32] = {};
+        int32_t n_emit = 1;
+        if (d.force_close_think) {
+            emitted[0] = d.think_end_token_id;
+            n_emit = 1;
+        } else if (step_idx_ == 0) {
+            n_emit = std::min<int32_t>(32, static_cast<int32_t>(round1_draft_.size()));
+            for (int32_t i = 0; i < n_emit; ++i) emitted[i] = round1_draft_[static_cast<size_t>(i)];
+            int32_t max_rem = std::max<int32_t>(1, d.sampling.max_tokens - d.generated_tokens);
+            if (d.remaining_think_tokens >= 0) {
+                max_rem = std::min<int32_t>(max_rem, std::max<int32_t>(1, d.remaining_think_tokens));
+            }
+            n_emit = std::min<int32_t>(n_emit, max_rem);
+            n_emit = truncate_spec_emit_for_think_budget(
+                emitted, n_emit, d.think_start_token_id, d.think_budget_on_start);
+            round1_committed_ = n_emit;
+        } else {
+            emitted[0] = 2; // EOS
+            n_emit = 1;
+        }
+        ++step_idx_;
+
+        // Advance backend committed GPU/GDP state by exact n_emit tokens
+        committed_kv_pos_ += n_emit;
+        committed_last_tok_ = emitted[n_emit - 1];
+
+        BatchStepOutput bo;
+        bo.slot_id = d.slot_id;
+        bo.token_id = emitted[0];
+        bo.num_extra_tokens = n_emit - 1;
+        for (int32_t e = 0; e < bo.num_extra_tokens; ++e) bo.extra_tokens[e] = emitted[e + 1];
+        return {bo};
+    }
+
+    void free_slot(int32_t) override {}
+
+    bool desync_detected() const { std::lock_guard<std::mutex> lk(mu_); return desync_detected_; }
+    int32_t round1_committed() const { std::lock_guard<std::mutex> lk(mu_); return round1_committed_; }
+    std::vector<bool> force_close_seen() const { std::lock_guard<std::mutex> lk(mu_); return force_close_seen_; }
+    std::vector<int32_t> budget_on_start_seen() const { std::lock_guard<std::mutex> lk(mu_); return budget_on_start_seen_; }
+
+private:
+    mutable std::mutex mu_;
+    std::vector<int32_t> round1_draft_;
+    int32_t step_idx_ = 0;
+    int32_t committed_kv_pos_ = 0;
+    int32_t committed_last_tok_ = -1;
+    int32_t round1_committed_ = 0;
+    bool desync_detected_ = false;
+    std::vector<int32_t> kv_pos_seen_;
+    std::vector<bool> force_close_seen_;
+    std::vector<int32_t> budget_on_start_seen_;
+};
+
+// Backend whose prefill actually takes wall time (50 ms sleep), so a queue_ms
+// recorded after prefill would be >=50 ms while admission-time queue_ms stays ~0.
+class PrefillSleepBackend : public IBatchBackend {
+public:
+    int32_t max_batch_size() const override { return 1; }
+    PrefillResult prefill_slot(int32_t, const std::vector<int32_t>&, const SamplingParams&,
+                               const std::vector<ImageAttachment>&) override {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        PrefillResult pr;
+        pr.first_token = 2; // EOS: request finishes on first token
+        pr.prefill_ms = 50.0;
+        pr.ok = true;
+        return pr;
+    }
+    std::vector<BatchStepOutput> step_batch(const std::vector<SlotDescriptor>& s) override {
+        BatchStepOutput o; o.slot_id = s[0].slot_id; o.token_id = 2; return {o};
+    }
+    void free_slot(int32_t) override {}
+};
+
 static std::string raw_http_call(int port, const std::string& raw_req) {
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return {};
@@ -348,7 +456,7 @@ static int test_live_metrics(const std::string& tekken_path) {
 
 int main(int argc, char** argv) {
     const std::string tekken_path =
-        (argc > 1) ? std::string(argv[1]) : std::string("../meta/tekken.json");
+        (argc > 1) ? std::string(argv[1]) : (std::getenv("TEKKEN_JSON") ? std::string(std::getenv("TEKKEN_JSON")) : std::string("../meta/tekken.json"));
     CHECK(test_live_metrics(tekken_path) == 0);
     if (argc > 2 && std::string(argv[2]) == "--metrics-only") return 0;
     // 1. 4 concurrent streaming requests (MAX_BATCH = 4) + prefix cache reuse
@@ -862,6 +970,69 @@ int main(int argc, char** argv) {
         std::printf("[PASS] Think-repetition guard round feeds [/THINK] from primary and every extra position\n");
     }
 
+    // 4d. Speculative round entering [THINK] under thinking_budget == 0 or small budget:
+    //     backend truncates via SlotDescriptor::think_start_token_id/think_budget_on_start
+    //     before committing GDP/KV state so kv_pos and last_token stay 100% synced.
+    {
+        auto run_case = [](const std::vector<int32_t>& draft,
+                           int32_t thinking_budget,
+                           bool custom_unlimited,
+                           int32_t expected_round1_commit,
+                           const std::vector<int32_t>& expected_out,
+                           bool expect_force_close) {
+            SpecThinkEntryMockBackend backend(draft);
+            SchedulerConfig cfg;
+            cfg.max_batch = 1;
+            cfg.enable_think_guard = true;
+            ContinuousBatchScheduler sched(backend, cfg);
+            sched.start();
+
+            ScheduledRequest req;
+            req.request_id = "tg-spec-entry";
+            req.prompt_ids = {1, 3, 1300, 4};
+            req.sampling.seed = 600;
+            req.sampling.max_tokens = 64;
+            req.sampling.thinking_budget = thinking_budget;
+            if (thinking_budget == 0) req.sampling.reasoning_effort = "none";
+            if (custom_unlimited) {
+                req.has_custom_think_guard = true;
+                req.think_guard_cfg.thinking_budget = -1;
+                req.think_guard_cfg.enforce_zero_budget = false;
+            }
+
+            std::vector<int32_t> out;
+            GenerationStats st;
+            sched.submit_and_stream(std::move(req), [&](int32_t tok) {
+                out.push_back(tok);
+                return true;
+            }, st);
+            sched.stop();
+
+            if (backend.desync_detected()) return false;
+            if (backend.round1_committed() != expected_round1_commit) return false;
+            if (out != expected_out) return false;
+            auto fc = backend.force_close_seen();
+            bool saw_fc = false;
+            for (bool f : fc) saw_fc = saw_fc || f;
+            if (saw_fc != expect_force_close) return false;
+            return true;
+        };
+
+        // (a) [THINK, t1, t2] with thinking_budget == 0 -> truncates to [THINK] (len 1), then forced [/THINK]
+        CHECK(run_case({34, 8001, 8002}, 0, false, 1, {7000, 34, 35}, true));
+        // (b) [t0, THINK, t1, t2] with thinking_budget == 0 -> truncates to [t0, THINK] (len 2), then forced [/THINK]
+        CHECK(run_case({8000, 34, 8001, 8002}, 0, false, 2, {7000, 8000, 34, 35}, true));
+        // (c) [THINK, t1, t2, t3] with thinking_budget == 1 -> truncates to [THINK, t1] (len 2), then forced [/THINK]
+        CHECK(run_case({34, 8001, 8002, 8003}, 1, false, 2, {7000, 34, 8001, 35}, true));
+        // (c2) Same-burst [THINK, t1, [/THINK], t2] with thinking_budget == 2 -> truncates to [THINK, t1, [/THINK]] (len 3), synced with scheduler clamp
+        CHECK(run_case({34, 8001, 35, 8002}, 2, false, 3, {7000, 34, 8001, 35}, false));
+        // (d1) Unlimited budget (< 0) with [THINK, t1, t2] -> no truncation (len 3)
+        CHECK(run_case({34, 8001, 8002}, -1, true, 3, {7000, 34, 8001, 8002}, false));
+        // (d2) [THINK] absent under thinking_budget == 0 -> no truncation (len 3)
+        CHECK(run_case({8000, 8001, 8002}, 0, false, 3, {7000, 8000, 8001, 8002}, false));
+        std::printf("[PASS] Speculative [THINK] entry under zero/small budget keeps GPU commit & kv_pos synced\n");
+    }
+
     // 5. End-to-end HttpServer + ContinuousBatchScheduler: 4 concurrent HTTP/SSE clients batched at B=4!
     {
         TekkenTokenizer tok;
@@ -891,6 +1062,7 @@ int main(int argc, char** argv) {
         HttpServerConfig hcfg;
         hcfg.host = "127.0.0.1";
         hcfg.port = 0;
+        hcfg.model_id = "m"; // clients below request model "m"
         HttpServer srv(hcfg, tok, sched);
         int port = srv.start(&err);
         CHECK(port > 0);
@@ -963,6 +1135,233 @@ int main(int argc, char** argv) {
         CHECK(st2.completion_tokens > 0);
         sched.stop();
         std::printf("[PASS] step_batch exception fails the request and keeps the scheduler alive (#3)\n");
+    }
+
+    // 10. queue_ms is enqueue->admission only: with a 50 ms prefill, queue_ms
+    //     must stay well below the prefill duration (old code recorded it after
+    //     prefill and inflated queue time by the full prefill).
+    {
+        PrefillSleepBackend backend;
+        SchedulerConfig cfg;
+        cfg.max_batch = 1;
+        ContinuousBatchScheduler sched(backend, cfg);
+        sched.start();
+        ScheduledRequest req;
+        req.request_id = "queue-timing";
+        req.prompt_ids = {1, 2, 3};
+        req.sampling.max_tokens = 10;
+        GenerationStats st;
+        sched.submit_and_stream(std::move(req), [](int32_t) { return true; }, st);
+        sched.stop();
+        CHECK(st.prefill_ms >= 49.0);
+        CHECK(st.queue_ms >= 0.0 && st.queue_ms < 25.0);
+        std::printf("[PASS] queue_ms excludes prefill time (queue_ms=%.2f < prefill_ms=%.2f)\n",
+                    st.queue_ms, st.prefill_ms);
+    }
+
+    // 11. RequestHandle::stream() with is_client_alive returning false during wait/prefill
+    //     immediately cancels, aborts remaining prefill chunks, frees slot, and leaves 0 active/prefilling.
+    {
+        class StallingChunkedBackend : public IBatchBackend {
+        public:
+            int32_t max_batch_size() const override { return 2; }
+            bool supports_chunked_prefill() const override { return true; }
+            PrefillResult prefill_slot(int32_t slot_id,
+                                       const std::vector<int32_t>& prompt_ids,
+                                       const SamplingParams&,
+                                       const std::vector<ImageAttachment>&) override {
+                std::lock_guard<std::mutex> lk(mu_);
+                in_use_[slot_id] = true;
+                PrefillResult pr;
+                pr.first_token = 5000;
+                pr.prompt_tokens = static_cast<int32_t>(prompt_ids.size());
+                pr.ok = true;
+                return pr;
+            }
+            PrefillResult prefill_slot_chunk(int32_t slot_id,
+                                             const std::vector<int32_t>& prompt_ids,
+                                             int32_t chunk_offset,
+                                             int32_t chunk_len,
+                                             bool is_final_chunk,
+                                             const SamplingParams&,
+                                             const std::vector<ImageAttachment>&) override {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    in_use_[slot_id] = true;
+                }
+                chunks_run_.fetch_add(1, std::memory_order_relaxed);
+                std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                PrefillResult pr;
+                pr.ok = true;
+                pr.prompt_tokens = static_cast<int32_t>(prompt_ids.size());
+                pr.next_chunk_offset = std::min<int32_t>(pr.prompt_tokens, chunk_offset + chunk_len);
+                pr.prefill_ms = 80.0;
+                if (is_final_chunk || pr.next_chunk_offset >= pr.prompt_tokens) {
+                    pr.first_token = 5000;
+                }
+                return pr;
+            }
+            std::vector<BatchStepOutput> step_batch(const std::vector<SlotDescriptor>& active_slots) override {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                std::vector<BatchStepOutput> outs;
+                for (const auto& d : active_slots) {
+                    BatchStepOutput o;
+                    o.slot_id = d.slot_id;
+                    o.token_id = 5001;
+                    outs.push_back(o);
+                }
+                return outs;
+            }
+            void free_slot(int32_t slot_id) override {
+                std::lock_guard<std::mutex> lk(mu_);
+                in_use_[slot_id] = false;
+                free_calls_.fetch_add(1, std::memory_order_relaxed);
+            }
+            int active_in_backend() const {
+                std::lock_guard<std::mutex> lk(mu_);
+                int n = 0;
+                for (bool u : in_use_) if (u) ++n;
+                return n;
+            }
+            int chunks_run() const { return chunks_run_.load(std::memory_order_relaxed); }
+            int free_calls() const { return free_calls_.load(std::memory_order_relaxed); }
+
+        private:
+            mutable std::mutex mu_;
+            bool in_use_[2] = {false, false};
+            std::atomic<int> chunks_run_{0};
+            std::atomic<int> free_calls_{0};
+        };
+
+        StallingChunkedBackend backend;
+        SchedulerConfig cfg;
+        cfg.max_batch = 2;
+        cfg.prefill_chunk_tokens = 256;
+        cfg.prefill_token_budget_per_tick = 256;
+        ContinuousBatchScheduler sched(backend, cfg);
+        sched.start();
+
+        // Prompt of 327680 tokens -> 10 solo chunks of 32768 (800 ms total if uncancelled).
+        ScheduledRequest req;
+        req.request_id = "cancel-during-chunked-prefill";
+        req.prompt_ids.assign(327680, 42);
+        req.sampling.max_tokens = 1000;
+
+        std::atomic<bool> client_alive{true};
+        std::thread killer([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            client_alive.store(false, std::memory_order_release);
+        });
+
+        const auto t0 = std::chrono::steady_clock::now();
+        GenerationStats st;
+        sched.submit_and_stream(
+            std::move(req),
+            [](int32_t) { return true; },
+            st,
+            [&]() { return client_alive.load(std::memory_order_acquire); });
+        const auto stream_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        killer.join();
+
+        // Wait briefly for scheduler thread to finish the in-flight 80 ms chunk and reap slot
+        for (int w = 0; w < 100 && (backend.active_in_backend() > 0 || sched.stats().prefilling_slots > 0 || sched.stats().active_slots > 0); ++w) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+
+        auto sst = sched.stats();
+        CHECK(stream_ms < 800);
+        CHECK(sst.total_cancelled == 1);
+        CHECK(sst.active_slots == 0);
+        CHECK(sst.prefilling_slots == 0);
+        CHECK(backend.active_in_backend() == 0);
+        CHECK(backend.free_calls() == 1);
+        CHECK(backend.chunks_run() <= 3); // Aborted mid-prefill (<=3 of 10 chunks)!
+        sched.stop();
+        std::printf("[PASS] is_client_alive=false during chunked prefill cancels & frees slot (%lld ms, chunks=%d/10)\n",
+                    static_cast<long long>(stream_ms), backend.chunks_run());
+    }
+
+    // 12. End-to-end HttpServer + ContinuousBatchScheduler real TCP disconnect cancellation
+    //     for non-streaming (stream:false, max_tokens:10000) requests -> 0 active slots & GPU idle!
+    {
+        TekkenTokenizer tok;
+        std::string err;
+        CHECK(tok.load(tekken_path, &err));
+
+        // 5 ms per decode step; 10000 tokens would take 50 seconds if not cancelled!
+        MockBatchBackend backend(4, 5000);
+        {
+            std::vector<int32_t> long_plan(10000, 1042);
+            long_plan.push_back(2);
+            backend.set_plan_for_seed(1200, std::move(long_plan));
+        }
+
+        SchedulerConfig scfg;
+        scfg.max_batch = 4;
+        ContinuousBatchScheduler sched(backend, scfg);
+        sched.start();
+
+        HttpServerConfig hcfg;
+        hcfg.host = "127.0.0.1";
+        hcfg.port = 0;
+        HttpServer srv(hcfg, tok, sched);
+        int port = srv.start(&err);
+        CHECK(port > 0);
+
+        int cfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(cfd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(port));
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        CHECK(::connect(cfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+
+        const std::string body =
+            "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"stream\":false,\"seed\":1200,"
+            "\"max_tokens\":10000,\"messages\":[{\"role\":\"user\",\"content\":\"Generate forever\"}]}";
+        std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                          "Content-Type: application/json\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n\r\n" + body;
+        size_t sent = 0;
+        while (sent < req.size()) {
+            ssize_t n = ::send(cfd, req.data() + sent, req.size() - sent, 0);
+            CHECK(n > 0);
+            sent += static_cast<size_t>(n);
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const auto t_close = std::chrono::steady_clock::now();
+        ::close(cfd);
+
+        bool idle_again = false;
+        while (std::chrono::steady_clock::now() - t_close < std::chrono::milliseconds(1000)) {
+            auto r_json = raw_http_call(port, "GET /metrics?format=json HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            size_t p = r_json.find("\r\n\r\n");
+            if (r_json.find("200 OK") != std::string::npos && p != std::string::npos) {
+                auto j = json::parse(r_json.substr(p + 4));
+                if (j.at("active_requests").as_int() == 0 &&
+                    j.at("scheduler_active_slots").as_int() == 0 &&
+                    j.at("scheduler_prefilling_slots").as_int() == 0 &&
+                    j.at("scheduler_total_cancelled").as_int() >= 1 &&
+                    backend.active_in_backend() == 0) {
+                    idle_again = true;
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t_close).count();
+        CHECK(idle_again);
+        CHECK(elapsed_ms < 1000);
+        CHECK(sched.stats().total_cancelled == 1);
+        CHECK(sched.stats().active_slots == 0);
+        CHECK(backend.active_in_backend() == 0);
+        srv.stop();
+        sched.stop();
+        std::printf("[PASS] End-to-end HttpServer + Scheduler non-streaming TCP disconnect freed GPU slot (%lld ms)\n",
+                    static_cast<long long>(elapsed_ms));
     }
 
     std::printf("ALL CONTINUOUS BATCHING SCHEDULER TESTS PASSED!\n");
