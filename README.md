@@ -103,6 +103,7 @@ Copy `.env.example` to `.env` (gitignored) to customize paths or flags. Preceden
 | `SPARK_NO_GLOBAL_SAM` | `0` | Set `1` (`--no-global-sam`) for strict isolated benchmarks |
 | `SPARK_BITPLANE_INPLACE` | `0` | Set `1` for lower VRAM (`~55 GiB` instead of `~77 GiB`) |
 | `SPARK_NO_VISION` / `SPARK_EXTRA_FLAGS` | `0` / *(empty)* | Disable Pixtral Vision / pass extra CLI flags verbatim |
+| `SPARK_METRICS_NAMESPACE` | `vllm` | Prometheus prefix for spark-specific metrics (via `launch.sh`/`.env`; direct binary default is `spark_cu`) — see [Observability](#observability--metrics) |
 | `SPARK_SAM_MIN_MATCH` / `SPARK_SAM_MIN_DRAFT` | `8` / `6` | Minimum SAM match/draft lengths during EAGLE/MTP decode |
 | `SPARK_SAM_GLOBAL_MIN_MATCH` | `8` | Separate minimum match length for the global SAM |
 | `SPARK_HYBRID_START_DFLASH` | `0` | Set `1` to start hybrid DFlash2/EAGLE decode in DFlash mode instead of EAGLE-first |
@@ -124,6 +125,22 @@ The FP8 KV pool uses `~5.8 KiB/token` (`~11.6 GiB` per 2M tokens) and also holds
 Start with the row matching your expected concurrent long-context workload; lower `SPARK_MAX_BATCH` or `SPARK_MAX_SEQ` if unified memory is tight, or set `SPARK_BITPLANE_INPLACE=1` to free VRAM.
 
 ---
+
+## Observability — `/metrics`
+
+The server exposes Prometheus metrics at `GET /metrics` (default, `text/plain; version=0.0.4`) and the same counters/gauges as JSON at `GET /metrics?format=json` (or with `Accept: application/json`):
+
+```bash
+curl http://127.0.0.1:8080/metrics
+curl 'http://127.0.0.1:8080/metrics?format=json'
+```
+
+`vllm:*` histograms, `request_success`, and `kv_cache_usage_perc` use the served `model_name` label. The five counters/gauges `vllm:num_requests_running`, `vllm:num_requests_waiting`, `vllm:prompt_tokens_total`, `vllm:generation_tokens_total`, and `vllm:spec_decode_draft_acceptance_rate` are emitted unlabelled only (single form, so `sum()` queries don't double-count) — the bare forms SparkDash scrapes. TTFT and e2e histograms only count successful requests, so their `_count` values stay paired on errors. Spark-specific gauges/counters (requests, scheduler slots, MTP, KV pool, throughput) use the configurable namespace prefix below.
+
+The namespace is set with `--metrics-namespace <name>` (or `SPARK_METRICS_NAMESPACE` in `.env` / `launch.sh`, default `vllm` there); it prefixes only spark-specific metrics (`<name>_requests_total`, `<name>_scheduler_active_slots`, …), never `vllm:*`. Names are sanitized: characters other than `[A-Za-z0-9_:]` become `_`, trailing `_` are stripped, and an empty or leading-digit name falls back to `spark_cu` (the direct-binary default). When the namespace is `vllm`, the five `vllm:*` aliases that duplicate `vllm_*` spark metrics (`num_requests_running`, `num_requests_waiting`, `prompt_tokens_total`, `generation_tokens_total`, `spec_decode_draft_acceptance_rate`) and the legacy bare `kv_pool_used_tokens` / `chonk_uptime_seconds` aliases are suppressed, so no metric is emitted twice; `vllm:*` histograms, `request_success`, and `kv_cache_usage_perc` are always emitted.
+
+
+Per-request stderr logging is opt-in only (off by default, to keep the request hot path clean): set `SPARK_REQUEST_LOG=1` to print one `[spark.cu] req …` line per request.
 
 ## Core Engineering Breakthroughs (`v10.0` -> `v11.0`)
 

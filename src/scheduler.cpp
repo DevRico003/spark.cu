@@ -596,10 +596,8 @@ void ContinuousBatchScheduler::scheduler_loop() {
             std::lock_guard<std::mutex> lk(prefill_metrics_mutex_);
             prefill_metrics_.record_prefill(p_len, cached_prefix, prefill_ms);
         }
-        // Queue time: enqueue -> admission (first token is produced by this prefill).
-        st->stats.queue_ms = (st->enqueued_us > 0)
-                                 ? static_cast<double>(std::max<int64_t>(0, now_steady_us() - st->enqueued_us)) / 1000.0
-                                 : 0.0;
+        // queue_ms is recorded at admission by record_queue_time(); do not
+        // overwrite it here (that would add prefill time and race cancellation).
 
         ActiveSlot slot;
         slot.slot_id = sid;
