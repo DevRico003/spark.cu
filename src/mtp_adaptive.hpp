@@ -1,7 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 namespace chonk {
 
@@ -107,28 +109,52 @@ struct DualDrafterState {
     }
 };
 
-// Quantize DFlash2 verify block size to prewarmed buckets {8, 12, 16} (never clamping to
-// arbitrary max_rem like 7, 9, 11, 13, 15 which would trigger cold CUDA graph captures;
-// caller's n_emit = std::min(n_acc + 1, max_rem) truncates and rolls back GDP cleanly).
+// Quantize DFlash2 verify block size to prewarmed buckets {8, 12, 16} (or {4, 6, 8, 12, 16}
+// when allow_lean_buckets == true for V12 EVICT; never clamping to arbitrary max_rem like
+// 7, 9, 11, 13, 15 which would trigger cold CUDA graph captures; caller's
+// n_emit = std::min(n_acc + 1, max_rem) truncates and rolls back GDP cleanly).
 // Only clamps to kv_avail + 1 at the absolute end of max_seq_len.
 // Returns 0 when max_rem < 2 or kv_avail < 1 or df_B_cfg < 2 (fall back to M=1).
 inline int quantize_dflash_block(int target_B, int df_B_cfg, int max_rem, int kv_avail,
-                                 bool fixed_block = false) {
+                                 bool fixed_block = false, bool allow_lean_buckets = false) {
     if (max_rem < 2 || kv_avail < 1 || df_B_cfg < 2) return 0;
     int b = df_B_cfg;
-    if (!fixed_block && df_B_cfg >= 8) {
-        if (target_B >= 16 && df_B_cfg >= 16) {
-            b = 16;
-        } else if (target_B >= 12 && df_B_cfg >= 12) {
-            b = 12;
-        } else {
-            b = 8;
-        }
-        // Step down only to smaller prewarmed buckets when max_rem fits cleanly inside them.
-        if (max_rem <= 8) {
-            b = 8;
-        } else if (max_rem <= 12 && b > 12) {
-            b = 12;
+    if (!fixed_block) {
+        if (allow_lean_buckets && df_B_cfg >= 4) {
+            if (target_B >= 16 && df_B_cfg >= 16) {
+                b = 16;
+            } else if (target_B >= 12 && df_B_cfg >= 12) {
+                b = 12;
+            } else if (target_B >= 8 && df_B_cfg >= 8) {
+                b = 8;
+            } else if (target_B >= 6 && df_B_cfg >= 6) {
+                b = 6;
+            } else {
+                b = 4;
+            }
+            if (max_rem <= 4) {
+                b = 4;
+            } else if (max_rem <= 6 && b > 6) {
+                b = 6;
+            } else if (max_rem <= 8 && b > 8) {
+                b = 8;
+            } else if (max_rem <= 12 && b > 12) {
+                b = 12;
+            }
+        } else if (df_B_cfg >= 8) {
+            if (target_B >= 16 && df_B_cfg >= 16) {
+                b = 16;
+            } else if (target_B >= 12 && df_B_cfg >= 12) {
+                b = 12;
+            } else {
+                b = 8;
+            }
+            // Step down only to smaller prewarmed buckets when max_rem fits cleanly inside them.
+            if (max_rem <= 8) {
+                b = 8;
+            } else if (max_rem <= 12 && b > 12) {
+                b = 12;
+            }
         }
     }
     b = std::min({b, df_B_cfg, kv_avail + 1});
@@ -374,15 +400,335 @@ inline bool dual_drafter_on_eagle_round(
 }
 
 // Dynamic SAM preemption thresholds when DFlash2 is the active drafter:
-//   B >= 16 -> 16/16; B >= 12 -> 12/12; B == 8 -> 8/8 (overridable via env > 0).
+//   B >= 16 -> 16/16; B >= 12 -> 12/12; B >= 8 -> 8/8; B >= 6 -> 6/6; else 4/4 (overridable via env > 0).
 inline void dflash_sam_thresholds(int dflash_cur_block, bool v11_router,
                                   int env_match_override, int env_draft_override,
                                   int& out_min_match, int& out_min_draft) {
-    const int def_val = v11_router
-        ? ((dflash_cur_block >= 16) ? 16 : ((dflash_cur_block >= 12) ? 12 : 8))
-        : 16;
+    int def_val = 16;
+    if (v11_router) {
+        if (dflash_cur_block >= 16)      def_val = 16;
+        else if (dflash_cur_block >= 12) def_val = 12;
+        else if (dflash_cur_block >= 8)  def_val = 8;
+        else if (dflash_cur_block >= 6)  def_val = 6;
+        else                             def_val = 4;
+    }
     out_min_match = (env_match_override > 0) ? env_match_override : def_val;
     out_min_draft = (env_draft_override > 0) ? env_draft_override : def_val;
 }
+
+// ============================================================================
+// V12 EVICT: MoE-Cost-Aware Dynamic Block Selector (B in {4, 6, 8, 12, 16}) +
+//            HybridDrafterController (`SPARK_V12_EVICT_DFLASH=1`)
+//
+// Maximizes expected renewal-reward token throughput (tokens / ms):
+//   B* = argmax_{B in {4, 6, 8, 12, 16}, B <= max_b}
+//          (1 + sum_{t=1}^{B-1} S_t) / (t_draft + t_base + t_per_tok * B)
+// where S_t = prod_{j=1..t} q_j with q_j = top1_probs[j - 1] in [0, 1].
+// ============================================================================
+
+struct EvictBlockConfig {
+    float t_draft_ms          = 1.20f; // DFlash2 draft forward latency (ms)
+    float t_base_ms           = 8.50f; // Fixed trunk verify overhead (ms)
+    float t_per_tok_ms        = 0.95f; // Marginal MoE DRAM latency per verified token (ms/tok)
+    int   max_b               = 16;    // Maximum verify block size (<= 16)
+    bool  evict_prose_enabled = false; // SPARK_V12_EVICT_DFLASH=1 opt-in lean B in {4, 6, 8} on Prose
+};
+
+// Map EVICT block size B in {4, 6, 8, 12, 16} -> CUDA 13 Conditional SWITCH bucket index [0..4]
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline int evict_dflash_block_to_switch_idx(int B) {
+    if (B <= 4)  return 0;
+    if (B <= 6)  return 1;
+    if (B <= 8)  return 2;
+    if (B <= 12) return 3;
+    return 4;
+}
+
+// Host (and __host__ __device__ under NVCC) EVICT dynamic block selector.
+// `top1_probs` contains the per-slot top-1 draft probabilities q_1..q_{max_b-1}
+// at indices 0..max_b-2 (length >= max_b - 1).
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline int select_evict_dflash_block(
+    const float* top1_probs,
+    int max_b,
+    float t_draft_ms,
+    float t_base_ms,
+    float t_per_tok_ms) {
+
+    if (max_b < 2) return 0;
+    if (max_b < 4) return max_b;
+    const int eff_max_b = (max_b > 16) ? 16 : max_b;
+    if (top1_probs == nullptr) return 4;
+
+    constexpr int kBuckets[5] = {4, 6, 8, 12, 16};
+
+    float surv = 1.0f;
+    float exp_toks = 1.0f; // anchor token t=0 always emitted
+    int best_b = 4;
+    float best_rate = -1.0f;
+    int t_computed = 0; // highest draft index t (1-based) already folded into exp_toks
+
+    for (int bi = 0; bi < 5; ++bi) {
+        const int B = kBuckets[bi];
+        if (B > eff_max_b) break;
+
+        while (t_computed < B - 1) {
+            float p = top1_probs[t_computed];
+            if (!(p > 0.0f)) {
+                p = 0.0f;
+            } else if (p > 1.0f) {
+                p = 1.0f;
+            }
+            surv *= p;
+            exp_toks += surv;
+            ++t_computed;
+        }
+
+        float denom = t_draft_ms + t_base_ms + t_per_tok_ms * static_cast<float>(B);
+        if (!(denom > 1e-6f)) denom = 1e-6f;
+        const float rate = exp_toks / denom;
+        if (best_rate < 0.0f || rate > best_rate) {
+            best_rate = rate;
+            best_b = B;
+        }
+    }
+    return best_b;
+}
+
+inline int select_evict_dflash_block(const float* top1_probs, const EvictBlockConfig& cfg) {
+    return select_evict_dflash_block(
+        top1_probs, cfg.max_b, cfg.t_draft_ms, cfg.t_base_ms, cfg.t_per_tok_ms);
+}
+
+#ifdef __CUDACC__
+// Companion __device__ inline version callable inside CUDA 13 Conditional SWITCH graphs!
+__device__ __forceinline__ int select_evict_dflash_block_device(
+    const float* __restrict__ top1_probs,
+    int max_b,
+    float t_draft_ms,
+    float t_base_ms,
+    float t_per_tok_ms) {
+    return select_evict_dflash_block(top1_probs, max_b, t_draft_ms, t_base_ms, t_per_tok_ms);
+}
+
+// Device helper reading directly from DFlash2's [max_b - 1, 32] probability table
+// (computes max_{k=0..31} per draft slot on the fly for CUDA 13 Conditional SWITCH selector kernels).
+__device__ __forceinline__ int select_evict_dflash_block_from_top32_device(
+    const float* __restrict__ d_dflash_probs_top32,
+    int max_b,
+    float t_draft_ms,
+    float t_base_ms,
+    float t_per_tok_ms) {
+    if (max_b < 2) return 0;
+    if (max_b < 4) return max_b;
+    const int eff_max_b = (max_b > 16) ? 16 : max_b;
+    if (d_dflash_probs_top32 == nullptr) return 4;
+
+    float top1[15];
+    for (int j = 0; j < eff_max_b - 1; ++j) {
+        const float* row = d_dflash_probs_top32 + static_cast<size_t>(j) * 32;
+        float mx = 0.0f;
+        for (int k = 0; k < 32; ++k) {
+            float v = row[k];
+            if (isfinite(v) && v > mx) mx = v;
+        }
+        top1[j] = (mx > 1.0f) ? 1.0f : mx;
+    }
+    return select_evict_dflash_block(top1, eff_max_b, t_draft_ms, t_base_ms, t_per_tok_ms);
+}
+#endif
+
+// V12 HybridDrafterController: wraps DualDrafterState + optional EVICT Prose mode
+// (`SPARK_V12_EVICT_DFLASH=1`) unlocking lean B in {4, 6, 8} DFlash2 on Prose
+// without requiring the v11 `n_acc >= 8 x 2` promotion lockout.
+struct HybridDrafterController {
+    DualDrafterState state{};
+    EvictBlockConfig evict_cfg{};
+    bool evict_prose_enabled = false; // SPARK_V12_EVICT_DFLASH=1
+    int  df_B_cfg            = 16;
+    bool fixed_block         = false;
+    bool hybrid_dflash       = true;
+    int  promo_mode          = 0;
+    int  promote_min_acc     = 8;
+    int  promote_streak      = 2;
+    int  probe_sum_limit     = 2;
+    int  evict_zero_streak   = 0;
+
+    static bool env_evict_prose_enabled() {
+        const char* e = std::getenv("SPARK_V12_EVICT_DFLASH");
+        return (e != nullptr) && (std::atoi(e) != 0);
+    }
+
+    void configure_from_env(int cfg_df_B = 16) {
+        df_B_cfg = cfg_df_B;
+        evict_cfg.max_b = cfg_df_B;
+        evict_prose_enabled = env_evict_prose_enabled();
+        evict_cfg.evict_prose_enabled = evict_prose_enabled;
+    }
+
+    void reset(bool start_dflash = false, int cfg_df_B = 16) {
+        df_B_cfg = cfg_df_B;
+        evict_cfg.max_b = cfg_df_B;
+        evict_cfg.evict_prose_enabled = evict_prose_enabled;
+        evict_zero_streak = 0;
+        if (evict_prose_enabled) {
+            // Unlock lean DFlash2 directly on Prose without waiting for n_acc >= 8 x 2 lockout!
+            state.reset(/*start_dflash=*/true, cfg_df_B);
+            state.dflash_cur_block = start_dflash
+                ? std::min(8, std::max(4, cfg_df_B))
+                : std::min(6, std::max(4, cfg_df_B));
+            state.dflash_probe_rounds = 0;
+            state.dflash_probe_acc = 0;
+        } else {
+            state.reset(start_dflash, cfg_df_B);
+        }
+    }
+
+    int select_block(const float* top1_probs, int max_rem, int kv_avail) const {
+        if (evict_prose_enabled && !fixed_block && top1_probs != nullptr) {
+            const int b_star = select_evict_dflash_block(
+                top1_probs, df_B_cfg,
+                evict_cfg.t_draft_ms, evict_cfg.t_base_ms, evict_cfg.t_per_tok_ms);
+            return quantize_dflash_block(b_star, df_B_cfg, max_rem, kv_avail, false, /*allow_lean_buckets=*/true);
+        }
+        return quantize_dflash_block(
+            state.dflash_cur_block, df_B_cfg, max_rem, kv_avail, fixed_block, evict_prose_enabled);
+    }
+
+    // Update controller after a DFlash2 verify round.
+    // Returns true iff DFlash2 should demote to EAGLE-3 DynMorph.
+    bool on_dflash_round(
+        int n_acc, int df_B,
+        float e_acc, float tail_surv, float e_acc_proj15,
+        const float* next_top1_probs = nullptr) {
+        if (!evict_prose_enabled) {
+            return dual_drafter_on_dflash_round(
+                state, n_acc, df_B, df_B_cfg,
+                e_acc, tail_surv, e_acc_proj15,
+                fixed_block, hybrid_dflash, probe_sum_limit);
+        }
+
+        const float fwd_e = (e_acc_proj15 > 0.0f) ? e_acc_proj15 : e_acc;
+        float obs_eff = static_cast<float>(n_acc);
+        if (n_acc >= df_B - 1 && fwd_e > obs_eff) {
+            obs_eff = std::min(fwd_e, static_cast<float>(df_B_cfg - 1));
+        }
+        state.dflash_ema_acc = 0.60f * state.dflash_ema_acc + 0.40f * obs_eff;
+        ++state.dflash_rounds_in_burst;
+        ++state.dflash_total_rounds;
+
+        if (!fixed_block && !state.dflash_json_burst) {
+            if (next_top1_probs != nullptr) {
+                state.dflash_cur_block = select_evict_dflash_block(
+                    next_top1_probs, df_B_cfg,
+                    evict_cfg.t_draft_ms, evict_cfg.t_base_ms, evict_cfg.t_per_tok_ms);
+            } else {
+                const float blend_e = (fwd_e > 0.0f)
+                    ? (0.55f * state.dflash_ema_acc + 0.45f * fwd_e)
+                    : state.dflash_ema_acc;
+                if (df_B_cfg >= 16 && (n_acc >= 10 || (n_acc >= 7 && tail_surv >= 0.30f) || blend_e >= 6.8f)) {
+                    state.dflash_cur_block = 16;
+                } else if (df_B_cfg >= 12 && (n_acc >= 7 || (n_acc >= 5 && tail_surv >= 0.25f) || blend_e >= 5.0f)) {
+                    state.dflash_cur_block = 12;
+                } else if (df_B_cfg >= 8 && (n_acc >= 5 || blend_e >= 3.4f)) {
+                    state.dflash_cur_block = 8;
+                } else if (df_B_cfg >= 6 && (n_acc >= 3 || blend_e >= 2.0f)) {
+                    state.dflash_cur_block = 6;
+                } else {
+                    state.dflash_cur_block = std::min(4, df_B_cfg);
+                }
+            }
+        } else if (state.dflash_json_burst) {
+            state.dflash_cur_block = df_B_cfg;
+        }
+
+        if (!hybrid_dflash) return false;
+
+        // In EVICT Prose mode, lean B in {4, 6, 8} stays active on Prose (n_acc = 1..3);
+        // only demote to EAGLE-3 on sustained total collapse (n_acc == 0 for 3 rounds).
+        if (n_acc == 0) {
+            ++evict_zero_streak;
+        } else {
+            evict_zero_streak = 0;
+        }
+        if (evict_zero_streak >= 3 && state.dflash_ema_acc < 1.0f) {
+            state.prefer_dflash = false;
+            state.dflash_json_burst = false;
+            state.dflash_cooldown = 4;
+            state.eagle_ema_acc = 2.0f;
+            state.eagle_high_streak = 0;
+            state.dflash_low_streak = 0;
+            state.dflash_marginal_streak = 0;
+            state.dflash_rounds_in_burst = 0;
+            state.dflash_probe_rounds = 0;
+            state.dflash_probe_acc = 0;
+            evict_zero_streak = 0;
+            return true;
+        }
+        return false;
+    }
+
+    // Update controller after an EAGLE-3 DynMorph verify round.
+    // Returns true iff EAGLE-3 should promote to DFlash2.
+    bool on_eagle_round(int n_acc, bool json_promote = false) {
+        if (!evict_prose_enabled) {
+            return dual_drafter_on_eagle_round(
+                state, n_acc, df_B_cfg, promo_mode,
+                json_promote, promote_min_acc, promote_streak);
+        }
+
+        state.eagle_ema_acc = 0.65f * state.eagle_ema_acc + 0.35f * static_cast<float>(n_acc);
+        if (json_promote) {
+            state.prefer_dflash = true;
+            state.dflash_cur_block = df_B_cfg;
+            state.dflash_ema_acc = 6.5f;
+            state.dflash_probe_rounds = 0;
+            state.dflash_probe_acc = 0;
+            state.dflash_json_burst = true;
+            state.dflash_cooldown = 0;
+            state.eagle_high_streak = 0;
+            evict_zero_streak = 0;
+            return true;
+        }
+        if (state.dflash_cooldown > 0) {
+            --state.dflash_cooldown;
+            return false;
+        }
+        // Unlock lean B in {4, 6, 8} DFlash2 immediately without n_acc >= 8 x 2 lockout!
+        if (n_acc >= 2 || state.eagle_ema_acc >= 1.5f) {
+            state.prefer_dflash = true;
+            if (n_acc >= 5) {
+                state.dflash_cur_block = std::min(8, df_B_cfg);
+            } else if (n_acc >= 3) {
+                state.dflash_cur_block = std::min(6, df_B_cfg);
+            } else {
+                state.dflash_cur_block = std::min(4, df_B_cfg);
+            }
+            state.dflash_ema_acc = std::max(2.0f, static_cast<float>(n_acc));
+            state.dflash_probe_rounds = 0;
+            state.dflash_probe_acc = 0;
+            state.dflash_json_burst = false;
+            state.eagle_high_streak = 0;
+            state.dflash_low_streak = 0;
+            state.dflash_marginal_streak = 0;
+            state.dflash_rounds_in_burst = 0;
+            evict_zero_streak = 0;
+            return true;
+        }
+        return false;
+    }
+
+    void sam_thresholds(bool v11_router, int env_match_override, int env_draft_override,
+                        int& out_min_match, int& out_min_draft) const {
+        dflash_sam_thresholds(
+            state.dflash_cur_block, v11_router,
+            env_match_override, env_draft_override,
+            out_min_match, out_min_draft);
+    }
+};
 
 }  // namespace chonk
