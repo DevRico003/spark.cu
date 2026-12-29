@@ -104,7 +104,7 @@ static void build_top512_probs(
 
     int order[512];
     for (int i = 0; i < 512; ++i) order[i] = i;
-    int k = (sp.top_k > 0 && sp.top_k < 512) ? sp.top_k : 256;
+    int k = (sp.top_k > 0) ? std::min<int>(512, sp.top_k) : 512;
     std::partial_sort(order, order + k, order + 512,
                       [&](int a, int b) { return vals[a] > vals[b]; });
 
@@ -1239,7 +1239,7 @@ public:
 
             if (cur_off == 0) {
                 ss.reset_fields();
-                ss.rng.seed(sampling.seed ? static_cast<uint64_t>(sampling.seed)
+                ss.rng.seed(sampling.seed >= 0 ? static_cast<uint64_t>(sampling.seed)
                                           : (static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
                                              (slot_id * 0x517cc1b727220a95ULL)));
 
@@ -1552,7 +1552,7 @@ public:
                     auto& ss = slots_[s];
                     ss.reset_fields();
                     ss.sam.attach_global(eng_.options().enable_global_sam ? &global_sam_ : nullptr);
-                    ss.rng.seed(sp.seed ? static_cast<uint64_t>(sp.seed)
+                    ss.rng.seed(sp.seed >= 0 ? static_cast<uint64_t>(sp.seed)
                                         : (static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^ (s * 0x517cc1b727220a95ULL)));
 
                     int32_t first_tok = argmax_out[c];
@@ -1626,8 +1626,10 @@ public:
             }
             auto& ss = slots_[slot_id];
             ss.reset_fields();
-            ss.rng.seed(sampling.seed ? static_cast<uint64_t>(sampling.seed)
-                                      : (static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^ (slot_id * 0x517cc1b727220a95ULL)));
+            ss.rng.seed(sampling.seed >= 0
+                            ? static_cast<uint64_t>(sampling.seed)
+                            : (static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
+                               (slot_id * 0x517cc1b727220a95ULL)));
 
             // `key_ids` is what the prefix cache compares: `eff_ids` with [IMG] tokens replaced by content ids.
             // Without images it stays empty and `eff_ids` itself is the key.

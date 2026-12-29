@@ -1,6 +1,7 @@
 #include "http_server.hpp"
 #include "cpu_affinity.hpp"
 #include "json_min.hpp"
+#include "stop_sequences.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -1376,6 +1377,20 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
             req.sampling.ignore_eos = v2->b_val;
         }
     }
+    auto parse_stop = [&](const char* key) {
+        const json::Value* sv = root.get(key);
+        if (!sv && sp_obj && sp_obj->is_object()) sv = sp_obj->get(key);
+        if (!sv) return;
+        if (sv->is_string()) {
+            if (!sv->s_val.empty()) req.sampling.stop.push_back(sv->s_val);
+        } else if (sv->is_array()) {
+            for (const auto& x : sv->a_val) {
+                if (x.is_string() && !x.s_val.empty()) req.sampling.stop.push_back(x.s_val);
+            }
+        }
+    };
+    parse_stop("stop");
+    parse_stop("stop_sequences");
 
     const bool want_echo = root.has("echo") && root.at("echo").as_bool(false);
     bool want_logprobs = false;
@@ -1540,6 +1555,16 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
             return running_.load(std::memory_order_relaxed);
         }, stats);
         if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
+        std::string generated_text;
+        std::string matched_stop;
+        bool seq_stopped = false;
+        if (stats.error.empty()) {
+            generated_text = tokenizer_.decode(generated_ids, /*skip_special_tokens=*/false);
+            if (!req.sampling.stop.empty()) {
+                seq_stopped = truncate_at_stop(generated_text, req.sampling.stop, matched_stop);
+                if (seq_stopped) stats.finish_reason = "stop";
+            }
+        }
         if (stats.error.empty() && stats.completion_tokens == 0 && stats.finish_reason == "stop") {
             // EOS generated on step 1 still counts as 1 completion token in OpenAI /v1/completions.
             stats.completion_tokens = 1;
@@ -1551,7 +1576,7 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
             return;
         }
 
-        std::string text = tokenizer_.decode(generated_ids, /*skip_special_tokens=*/false);
+        std::string text = std::move(generated_text);
         if (want_echo && !raw_prompt_text.empty()) text = raw_prompt_text + text;
 
         std::string resp;
@@ -1584,6 +1609,9 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
     std::string piece;
     std::string sse_buf;
     sse_buf.reserve(chunk_hdr.size() + 256);
+    StopSequenceMatcher stop_matcher(req.sampling.stop);
+    bool seq_stopped = false;
+    std::string matched_stop;
 
     auto emit_text = [&](std::string_view txt) {
         if (!client_ok || txt.empty()) return;
@@ -1601,11 +1629,36 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
         if (token_id == tokenizer_.special().eos && !req.sampling.ignore_eos) return false;
         piece.clear();
         utf8.push(tokenizer_.token_bytes(token_id, /*skip_special_tokens=*/false), piece);
-        if (!piece.empty()) emit_text(piece);
+        if (!piece.empty()) {
+            std::string out;
+            const bool hit = stop_matcher.feed(piece, out);
+            if (!out.empty()) emit_text(out);
+            if (hit) {
+                seq_stopped = true;
+                matched_stop = stop_matcher.matched();
+                return false;
+            }
+        }
         return client_ok;
     }, stats);
 
     if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
+    if(!seq_stopped && stats.error.empty()) {
+        piece.clear();
+        utf8.flush(piece);
+        if (!piece.empty()) {
+            std::string out;
+            const bool hit = stop_matcher.feed(piece, out);
+            if (!out.empty()) emit_text(out);
+            if (hit) { seq_stopped = true; matched_stop = stop_matcher.matched(); }
+        }
+        if (!seq_stopped) {
+            std::string tail;
+            stop_matcher.flush(tail);
+            if (!tail.empty()) emit_text(tail);
+        }
+    }
+    if (seq_stopped) stats.finish_reason = "stop";
     record_metrics(stats, req.request_id);
 
     if (!stats.error.empty()) {
@@ -1618,10 +1671,6 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
         }
         return;
     }
-
-    piece.clear();
-    utf8.flush(piece);
-    if (!piece.empty()) emit_text(piece);
 
     if (client_ok) {
         std::string finish_chunk =
@@ -1875,6 +1924,16 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
             return running_.load(std::memory_order_relaxed);
         }, stats);
         if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
+        ParsedAssistantOutput parsed;
+        std::string matched_stop;
+        bool seq_stopped = false;
+        if (stats.error.empty()) {
+            parsed = tokenizer_.parse_assistant_output(generated_ids);
+            if (!parsed.content.empty() && !req.sampling.stop.empty()) {
+                seq_stopped = truncate_at_stop(parsed.content, req.sampling.stop, matched_stop);
+                if (seq_stopped) stats.finish_reason = "stop";
+            }
+        }
         record_metrics(stats, req.request_id);
 
         if (!stats.error.empty()) {
@@ -1882,8 +1941,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
             return;
         }
 
-        ParsedAssistantOutput parsed = tokenizer_.parse_assistant_output(generated_ids);
-        std::string finish_reason = !parsed.tool_calls.empty() ? "tool_calls" : stats.finish_reason;
+        std::string finish_reason = seq_stopped ? "stop" : (!parsed.tool_calls.empty() ? "tool_calls" : stats.finish_reason);
 
         std::string resp;
         resp.reserve(512 + parsed.content.size() + parsed.reasoning.size());
@@ -1941,7 +1999,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     std::string sse_buf;
     sse_buf.reserve(chunk_prefix.size() + 256);
 
-    auto emit_event = [&](const StreamEvent& ev) {
+    auto emit_raw = [&](const StreamEvent& ev) {
         if (!client_ok) return;
         std::string delta_json = ToolCallStreamParser::format_openai_delta(ev);
         if (delta_json.empty()) return;
@@ -1952,15 +2010,45 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         sse_buf += ",\"finish_reason\":null}]}\n\n";
         client_ok = send_all(fd, sse_buf);
     };
+    auto emit_content = [&](std::string_view text) {
+        StreamEvent cev;
+        cev.kind = StreamEventKind::Content;
+        cev.text = text;
+        emit_raw(cev);
+    };
+    StopSequenceMatcher stop_matcher(req.sampling.stop);
+    bool seq_stopped = false;
+    std::string matched_stop;
+    auto emit_event = [&](const StreamEvent& ev) {
+        if (!client_ok || seq_stopped) return;
+        if (ev.kind == StreamEventKind::Content) {
+            std::string out;
+            const bool hit = stop_matcher.feed(ev.text, out);
+            if (!out.empty()) emit_content(out);
+            if (hit) { seq_stopped = true; matched_stop = stop_matcher.matched(); }
+            return;
+        }
+        std::string out;
+        stop_matcher.flush(out);
+        if (!out.empty()) emit_content(out);
+        emit_raw(ev);
+    };
 
     dispatch_generation(req, [&](int32_t token_id) -> bool {
         if (!client_ok || !running_.load(std::memory_order_relaxed)) return false;
         if (token_id == tokenizer_.special().eos && !req.sampling.ignore_eos) return false;
         parser.feed_token(token_id, emit_event);
-        return client_ok;
+        return client_ok && !seq_stopped;
     }, stats);
 
     if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
+    if (stats.error.empty()) {
+        parser.finish(emit_event);
+        std::string tail;
+        stop_matcher.flush(tail);
+        if (!tail.empty()) emit_content(tail);
+    }
+    if (seq_stopped) stats.finish_reason = "stop";
     record_metrics(stats, req.request_id);
 
     if (!stats.error.empty()) {
@@ -1974,10 +2062,8 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         return;
     }
 
-    parser.finish(emit_event);
-
     if (client_ok) {
-        std::string finish_reason = parser.has_tool_calls() ? "tool_calls" : stats.finish_reason;
+        std::string finish_reason = seq_stopped ? "stop" : (parser.has_tool_calls() ? "tool_calls" : stats.finish_reason);
         // 1. Final choice chunk with finish_reason
         std::string finish_chunk = chunk_prefix + "{},\"finish_reason\":" + json_quote(finish_reason) + "}]}";
         client_ok = send_sse_data(fd, finish_chunk);
@@ -2196,7 +2282,8 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
 
     GenerationStats stats;
     stats.prompt_tokens = prompt_toks;
-    auto map_stop_reason = [](const std::string& fr, bool has_tools) -> const char* {
+    auto map_stop_reason = [](const std::string& fr, bool has_tools, bool seq_stopped = false) -> const char* {
+        if (seq_stopped) return "stop_sequence";
         if (has_tools) return "tool_use";
         if (fr == "length") return "max_tokens";
         return "end_turn";
@@ -2210,6 +2297,16 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
             return running_.load(std::memory_order_relaxed);
         }, stats);
         if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
+        ParsedAssistantOutput parsed;
+        std::string matched_stop;
+        bool seq_stopped = false;
+        if (stats.error.empty()) {
+            parsed = tokenizer_.parse_assistant_output(generated_ids);
+            if (!parsed.content.empty() && !req.sampling.stop.empty()) {
+                seq_stopped = truncate_at_stop(parsed.content, req.sampling.stop, matched_stop);
+                if (seq_stopped) stats.finish_reason = "stop";
+            }
+        }
         record_metrics(stats, req.request_id);
 
         if (!stats.error.empty()) {
@@ -2217,8 +2314,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
             return;
         }
 
-        ParsedAssistantOutput parsed = tokenizer_.parse_assistant_output(generated_ids);
-        const char* stop_reason = map_stop_reason(stats.finish_reason, !parsed.tool_calls.empty());
+        const char* stop_reason = map_stop_reason(stats.finish_reason, !parsed.tool_calls.empty(), seq_stopped);
 
         std::string resp;
         resp.reserve(512 + parsed.content.size() + parsed.reasoning.size());
@@ -2247,7 +2343,8 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
                     ",\"input\":" + ensure_json_object(tc.arguments_json) + "}";
         }
         resp += "],\"stop_reason\":" + json_quote(stop_reason) +
-                ",\"stop_sequence\":null,\"usage\":{\"input_tokens\":" + std::to_string(stats.prompt_tokens) +
+                ",\"stop_sequence\":" + (seq_stopped ? json_quote(matched_stop) : std::string("null")) +
+                ",\"usage\":{\"input_tokens\":" + std::to_string(stats.prompt_tokens) +
                 ",\"cache_read_input_tokens\":" + std::to_string(std::max(0, stats.cached_prefix_tokens)) +
                 ",\"output_tokens\":" + std::to_string(stats.completion_tokens) + "}}";
         send_http_response(fd, 200, "OK", "application/json", resp);
@@ -2282,7 +2379,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
     std::string sse_buf;
     sse_buf.reserve(512);
 
-    auto emit_event = [&](const StreamEvent& ev) {
+    auto emit_raw = [&](const StreamEvent& ev) {
         if (!client_ok) return;
         switch (ev.kind) {
             case StreamEventKind::Reasoning:
@@ -2345,15 +2442,45 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
                 break;
         }
     };
+    auto emit_content = [&](std::string_view text) {
+        StreamEvent cev;
+        cev.kind = StreamEventKind::Content;
+        cev.text = text;
+        emit_raw(cev);
+    };
+    StopSequenceMatcher stop_matcher(req.sampling.stop);
+    bool seq_stopped = false;
+    std::string matched_stop;
+    auto emit_event = [&](const StreamEvent& ev) {
+        if (!client_ok || seq_stopped) return;
+        if (ev.kind == StreamEventKind::Content) {
+            std::string out;
+            const bool hit = stop_matcher.feed(ev.text, out);
+            if (!out.empty()) emit_content(out);
+            if (hit) { seq_stopped = true; matched_stop = stop_matcher.matched(); }
+            return;
+        }
+        std::string out;
+        stop_matcher.flush(out);
+        if (!out.empty()) emit_content(out);
+        emit_raw(ev);
+    };
 
     dispatch_generation(req, [&](int32_t token_id) -> bool {
         if (!client_ok || !running_.load(std::memory_order_relaxed)) return false;
         if (token_id == tokenizer_.special().eos && !req.sampling.ignore_eos) return false;
         parser.feed_token(token_id, emit_event);
-        return client_ok;
+        return client_ok && !seq_stopped;
     }, stats);
 
     if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
+    if (stats.error.empty()) {
+        parser.finish(emit_event);
+        std::string tail;
+        stop_matcher.flush(tail);
+        if (!tail.empty()) emit_content(tail);
+    }
+    if (seq_stopped) stats.finish_reason = "stop";
     record_metrics(stats, req.request_id);
 
     if (!stats.error.empty()) {
@@ -2366,14 +2493,14 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         return;
     }
 
-    parser.finish(emit_event);
     close_block();
 
     if (client_ok) {
-        const char* stop_reason = map_stop_reason(stats.finish_reason, parser.has_tool_calls());
+        const char* stop_reason = map_stop_reason(stats.finish_reason, parser.has_tool_calls(), seq_stopped);
         std::string md =
             "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":" + json_quote(stop_reason) +
-            ",\"stop_sequence\":null},\"usage\":{\"input_tokens\":" + std::to_string(stats.prompt_tokens) +
+            ",\"stop_sequence\":" + (seq_stopped ? json_quote(matched_stop) : std::string("null")) +
+            "},\"usage\":{\"input_tokens\":" + std::to_string(stats.prompt_tokens) +
             ",\"cache_read_input_tokens\":" + std::to_string(std::max(0, stats.cached_prefix_tokens)) +
             ",\"output_tokens\":" + std::to_string(stats.completion_tokens) + "}}";
         send_anthropic_sse(fd, "message_delta", md);

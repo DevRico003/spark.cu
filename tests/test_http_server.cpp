@@ -763,6 +763,77 @@ int main(int argc, char** argv) {
         srv8.stop();
         std::printf("[PASS] vllm namespace suppresses duplicate vllm:* aliases\n");
     }
+    // 18. OpenAI / Anthropic stop sequences (non-streaming + streaming, cross-token)
+    {
+        HttpServer srv_stop(cfg, tok, mock_gen);
+        int stop_port = srv_stop.start(&err);
+        CHECK(stop_port > 0);
+        auto post = [&](const std::string& path, const std::string& body) {
+            std::string req = "POST " + path + " HTTP/1.1\r\nHost: localhost\r\n"
+                              "Content-Type: application/json\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\n\r\n" + body;
+            return raw_http_call(stop_port, req);
+        };
+
+        // chat non-streaming
+        auto r = post("/v1/chat/completions",
+            "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"stop\":[\"spark\"],"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}");
+        CHECK(r.find("200 OK") != std::string::npos);
+        auto j = json::parse(http_body(r));
+        const auto& c0 = j.at("choices").as_array()[0];
+        CHECK(c0.at("message").at("content").as_string() == "Hello from ");
+        CHECK(c0.at("finish_reason").as_string() == "stop");
+
+        // chat streaming: stop string arrives across token boundary; no text past stop.
+        r = post("/v1/chat/completions",
+            "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"stream\":true,"
+            "\"stop\":[\"spark\"],\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}");
+        CHECK(r.find("text/event-stream") != std::string::npos);
+        CHECK(r.find("spark.cu!") == std::string::npos);
+        CHECK(r.find("\"finish_reason\":\"stop\"") != std::string::npos);
+        CHECK(r.find("data: [DONE]\n\n") != std::string::npos);
+
+        // completions non-streaming
+        r = post("/v1/completions",
+            "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"prompt\":\"Hi\","
+            "\"max_tokens\":32,\"stop\":[\"spark\"]}");
+        CHECK(r.find("200 OK") != std::string::npos);
+        j = json::parse(http_body(r));
+        CHECK(j.at("choices").as_array()[0].at("finish_reason").as_string() == "stop");
+        CHECK(j.at("choices").as_array()[0].at("text").as_string().find("spark.cu!") == std::string::npos);
+
+        // Anthropic non-streaming
+        r = post("/v1/messages",
+            "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"max_tokens\":32,"
+            "\"stop_sequences\":[\"spark\"],"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}");
+        CHECK(r.find("200 OK") != std::string::npos);
+        j = json::parse(http_body(r));
+        CHECK(j.at("stop_reason").as_string() == "stop_sequence");
+        CHECK(j.at("stop_sequence").as_string() == "spark");
+        bool found_text = false;
+        for (const auto& blk : j.at("content").as_array()) {
+            if (blk.at("type").as_string() == "text") {
+                found_text = true;
+                CHECK(blk.at("text").as_string() == "Hello from ");
+            }
+        }
+        CHECK(found_text);
+
+        // Anthropic streaming
+        r = post("/v1/messages",
+            "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"max_tokens\":32,\"stream\":true,"
+            "\"stop_sequences\":[\"spark\"],"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}");
+        CHECK(r.find("text/event-stream") != std::string::npos);
+        CHECK(r.find("spark.cu!") == std::string::npos);
+        CHECK(r.find("\"stop_reason\":\"stop_sequence\"") != std::string::npos);
+        CHECK(r.find("\"stop_sequence\":\"spark\"") != std::string::npos);
+        srv_stop.stop();
+        std::printf("[PASS] stop sequences (chat/completions/Anthropic, streaming + non-streaming)\n");
+    }
+
     std::printf("ALL HTTP/SSE SERVER TESTS PASSED!\n");
     return 0;
 }
