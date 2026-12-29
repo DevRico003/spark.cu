@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <unordered_map>
 
@@ -1218,6 +1219,26 @@ public:
             cudaMemsetAsync(scratch_x, 0x38, fill_x, stream);
         }
 
+        // V12 Cold-W Ring (>= 48 MiB, up to 96 MiB): rotates W across >= 2-3 distinct offsets
+        // exceeding GB10's 24 MiB L2 so DRAM streaming matches real multi-layer prefill! Freed right after prewarm.
+        static constexpr size_t kColdRingTries[] = {
+            96ULL * 1024ULL * 1024ULL,
+            64ULL * 1024ULL * 1024ULL,
+            48ULL * 1024ULL * 1024ULL,
+        };
+        uint8_t* tmp_w_ring   = nullptr;
+        size_t   w_ring_bytes = 0;
+        for (size_t try_b : kColdRingTries) {
+            if (cudaMalloc(&tmp_w_ring, try_b) == cudaSuccess) {
+                w_ring_bytes = try_b;
+                cudaMemsetAsync(tmp_w_ring, 0x38, w_ring_bytes, stream); // E4M3 +1.0
+                break;
+            }
+        }
+        cold_w_ring_        = tmp_w_ring;
+        cold_w_ring_bytes_  = w_ring_bytes;
+        cold_w_ring_cursor_ = 0;
+
         for (int mb : kMBuckets) {
             if (mb > eff_max_m) continue;
             for (const auto& nk : kNK) {
@@ -1231,7 +1252,8 @@ public:
                 (void)get_or_create_plan(
                     mb, nk.N, nk.K, nk.N,
                     d_w_sf_swiz_, d_x_sf_swiz_,
-                    w_ptr, x_ptr, y_ptr, stream);
+                    w_ptr, x_ptr, y_ptr, stream,
+                    /*out_f32=*/false, /*force_tune=*/true);
             }
         }
         // V11 Zero-Cold-Start: Prewarm exact DSA sparse-tail shapes (`T_sparse = T - 2048` when kv_pos == 0)
@@ -1256,7 +1278,8 @@ public:
             (void)get_or_create_plan(
                 s.M, s.N, s.K, s.N,
                 d_w_sf_swiz_, d_x_sf_swiz_,
-                w_ptr, x_ptr, y_ptr, stream);
+                w_ptr, x_ptr, y_ptr, stream,
+                /*out_f32=*/false, /*force_tune=*/true);
         }
         // Prewarm M=64 for ALL tiled-tail BF16-out shapes reachable at sub_M <= 64 (non-power-of-2 / chat-template prompts!):
         static constexpr struct { int N, K; } kTail64NK[] = {
@@ -1284,7 +1307,8 @@ public:
                 (void)get_or_create_plan(
                     64, nk.N, nk.K, nk.N,
                     d_w_sf_swiz_, d_x_sf_swiz_,
-                    w_ptr, x_ptr, y_ptr, stream);
+                    w_ptr, x_ptr, y_ptr, stream,
+                    /*out_f32=*/false, /*force_tune=*/true);
             }
         }
         // V10.7/V11: Also prewarm FP32-output MoE router plans (N=512, K=3072, kRouterTile=8192/4096/2048 + tails)
@@ -1300,14 +1324,19 @@ public:
             (void)get_or_create_plan(
                 rmb, 512, 3072, 512,
                 d_w_sf_swiz_, d_x_sf_swiz_,
-                w_ptr, x_ptr, y_ptr, stream, /*out_f32=*/true);
+                w_ptr, x_ptr, y_ptr, stream,
+                /*out_f32=*/true, /*force_tune=*/true);
         }
 
-        if (tmp_x || tmp_y || tmp_w) {
+        cold_w_ring_        = nullptr;
+        cold_w_ring_bytes_  = 0;
+        cold_w_ring_cursor_ = 0;
+        if (tmp_x || tmp_y || tmp_w || tmp_w_ring) {
             cudaStreamSynchronize(stream);
-            if (tmp_x) cudaFree(tmp_x);
-            if (tmp_y) cudaFree(tmp_y);
-            if (tmp_w) cudaFree(tmp_w);
+            if (tmp_x)      cudaFree(tmp_x);
+            if (tmp_y)      cudaFree(tmp_y);
+            if (tmp_w)      cudaFree(tmp_w);
+            if (tmp_w_ring) cudaFree(tmp_w_ring);
         }
     }
 
@@ -1890,25 +1919,66 @@ private:
         return false;
     }
 
+    static bool mxfp8_algo_log_enabled() {
+        static const bool en = []() {
+            const char* e = std::getenv("SPARK_MXFP8_ALGO_LOG");
+            return (e != nullptr) && (std::atoi(e) != 0);
+        }();
+        return en;
+    }
+
+    static void log_winning_algo(
+        int M, int N, int K, int ldc, bool out_f32,
+        const cublasLtMatmulAlgo_t& algo,
+        int best_idx, int returned,
+        float ratio_vs_h0, float best_ms) {
+        int32_t  algo_id    = -1;
+        uint32_t tile_id    = 0;
+        uint32_t stages_id  = 0;
+        int32_t  splitk     = 0;
+        uint32_t cta_swiz   = 0;
+        uint16_t cluster_id = 0;
+        size_t   sz         = 0;
+        (void)cublasLtMatmulAlgoConfigGetAttribute(&algo, CUBLASLT_ALGO_CONFIG_ID,               &algo_id,    sizeof(algo_id),    &sz);
+        (void)cublasLtMatmulAlgoConfigGetAttribute(&algo, CUBLASLT_ALGO_CONFIG_TILE_ID,          &tile_id,    sizeof(tile_id),    &sz);
+        (void)cublasLtMatmulAlgoConfigGetAttribute(&algo, CUBLASLT_ALGO_CONFIG_STAGES_ID,        &stages_id,  sizeof(stages_id),  &sz);
+        (void)cublasLtMatmulAlgoConfigGetAttribute(&algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,       &splitk,     sizeof(splitk),     &sz);
+        (void)cublasLtMatmulAlgoConfigGetAttribute(&algo, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING,    &cta_swiz,   sizeof(cta_swiz),   &sz);
+        (void)cublasLtMatmulAlgoConfigGetAttribute(&algo, CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID, &cluster_id, sizeof(cluster_id), &sz);
+        const double flops  = 2.0 * static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
+        const double tflops = (best_ms > 0.0f) ? (flops / (static_cast<double>(best_ms) * 1e9)) : 0.0;
+        std::fprintf(
+            stderr,
+            "[MXFP8_ALGO] M=%d N=%d K=%d ldc=%d f32=%d | heur=%d/%d ID=%d TILE=%u STAGES=%u SPLITK=%d SWIZ=%u CLUSTER=%u | ratio_vs_h0=%.4f ms=%.4f TFLOPS=%.1f\n",
+            M, N, K, ldc, out_f32 ? 1 : 0, best_idx, returned,
+            static_cast<int>(algo_id), static_cast<unsigned>(tile_id), static_cast<unsigned>(stages_id),
+            static_cast<int>(splitk), static_cast<unsigned>(cta_swiz), static_cast<unsigned>(cluster_id),
+            static_cast<double>(ratio_vs_h0), static_cast<double>(best_ms), tflops);
+    }
+
     CachedPlan* get_or_create_plan(
         int M, int N, int K, int ldc,
         const void* init_sa, const void* init_sb,
         const uint8_t* W_fp8, const uint8_t* X_e4m3, void* Y_out,
         cudaStream_t stream,
-        bool out_f32 = false) {
+        bool out_f32 = false,
+        bool force_tune = false) {
 
         const ShapeKey key{M, N, K, ldc, out_f32};
         const ShapeKey bkey{m_bucket(M), N, K, ldc, out_f32};
         auto it = plan_cache_.find(key);
         if (it != plan_cache_.end()) {
-            if (it->second.valid && !it->second.tuned && autotune_enabled_) {
-                if (!try_adopt_bucket_algo(it->second, bkey)) {
+            if (it->second.valid &&
+                (!it->second.tuned || (force_tune && it->second.from_bucket_cache)) &&
+                autotune_enabled_) {
+                if (force_tune || !try_adopt_bucket_algo(it->second, bkey)) {
                     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
                     if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
                         cap_st == cudaStreamCaptureStatusNone) {
-                        autotune_plan(it->second, init_sa, init_sb, W_fp8, X_e4m3, Y_out, stream);
+                        autotune_plan(it->second, M, N, K, ldc, out_f32, init_sa, init_sb, W_fp8, X_e4m3, Y_out, stream);
                         if (it->second.valid && it->second.tuned) {
-                            algo_cache_.emplace(bkey, CachedBucketAlgo{it->second.algo, workspace_bytes_, true});
+                            it->second.from_bucket_cache = false;
+                            algo_cache_[bkey] = CachedBucketAlgo{it->second.algo, workspace_bytes_, true};
                         }
                     }
                 }
@@ -1954,26 +2024,28 @@ private:
         if (st == CUBLAS_STATUS_SUCCESS)
             st = cublasLtMatrixLayoutCreate(&plan.c_desc, out_f32 ? CUDA_R_32F : CUDA_R_16BF, N, M, ldc);
 
-        if (st == CUBLAS_STATUS_SUCCESS && !try_adopt_bucket_algo(plan, bkey)) {
+        if (st == CUBLAS_STATUS_SUCCESS && (force_tune || !try_adopt_bucket_algo(plan, bkey))) {
             cublasLtMatmulPreference_t pref = nullptr;
             if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
                 cublasLtMatmulPreferenceSetAttribute(
                     pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                     &workspace_bytes_, sizeof(workspace_bytes_));
 
-                cublasLtMatmulHeuristicResult_t heurs[16]{};
+                cublasLtMatmulHeuristicResult_t heurs[64]{};
                 int returned = 0;
                 cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
                     handle_, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
-                    pref, 16, heurs, &returned);
+                    pref, 64, heurs, &returned);
                 cublasLtMatmulPreferenceDestroy(pref);
 
                 if (hs == CUBLAS_STATUS_SUCCESS && returned > 0) {
+                    int first_valid = -1;
                     for (int i = 0; i < returned; ++i) {
                         if (heurs[i].state == CUBLAS_STATUS_SUCCESS &&
                             heurs[i].workspaceSize <= workspace_bytes_) {
-                            plan.algo  = heurs[i].algo;
-                            plan.valid = true;
+                            plan.algo   = heurs[i].algo;
+                            plan.valid  = true;
+                            first_valid = i;
                             break;
                         }
                     }
@@ -1983,12 +2055,15 @@ private:
                         cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
                         cap_st == cudaStreamCaptureStatusNone) {
                         select_fastest_heuristic(
-                            plan, heurs, returned, W_fp8, X_e4m3, Y_out, stream);
+                            plan, M, N, K, ldc, out_f32, heurs, returned, W_fp8, X_e4m3, Y_out, stream);
                     } else if (plan.valid && (!autotune_enabled_ || returned <= 1)) {
                         plan.tuned = true;
+                        if (mxfp8_algo_log_enabled() && first_valid >= 0) {
+                            log_winning_algo(M, N, K, ldc, out_f32, plan.algo, first_valid, returned, 1.0f, 0.0f);
+                        }
                     }
                     if (plan.valid && plan.tuned) {
-                        algo_cache_.emplace(bkey, CachedBucketAlgo{plan.algo, workspace_bytes_, true});
+                        algo_cache_[bkey] = CachedBucketAlgo{plan.algo, workspace_bytes_, true};
                     }
                 }
             }
@@ -2000,6 +2075,7 @@ private:
 
     void autotune_plan(
         CachedPlan& plan,
+        int M, int N, int K, int ldc, bool out_f32,
         const void* sa, const void* sb,
         const uint8_t* W_fp8, const uint8_t* X_e4m3, void* Y_out,
         cudaStream_t stream) {
@@ -2019,36 +2095,29 @@ private:
         cublasLtMatmulPreferenceSetAttribute(
             pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
             &workspace_bytes_, sizeof(workspace_bytes_));
-        cublasLtMatmulHeuristicResult_t heurs[16]{};
+        cublasLtMatmulHeuristicResult_t heurs[64]{};
         int returned = 0;
         cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
             handle_, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
-            pref, 16, heurs, &returned);
+            pref, 64, heurs, &returned);
         cublasLtMatmulPreferenceDestroy(pref);
         if (hs == CUBLAS_STATUS_SUCCESS && returned > 1) {
-            select_fastest_heuristic(plan, heurs, returned, W_fp8, X_e4m3, Y_out, stream);
+            select_fastest_heuristic(plan, M, N, K, ldc, out_f32, heurs, returned, W_fp8, X_e4m3, Y_out, stream);
         } else {
             plan.tuned = true;
         }
     }
 
     // Ramp GB10 out of P8 (208 MHz idle clock right after model load) to full settled boost clock
-    // BEFORE timing ANY heuristic candidate so heurs[0] is never penalized mid-ramp!
+    // (~2171+ MHz) BEFORE timing ANY heuristic candidate so heurs[0] is never penalized mid-ramp!
     void warm_gpu_clocks_to_boost(
         CachedPlan& plan,
         const cublasLtMatmulAlgo_t& algo,
         const uint8_t* W_fp8, const uint8_t* X_e4m3, void* Y_out,
         cudaEvent_t* ev,
         cudaStream_t stream) {
-        for (int w = 0; w < 16; ++w) {
-            if (cublasLtMatmul(
-                    handle_, plan.op_desc, &alpha_,
-                    W_fp8, plan.a_desc, X_e4m3, plan.b_desc, &beta_,
-                    Y_out, plan.c_desc, Y_out, plan.c_desc,
-                    &algo, d_workspace_, workspace_bytes_, stream) != CUBLAS_STATUS_SUCCESS) {
-                break;
-            }
-        }
+        // Require >= 120 ms continuous burn-in + 2 consecutive flat rounds (within 1.5%)
+        // so GB10 never exits early on an intermediate P2 clock plateau!
         auto measure_burst4 = [&]() -> float {
             cudaEventRecord(ev[0], stream);
             for (int r = 0; r < 4; ++r) {
@@ -2066,11 +2135,19 @@ private:
             cudaEventElapsedTime(&ms, ev[0], ev[1]);
             return ms;
         };
-        float prev_ms = measure_burst4();
-        for (int round = 0; round < 8 && prev_ms > 0.0f; ++round) {
+        float accum_ms = 0.0f;
+        float prev_ms  = measure_burst4();
+        if (prev_ms > 0.0f) accum_ms += prev_ms;
+        int flat_streak = 0;
+        for (int round = 0; round < 32 && prev_ms > 0.0f; ++round) {
             float curr_ms = measure_burst4();
             if (curr_ms <= 0.0f) break;
-            if (fabsf(curr_ms - prev_ms) <= 0.02f * curr_ms) break;
+            accum_ms += curr_ms;
+            if (accum_ms >= 120.0f && fabsf(curr_ms - prev_ms) <= 0.015f * curr_ms) {
+                if (++flat_streak >= 2) break;
+            } else {
+                flat_streak = 0;
+            }
             prev_ms = curr_ms;
         }
         clocks_warmed_ = true;
@@ -2078,6 +2155,7 @@ private:
 
     void select_fastest_heuristic(
         CachedPlan& plan,
+        int M, int N, int K, int ldc, bool out_f32,
         const cublasLtMatmulHeuristicResult_t* heurs,
         int returned,
         const uint8_t* W_fp8, const uint8_t* X_e4m3, void* Y_out,
@@ -2098,45 +2176,60 @@ private:
             ev = local_ev;
         }
 
-        const int limit = (returned < 16) ? returned : 16;
+        const int limit = (returned < 64) ? returned : 64;
+        int ref_idx = -1;
+        for (int i = 0; i < limit; ++i) {
+            if (heurs[i].state == CUBLAS_STATUS_SUCCESS &&
+                heurs[i].workspaceSize <= workspace_bytes_) {
+                ref_idx = i;
+                break;
+            }
+        }
+        if (ref_idx < 0) {
+            if (use_local) {
+                for (int e = 0; e < 4; ++e) cudaEventDestroy(local_ev[e]);
+            }
+            plan.tuned = true;
+            return;
+        }
+
+        const size_t w_bytes      = static_cast<size_t>(N) * static_cast<size_t>(K);
+        const size_t slot_stride  = (w_bytes + 255ULL) & ~255ULL;
+        const size_t n_ring_slots =
+            (slot_stride > 0 && cold_w_ring_ != nullptr && cold_w_ring_bytes_ >= 2ULL * slot_stride)
+                ? (cold_w_ring_bytes_ / slot_stride)
+                : 0ULL;
+        auto next_w_cold = [&]() -> const uint8_t* {
+            if (n_ring_slots < 2ULL) return W_fp8;
+            const size_t slot = (cold_w_ring_cursor_++) % n_ring_slots;
+            return cold_w_ring_ + slot * slot_stride;
+        };
 
         if (!clocks_warmed_) {
-            for (int i = 0; i < limit; ++i) {
-                if (heurs[i].state == CUBLAS_STATUS_SUCCESS &&
-                    heurs[i].workspaceSize <= workspace_bytes_) {
-                    warm_gpu_clocks_to_boost(plan, heurs[i].algo, W_fp8, X_e4m3, Y_out, ev, stream);
-                    break;
-                }
-            }
+            warm_gpu_clocks_to_boost(plan, heurs[ref_idx].algo, W_fp8, X_e4m3, Y_out, ev, stream);
         } else {
             // Short 4-launch boost keep-alive before screening candidate 0 so clocks never sag between shapes
-            for (int i = 0; i < limit; ++i) {
-                if (heurs[i].state == CUBLAS_STATUS_SUCCESS &&
-                    heurs[i].workspaceSize <= workspace_bytes_) {
-                    for (int w = 0; w < 4; ++w) {
-                        if (cublasLtMatmul(
-                                handle_, plan.op_desc, &alpha_,
-                                W_fp8, plan.a_desc, X_e4m3, plan.b_desc, &beta_,
-                                Y_out, plan.c_desc, Y_out, plan.c_desc,
-                                &heurs[i].algo, d_workspace_, workspace_bytes_, stream) != CUBLAS_STATUS_SUCCESS) {
-                            break;
-                        }
-                    }
+            for (int w = 0; w < 4; ++w) {
+                if (cublasLtMatmul(
+                        handle_, plan.op_desc, &alpha_,
+                        next_w_cold(), plan.a_desc, X_e4m3, plan.b_desc, &beta_,
+                        Y_out, plan.c_desc, Y_out, plan.c_desc,
+                        &heurs[ref_idx].algo, d_workspace_, workspace_bytes_, stream) != CUBLAS_STATUS_SUCCESS) {
                     break;
                 }
             }
         }
 
-        struct CandScore { float ms; int idx; };
-        CandScore cands[16];
+        struct CandScore { float ratio; float cand_ms; int idx; };
+        CandScore cands[64];
         int n_cands = 0;
 
-        auto time_algo_burst = [&](const cublasLtMatmulAlgo_t& algo, int n_warm, int n_rep) -> float {
+        auto time_algo_burst_cold = [&](const cublasLtMatmulAlgo_t& algo, int n_warm, int n_rep) -> float {
             cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
             for (int w = 0; w < n_warm; ++w) {
                 st = cublasLtMatmul(
                     handle_, plan.op_desc, &alpha_,
-                    W_fp8, plan.a_desc, X_e4m3, plan.b_desc, &beta_,
+                    next_w_cold(), plan.a_desc, X_e4m3, plan.b_desc, &beta_,
                     Y_out, plan.c_desc, Y_out, plan.c_desc,
                     &algo, d_workspace_, workspace_bytes_, stream);
                 if (st != CUBLAS_STATUS_SUCCESS) return -1.0f;
@@ -2145,7 +2238,7 @@ private:
             for (int r = 0; r < n_rep; ++r) {
                 st = cublasLtMatmul(
                     handle_, plan.op_desc, &alpha_,
-                    W_fp8, plan.a_desc, X_e4m3, plan.b_desc, &beta_,
+                    next_w_cold(), plan.a_desc, X_e4m3, plan.b_desc, &beta_,
                     Y_out, plan.c_desc, Y_out, plan.c_desc,
                     &algo, d_workspace_, workspace_bytes_, stream);
                 if (st != CUBLAS_STATUS_SUCCESS) return -1.0f;
@@ -2157,77 +2250,111 @@ private:
             return (total_ms > 0.0f) ? (total_ms / static_cast<float>(n_rep)) : -1.0f;
         };
 
+        // V12 Phase 1: Clock-Invariant Back-to-Back Screening (t_cand / t_ref in same ~5 ms window!)
         for (int i = 0; i < limit; ++i) {
             if (heurs[i].state != CUBLAS_STATUS_SUCCESS) continue;
             if (heurs[i].workspaceSize > workspace_bytes_) continue;
 
-            cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
-            for (int w = 0; w < 2; ++w) {
-                st = cublasLtMatmul(
-                    handle_, plan.op_desc, &alpha_,
-                    W_fp8, plan.a_desc, X_e4m3, plan.b_desc, &beta_,
-                    Y_out, plan.c_desc, Y_out, plan.c_desc,
-                    &heurs[i].algo, d_workspace_, workspace_bytes_, stream);
-                if (st != CUBLAS_STATUS_SUCCESS) break;
+            if (i == ref_idx) {
+                const float t_ref = time_algo_burst_cold(heurs[ref_idx].algo, 1, 3);
+                if (t_ref > 0.0f) {
+                    cands[n_cands++] = CandScore{1.0f, t_ref, i};
+                }
+                continue;
             }
+
+            cublasStatus_t st = cublasLtMatmul(
+                handle_, plan.op_desc, &alpha_,
+                next_w_cold(), plan.a_desc, X_e4m3, plan.b_desc, &beta_,
+                Y_out, plan.c_desc, Y_out, plan.c_desc,
+                &heurs[i].algo, d_workspace_, workspace_bytes_, stream);
             if (st != CUBLAS_STATUS_SUCCESS) continue;
 
             cudaEventRecord(ev[0], stream);
             for (int r = 0; r < 3; ++r) {
                 st = cublasLtMatmul(
                     handle_, plan.op_desc, &alpha_,
-                    W_fp8, plan.a_desc, X_e4m3, plan.b_desc, &beta_,
+                    next_w_cold(), plan.a_desc, X_e4m3, plan.b_desc, &beta_,
                     Y_out, plan.c_desc, Y_out, plan.c_desc,
                     &heurs[i].algo, d_workspace_, workspace_bytes_, stream);
                 if (st != CUBLAS_STATUS_SUCCESS) break;
-                cudaEventRecord(ev[r + 1], stream);
             }
             if (st != CUBLAS_STATUS_SUCCESS) continue;
+            cudaEventRecord(ev[1], stream);
+
+            st = cublasLtMatmul(
+                handle_, plan.op_desc, &alpha_,
+                next_w_cold(), plan.a_desc, X_e4m3, plan.b_desc, &beta_,
+                Y_out, plan.c_desc, Y_out, plan.c_desc,
+                &heurs[ref_idx].algo, d_workspace_, workspace_bytes_, stream);
+            if (st != CUBLAS_STATUS_SUCCESS) continue;
+
+            cudaEventRecord(ev[2], stream);
+            for (int r = 0; r < 3; ++r) {
+                st = cublasLtMatmul(
+                    handle_, plan.op_desc, &alpha_,
+                    next_w_cold(), plan.a_desc, X_e4m3, plan.b_desc, &beta_,
+                    Y_out, plan.c_desc, Y_out, plan.c_desc,
+                    &heurs[ref_idx].algo, d_workspace_, workspace_bytes_, stream);
+                if (st != CUBLAS_STATUS_SUCCESS) break;
+            }
+            if (st != CUBLAS_STATUS_SUCCESS) continue;
+            cudaEventRecord(ev[3], stream);
             if (cudaEventSynchronize(ev[3]) != cudaSuccess) continue;
 
-            float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f;
-            cudaEventElapsedTime(&t0, ev[0], ev[1]);
-            cudaEventElapsedTime(&t1, ev[1], ev[2]);
-            cudaEventElapsedTime(&t2, ev[2], ev[3]);
-            const float med_ms = (t0 <= t1)
-                ? ((t1 <= t2) ? t1 : ((t0 <= t2) ? t2 : t0))
-                : ((t0 <= t2) ? t0 : ((t1 <= t2) ? t2 : t1));
-
-            if (med_ms > 0.0f) {
-                cands[n_cands++] = CandScore{med_ms, i};
+            float cand_tot = 0.0f, ref_tot = 0.0f;
+            cudaEventElapsedTime(&cand_tot, ev[0], ev[1]);
+            cudaEventElapsedTime(&ref_tot,  ev[2], ev[3]);
+            if (cand_tot > 0.0f && ref_tot > 0.0f) {
+                cands[n_cands++] = CandScore{cand_tot / ref_tot, cand_tot * (1.0f / 3.0f), i};
             }
         }
 
-        // V10.6 Deterministic 2-Pass Top-3 Verification: immune to dynamic boost-clock dips!
-        int best_idx = -1;
+        // V12 Phase 2: Deterministic 2-Pass Alternating Top-8 Cold-W Verification (i=0..7 then 7..0)
+        int   best_idx   = -1;
+        float best_ms    = 0.0f;
+        float best_ratio = 1.0f;
         if (n_cands == 1) {
-            best_idx = cands[0].idx;
+            best_idx   = cands[0].idx;
+            best_ms    = cands[0].cand_ms;
+            best_ratio = cands[0].ratio;
         } else if (n_cands > 1) {
             for (int a = 0; a < n_cands; ++a) {
                 for (int b = a + 1; b < n_cands; ++b) {
-                    if (cands[b].ms < cands[a].ms) {
+                    if (cands[b].ratio < cands[a].ratio ||
+                        (cands[b].ratio == cands[a].ratio && cands[b].idx < cands[a].idx)) {
                         CandScore tmp = cands[a];
                         cands[a] = cands[b];
                         cands[b] = tmp;
                     }
                 }
             }
-            const int top_k = (n_cands < 3) ? n_cands : 3;
-            float sum_ms[3] = {0.0f, 0.0f, 0.0f};
+            const int top_k = (n_cands < 8) ? n_cands : 8;
+            float sum_ms[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
             for (int pass = 0; pass < 2; ++pass) {
                 for (int k = 0; k < top_k; ++k) {
                     const int slot_k = (pass == 0) ? k : (top_k - 1 - k);
-                    const float m = time_algo_burst(heurs[cands[slot_k].idx].algo, 1, 5);
+                    const float m = time_algo_burst_cold(heurs[cands[slot_k].idx].algo, 1, 5);
                     sum_ms[slot_k] += (m > 0.0f) ? m : 1e6f;
                 }
             }
-            float best_sum = 1e30f;
+            int   best_slot = -1;
+            int   ref_slot  = -1;
+            float best_sum  = 1e30f;
             for (int k = 0; k < top_k; ++k) {
-                if (best_idx < 0 || sum_ms[k] < best_sum * 0.995f ||
-                    (sum_ms[k] <= best_sum * 1.005f && cands[k].idx < best_idx)) {
-                    best_sum = sum_ms[k];
-                    best_idx = cands[k].idx;
+                if (cands[k].idx == ref_idx) ref_slot = k;
+                if (best_slot < 0 || sum_ms[k] < best_sum * 0.995f ||
+                    (sum_ms[k] <= best_sum * 1.005f && cands[k].idx < cands[best_slot].idx)) {
+                    best_sum  = sum_ms[k];
+                    best_slot = k;
                 }
+            }
+            if (best_slot >= 0 && best_sum < 1e5f) {
+                best_idx   = cands[best_slot].idx;
+                best_ms    = best_sum * 0.5f;
+                best_ratio = (ref_slot >= 0 && sum_ms[ref_slot] > 0.0f && sum_ms[ref_slot] < 1e5f)
+                                 ? (best_sum / sum_ms[ref_slot])
+                                 : cands[best_slot].ratio;
             }
         }
         if (use_local) {
@@ -2236,6 +2363,9 @@ private:
 
         if (best_idx >= 0) {
             plan.algo = heurs[best_idx].algo;
+            if (mxfp8_algo_log_enabled()) {
+                log_winning_algo(M, N, K, ldc, out_f32, plan.algo, best_idx, returned, best_ratio, best_ms);
+            }
         }
         plan.tuned = true;
     }
@@ -2249,6 +2379,9 @@ private:
     size_t           x_sf_cap_            = 0;
     uint8_t*         d_x_e4m3_fallback_   = nullptr;
     size_t           x_e4m3_fallback_cap_ = 0;
+    const uint8_t*   cold_w_ring_         = nullptr;
+    size_t           cold_w_ring_bytes_   = 0;
+    size_t           cold_w_ring_cursor_  = 0;
     float            alpha_               = 1.0f;
     float            beta_                = 0.0f;
     int              max_M_               = 0;

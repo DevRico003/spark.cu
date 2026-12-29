@@ -4140,6 +4140,7 @@ struct SmW1WsFastV107<false, APPLY_RW> {
     alignas(16)  uint32_t s_toks[256];              //  1,024 B
     alignas(16)  float    s_rw[APPLY_RW ? 256 : 1]; //  1,024 B or 4 B
     uint32_t              s_nz_mask;                //      4 B
+    uint32_t              s_work_id;                //      4 B (fits in existing 4B padding before mb[3]!)
     uint64_t              mb[3];                    //     24 B
 
     __device__ __forceinline__ uint4&    w(uint32_t st, uint32_t r, uint32_t c)    { return s_w[st][r][c]; }
@@ -4174,6 +4175,7 @@ struct SmW1WsFastV107<true, APPLY_RW> {
     alignas(16) uint32_t s_toks[256];                 //  1,024 B
     alignas(16) float    s_rw[APPLY_RW ? 256 : 1];    //  1,024 B or 4 B
     uint32_t             s_nz_mask;
+    uint32_t             s_work_id;
     uint64_t             mb[3];
 
     __device__ __forceinline__ uint4&    w(uint32_t st, uint32_t r, uint32_t c)    { return u.p.s_w[st][r][c]; }
@@ -4212,17 +4214,27 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w1_omma_ws_v107_fast_kerne
     uint32_t h_row_base,
     const int32_t* __restrict__ d_exp_offsets,      // optional [E+1]: zero-sync wave h_row_base = d_exp_offsets[e_begin]
     const uint32_t* __restrict__ d_tile_offsets,    // optional [E+1]: enables balanced per-tile expert waves!
-    uint32_t E_total)
+    uint32_t E_total,
+    const uint32_t* __restrict__ d_lpt_order = nullptr,    // optional [max_ws_tiles]: V12 9-bin LPT heavy->light order
+    const uint32_t* __restrict__ d_lpt_count = nullptr,    // optional [1]: active tile count in this wave
+    uint32_t* __restrict__ d_work_counter = nullptr)       // optional [1]: dynamic atomic work-stealing cursor
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     const uint32_t eff_e_end    = min(e_end, E_total);
     if (e_begin >= eff_e_end) return;
+    const bool use_lpt          = (d_lpt_order != nullptr && d_lpt_count != nullptr && d_work_counter != nullptr);
     const uint32_t t_beg        = (d_tile_offsets != nullptr) ? d_tile_offsets[e_begin] : 0u;
     const uint32_t t_end        = (d_tile_offsets != nullptr)
                                       ? ((eff_e_end < E_total) ? d_tile_offsets[eff_e_end] : d_num_ws_tiles[0])
                                       : d_num_ws_tiles[0];
-    const uint32_t n_wave_tiles = (t_end > t_beg) ? (t_end - t_beg) : 0u;
-    if (blockIdx.y >= n_wave_tiles) return;
+    const uint32_t n_wave_tiles = use_lpt ? d_lpt_count[0] : ((t_end > t_beg) ? (t_end - t_beg) : 0u);
+    const uint32_t n_bn_tiles   = (N_mid + 255u) >> 8;
+    const uint32_t total_work   = n_wave_tiles * n_bn_tiles;
+    if (use_lpt) {
+        if (total_work == 0u) return;
+    } else {
+        if (blockIdx.y >= n_wave_tiles) return;
+    }
 
     const uint32_t n_k128 = K_lat >> 7;
     if (n_k128 == 0u || n_k128 > 6u) return;
@@ -4241,7 +4253,6 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w1_omma_ws_v107_fast_kerne
     const uint32_t tid4     = lane & 3u;   // 0..3
     const uint32_t k_half   = K_lat >> 1;
     const uint32_t k_blks   = K_lat >> 5;
-    const uint32_t row_base = blockIdx.x * 256u;
 
     extern __shared__ __align__(1024) uint8_t dsm[];
     using Sm = detail_prefill_v8::SmW1WsFastV107<TWO_TERM_A, APPLY_RW>;
@@ -4283,27 +4294,46 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w1_omma_ws_v107_fast_kerne
     const size_t   n_half      = static_cast<size_t>(N_mid >> 1);
     const size_t   n_blks      = static_cast<size_t>(N_mid >> 5);
     const bool     sh_align4   = ((n_blks & 3u) == 0u);
-    const bool     has_hi_128  = (row_base + 128u < N_mid);
-    const bool     col_valid   = (row_base + q_b8 * 32u < N_mid);
-    const bool     blk_valid   = (row_base + wm * 32u < N_mid);
     const uint32_t q4_base     = q_b8 & ~3u;
-    const bool     sh_vec4_ok  = ((q_b8 & 3u) == 0u) && sh_align4 && (row_base + q4_base * 32u + 128u <= N_mid);
-    const bool     sh_scalar   = col_valid && (!sh_align4 || (row_base + q4_base * 32u + 128u > N_mid));
-    uint8_t* const h_col_base  = H_fp4 + static_cast<size_t>(blockIdx.x) * 128u + q_b8 * 16u;
-    uint8_t* const sh_col_base = SH_ue8m0 + static_cast<size_t>(blockIdx.x) * 8u + q_b8;
 
-    uint32_t prev_e_loaded = 0xFFFFFFFFu;
-    bool     did_work      = false;
+    uint64_t prev_ebn_loaded = 0xFFFFFFFFFFFFFFFFull;
+    uint32_t static_wave_idx = blockIdx.y;
+    bool     did_work        = false;
 
-    for (uint32_t wave_idx = blockIdx.y; wave_idx < n_wave_tiles; wave_idx += gridDim.y) {
-        const uint32_t tile_id = t_beg + wave_idx;
+    while (true) {
+        uint32_t tile_id = 0u;
+        uint32_t bn_idx  = blockIdx.x;
+        if (use_lpt) {
+            if (did_work) __syncthreads();
+            if (tid == 0u) sm.s_work_id = atomicAdd(d_work_counter, 1u);
+            __syncthreads();
+            const uint32_t work_id = sm.s_work_id;
+            if (work_id >= total_work) break;
+            did_work = true;
+            const uint32_t lpt_idx = work_id / n_bn_tiles;
+            bn_idx  = work_id - lpt_idx * n_bn_tiles;
+            tile_id = d_lpt_order[lpt_idx];
+        } else {
+            if (static_wave_idx >= n_wave_tiles) break;
+            if (did_work) __syncthreads();
+            did_work = true;
+            tile_id = t_beg + static_wave_idx;
+            static_wave_idx += gridDim.y;
+        }
+        const uint32_t row_base   = bn_idx * 256u;
+        const bool     has_hi_128 = (row_base + 128u < N_mid);
+        const bool     col_valid  = (row_base + q_b8 * 32u < N_mid);
+        const bool     blk_valid  = (row_base + wm * 32u < N_mid);
+        const bool     sh_vec4_ok = ((q_b8 & 3u) == 0u) && sh_align4 && (row_base + q4_base * 32u + 128u <= N_mid);
+        const bool     sh_scalar  = col_valid && (!sh_align4 || (row_base + q4_base * 32u + 128u > N_mid));
+        uint8_t* const h_col_base  = H_fp4 + static_cast<size_t>(bn_idx) * 128u + q_b8 * 16u;
+        uint8_t* const sh_col_base = SH_ue8m0 + static_cast<size_t>(bn_idx) * 8u + q_b8;
+
         const MoeWsTileMetaV10 meta = d_ws_tiles[tile_id];
         const uint32_t e     = static_cast<uint32_t>(meta.expert & 0x7FFFu);
         const uint32_t batch = min(256u, static_cast<uint32_t>(meta.tok_cnt));
         if (e < e_begin || e >= eff_e_end || batch == 0u) continue;
         const bool evict_w_last = (meta.expert & 0x8000u) != 0u;
-        if (did_work) __syncthreads();
-        did_work = true;
 
         const uint32_t g_w_row0  = e * N_mid + row_base;
         const uint64_t sb_pol    = detail_prefill_v8::l2_tile_pol(evict_w_last);
@@ -4312,8 +4342,9 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w1_omma_ws_v107_fast_kerne
         const uint32_t n_passes  = (batch + 127u) >> 7; // 1 if batch <= 128, 2 if 128 < batch <= 256
 
         // Decode W1 scales into transposed sm.s_wsb[6][256] (tid < 256) IN PARALLEL with s_toks (tid >= 256)!
-        if (e != prev_e_loaded) {
-            prev_e_loaded = e;
+        const uint64_t ebn_key = (static_cast<uint64_t>(e) << 32) | static_cast<uint64_t>(bn_idx);
+        if (ebn_key != prev_ebn_loaded) {
+            prev_ebn_loaded = ebn_key;
             if constexpr (USE_S2) {
                 if (tid < 256u) {
                     const uint32_t g_row = row_base + tid;
@@ -4767,7 +4798,7 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w1_omma_ws_v107_fast_kerne
                 }
                 if (d_ws_k128_mask != nullptr && __any_sync(0xFFFFFFFFu, warp_any_nz)) {
                     if (lane == 0u) {
-                        const uint32_t bit_idx = blockIdx.x * 2u + (wm >> 2);
+                        const uint32_t bit_idx = bn_idx * 2u + (wm >> 2);
                         if (bit_idx < 32u) atomicOr(&sm.s_nz_mask, 1u << bit_idx);
                     }
                 }
@@ -4818,6 +4849,7 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w1_omma_ws_v107_fast_kerne
     (void)H_fp4; (void)SH_ue8m0; (void)d_ws_k128_mask; (void)N_mid; (void)K_lat; (void)clamp_val;
     (void)e_begin; (void)e_end; (void)h_l2_resident; (void)h_row_base;
     (void)d_exp_offsets; (void)d_tile_offsets; (void)E_total;
+    (void)d_lpt_order; (void)d_lpt_count; (void)d_work_counter;
 #endif
 }
 
@@ -4972,6 +5004,47 @@ inline void launch_moe_prefill_w1_omma_ws_v10(
             const int n_bn_tiles = (N_mid + 255) / 256;
             const int grid_ctas  = (max_ws_tiles >= 48) ? 48 : std::min(48, max_ws_tiles * n_bn_tiles);
             const dim3 lpt_grid(grid_ctas, 1, 1);
+
+            if (use_w1_fast != 0 && K_lat <= 768 && (K_lat & 127) == 0 && (N_mid & 31) == 0) {
+#define CHONK_LAUNCH_W1_WS_FAST_LPT_V12(TT, RW, S2)                                                     \
+    do {                                                                                                \
+        constexpr uint32_t kFastSmem =                                                                  \
+            static_cast<uint32_t>((sizeof(detail_prefill_v8::SmW1WsFastV107<TT, RW>) + 255u) & ~255u);  \
+        static_assert(kFastSmem <= 101376u, "kFastSmem exceeds 99 KiB (101,376 B)");                    \
+        detail_prefill_v8::configure_smem_once<moe_prefill_w1_omma_ws_v107_fast_kernel<TT, RW, S2>>(    \
+            kFastSmem);                                                                                 \
+        moe_prefill_w1_omma_ws_v107_fast_kernel<TT, RW, S2>                                             \
+            <<<lpt_grid, 512, kFastSmem, stream>>>(                                                     \
+                tmapW, d_S1_s2_slab, d_S1_all_or_fb, d_ws_tiles, d_num_ws_tiles,                        \
+                d_sorted_tok, d_sorted_w, d_A_fp4_hi, d_SA_hi, d_A_fp4_lo, d_SA_lo,                     \
+                d_H_fp4, d_SH_ue8m0, d_ws_k128_mask,                                                    \
+                static_cast<uint32_t>(N_mid), static_cast<uint32_t>(K_lat), clamp_val,                  \
+                static_cast<uint32_t>(eff_e_beg), static_cast<uint32_t>(eff_e_end),                     \
+                h_l2_resident, static_cast<uint32_t>(h_row_base > 0 ? h_row_base : 0),                  \
+                d_exp_offsets, d_tile_offsets, static_cast<uint32_t>(E),                                \
+                d_lpt_ord, d_lpt_cnt, d_w_cnt);                                                         \
+    } while (0)
+
+                if (two_term) {
+                    if (apply_rw_in_w1) {
+                        if (use_s2) CHONK_LAUNCH_W1_WS_FAST_LPT_V12(true, true, true);
+                        else        CHONK_LAUNCH_W1_WS_FAST_LPT_V12(true, true, false);
+                    } else {
+                        if (use_s2) CHONK_LAUNCH_W1_WS_FAST_LPT_V12(true, false, true);
+                        else        CHONK_LAUNCH_W1_WS_FAST_LPT_V12(true, false, false);
+                    }
+                } else {
+                    if (apply_rw_in_w1) {
+                        if (use_s2) CHONK_LAUNCH_W1_WS_FAST_LPT_V12(false, true, true);
+                        else        CHONK_LAUNCH_W1_WS_FAST_LPT_V12(false, true, false);
+                    } else {
+                        if (use_s2) CHONK_LAUNCH_W1_WS_FAST_LPT_V12(false, false, true);
+                        else        CHONK_LAUNCH_W1_WS_FAST_LPT_V12(false, false, false);
+                    }
+                }
+#undef CHONK_LAUNCH_W1_WS_FAST_LPT_V12
+                return;
+            }
 
 #define CHONK_LAUNCH_W1_WS_LPT_V12(TT, RW, S2)                                                 \
     do {                                                                                       \
@@ -10624,11 +10697,12 @@ inline void launch_moe_prefill_w2_col_omma_bn256_v107(
 //   - 1 single pass over W2 for ALL batch <= 256 tokens (ZERO m_pass loop!)
 //   - 3-stage Dual-TMA SWIZZLE_64B for BOTH W2 (8 KiB/stage, supports native
 //     `w2_col_t128` AND unpacked `w2_col`) and H_fp4 (8 or 16 KiB/stage) +
-//     2-stage plain `cp_async_ca_4` for SH_ue8m0 (ZERO `cp_async_*_hint`!)
-//   - 80.3 KiB <= 99 KiB SMEM, 64 FP32 accumulators/thread (~98 regs, 0 spills!)
+//     2-stage coalesced 8-step `s_sh_blk[2][256][8]` (16 KiB, 128-bit `cp.async.ca [16B]`,
+//     32B/token = 100% 32B-sector coalesced, ZERO `cp.async.*.L2::cache_hint`!)
+//   - 94.4 KiB <= 96.0 KiB <= 99.0 KiB SMEM, 64 FP32 accumulators/thread (~98 regs, 0 spills!)
 //   - Single-pass `s_out_bf16[256][68]` + 32 half-warps x 128-bit `red_add_bf16x8`
 // ============================================================================
-static constexpr uint32_t kV11MoeW2Bm256Bn128SmemBytes = 83968u; // 82.0 KiB <= 99.0 KiB (101,376 B)
+static constexpr uint32_t kV11MoeW2Bm256Bn128SmemBytes = 98304u; // 96.0 KiB <= 99.0 KiB (101,376 B)
 
 template <bool APPLY_RW, bool USE_S2, bool TMA_H>
 __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bm256_bn128_v11_kernel(
@@ -10695,8 +10769,8 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bm256_bn128_v1
             struct {
                 alignas(128) uint4    s_w[3][128][4];                    // 24,576 B (3-stage TMA W2 SWIZZLE_64B)
                 alignas(128) uint4    s_x_hi[TMA_H ? 3 : 2][256][4];     // 49,152 B (3-stage TMA H_fp4 SWIZZLE_64B) or 32,768 B
-                alignas(16)  uint32_t s_x_sf[2][256];                    //  2,048 B (2-stage plain cp_async SH_ue8m0)
-            } p;                                                         // 75,776 B
+                alignas(16)  uint32_t s_sh_blk[2][256][8];               // 16,384 B (2-stage coalesced 8-step SH_ue8m0 preload!)
+            } p;                                                         // 90,112 B
             alignas(128) uint32_t s_out_bf16[256][68];                   // 69,632 B (1-pass 256-tok x 128-col BF16x2 epilogue!)
             alignas(128) float    s_out_f32[128][132];                   // 67,584 B (2-subpass FP32 fallback epilogue)
         } u;
@@ -10708,10 +10782,13 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bm256_bn128_v1
         uint32_t s_toks[256];
         float    s_rw[APPLY_RW ? 256 : 1];
         uint16_t s_active_k128[64];
+        uint8_t  s_active_sh_blk[8];
         uint32_t s_n_active;
+        uint32_t s_n_sh_blks;
         uint64_t mb[3];
     };
-    static_assert(sizeof(Sm) <= 99u * 1024u, "W2 v11 BM256 BN128 Sm exceeds 99 KiB");
+    static_assert(sizeof(Sm) <= 96u * 1024u, "W2 v11 BM256 BN128 Sm exceeds 96.0 KiB");
+    static_assert(sizeof(Sm) <= 99u * 1024u, "W2 v11 BM256 BN128 Sm exceeds 99.0 KiB");
     static_assert(sizeof(Sm) <= kV11MoeW2Bm256Bn128SmemBytes, "W2 v11 BM256 BN128 Sm exceeds kV11MoeW2Bm256Bn128SmemBytes");
     Sm& sm = *reinterpret_cast<Sm*>(dsm);
 
@@ -10831,13 +10908,21 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bm256_bn128_v1
 
         if (tid == 0u) {
             const uint32_t km = has_k128_mask ? d_ws_k128_mask[tile_id] : 0xFFFFFFFFu;
-            uint32_t na = 0u;
+            uint32_t na      = 0u;
+            uint32_t nsh     = 0u;
+            uint32_t prev_sh = 0xFFFFFFFFu;
             for (uint32_t k128 = 0u; k128 < n_k128; ++k128) {
                 if (!has_k128_mask || (((km >> k128) & 1u) != 0u)) {
                     sm.s_active_k128[na++] = static_cast<uint16_t>(k128);
+                    const uint32_t sh_blk = k128 >> 3;
+                    if (sh_blk != prev_sh) {
+                        sm.s_active_sh_blk[nsh++] = static_cast<uint8_t>(sh_blk);
+                        prev_sh = sh_blk;
+                    }
                 }
             }
-            sm.s_n_active = na;
+            sm.s_n_active  = na;
+            sm.s_n_sh_blks = nsh;
         }
         if (tid < 256u) {
             if (tid < batch) {
@@ -10930,6 +11015,12 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bm256_bn128_v1
         const int32_t  h_row0        = static_cast<int32_t>(h_tile_off);
         const bool     has_hi_half   = (batch > 128u);
         const uint32_t tma_tx_bytes  = 8192u + (TMA_H ? (has_hi_half ? 16384u : 8192u) : 0u);
+        const uint32_t n_sh_blks     = sm.s_n_sh_blks;
+        const bool     sh_align16    = ((scale_j & 15u) == 0u) &&
+                                       ((reinterpret_cast<uintptr_t>(SH_tile) & 15u) == 0u);
+        const uint32_t sh_t          = tid >> 1; // 0..255 (all 256 tokens in 1 coalesced wave!)
+        const uint32_t sh_h          = tid & 1u; // 0=k_sub 0..3 (16B), 1=k_sub 4..7 (16B) -> 32B/tok!
+        const uint32_t sh_dst_half   = (sh_h ^ ((sh_t >> 2) & 1u)) << 2; // 0 or 4 (16B-aligned, 2x fewer bank conflicts)
 
         auto issue_wh = [&](uint32_t st_i, uint32_t k128_i) {
             if (tid == 0u) {
@@ -10948,8 +11039,31 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bm256_bn128_v1
             }
         };
 
-        // Plain cp.async ONLY (ZERO cp.async.*.L2::cache_hint -> ODD_UR_DESC_COUNT == 0!)
-        auto issue_sf = [&](uint32_t xs, uint32_t k128_i) {
+        // Coalesced 8-step SH_ue8m0 preloader (32B/token via plain 128-bit cp.async.ca [16B],
+        // ZERO cp.async.*.L2::cache_hint -> ODD_UR_DESC_COUNT == 0!). Handles K-tails cleanly!
+        auto issue_sh_blk_nocommit = [&](uint32_t sb, uint32_t sh_blk_id) {
+            if (sh_t < batch) {
+                const size_t blk_byte_off = static_cast<size_t>(sh_blk_id) << 5; // sh_blk_id * 32B
+                if (sh_align16) {
+                    const size_t   b_off  = blk_byte_off + (static_cast<size_t>(sh_h) << 4);
+                    const uint32_t rem    = (b_off < scale_j) ? static_cast<uint32_t>(scale_j - b_off) : 0u;
+                    const int      cp_sz  = static_cast<int>(min(16u, rem));
+                    const void*    src_p  = (cp_sz > 0) ? (SH_tile + static_cast<size_t>(sh_t) * scale_j + b_off) : SH_tile;
+                    detail_prefill_v8::cp_async_ca_16(&sm.u.p.s_sh_blk[sb][sh_t][sh_dst_half], src_p, cp_sz);
+                } else {
+                    const uint32_t k_sub0 = sh_h << 2;
+#pragma unroll
+                    for (uint32_t u = 0u; u < 4u; ++u) {
+                        const size_t b_off = blk_byte_off + (static_cast<size_t>(k_sub0 + u) << 2);
+                        const bool   v     = (b_off + 4u <= scale_j);
+                        const void*  src_p = v ? (SH_tile + static_cast<size_t>(sh_t) * scale_j + b_off) : SH_tile;
+                        detail_prefill_v8::cp_async_ca_4(&sm.u.p.s_sh_blk[sb][sh_t][sh_dst_half + u], src_p, v ? 4 : 0);
+                    }
+                }
+            }
+        };
+
+        auto issue_h_nocommit = [&](uint32_t xs, uint32_t k128_i) {
             if constexpr (!TMA_H) {
                 const uint32_t x_t0     = tid >> 2; // 0..127
                 const uint32_t x_c4     = tid & 3u; // 0..3
@@ -10969,21 +11083,37 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bm256_bn128_v1
                         detail_prefill_v8::cp_async_ca_16(dst_p, src_p, v ? 16 : 0);
                     }
                 }
+            } else {
+                (void)xs; (void)k128_i;
             }
-            if (tid < 256u && (tid & ~15u) < batch) {
-                const bool  v      = (tid < batch);
-                const void* sf_src = v ? (SH_tile + static_cast<size_t>(tid) * scale_j + (static_cast<size_t>(k128_i) << 2)) : SH_tile;
-                detail_prefill_v8::cp_async_ca_4(&sm.u.p.s_x_sf[xs][tid], sf_src, v ? 4 : 0);
-            }
-            detail_prefill_v8::cp_async_commit();
         };
 
         const uint32_t k0_id = static_cast<uint32_t>(sm.s_active_k128[0]);
         issue_wh(0u, k0_id);
         if (n_active > 1u) issue_wh(1u, static_cast<uint32_t>(sm.s_active_k128[1]));
         if (n_active > 2u) issue_wh(2u, static_cast<uint32_t>(sm.s_active_k128[2]));
-        issue_sf(0u, k0_id);
-        if (n_active > 1u) issue_sf(1u, static_cast<uint32_t>(sm.s_active_k128[1]));
+
+        if constexpr (TMA_H) {
+            (void)H_tile;
+            (void)issue_h_nocommit;
+            issue_sh_blk_nocommit(0u, static_cast<uint32_t>(sm.s_active_sh_blk[0]));
+            detail_prefill_v8::cp_async_commit();
+            if (n_sh_blks > 1u) {
+                issue_sh_blk_nocommit(1u, static_cast<uint32_t>(sm.s_active_sh_blk[1]));
+                detail_prefill_v8::cp_async_commit();
+            }
+        } else {
+            issue_h_nocommit(0u, k0_id);
+            issue_sh_blk_nocommit(0u, static_cast<uint32_t>(sm.s_active_sh_blk[0]));
+            detail_prefill_v8::cp_async_commit();
+            if (n_active > 1u) {
+                issue_h_nocommit(1u, static_cast<uint32_t>(sm.s_active_k128[1]));
+                if (n_sh_blks > 1u) {
+                    issue_sh_blk_nocommit(1u, static_cast<uint32_t>(sm.s_active_sh_blk[1]));
+                }
+                detail_prefill_v8::cp_async_commit();
+            }
+        }
 
         // 64 FP32 accumulators/thread (2 M-tiles x 8 N8-tiles x 4 floats) -> ~98 regs << 128, ZERO spills!
         float d0[2][8], d1[2][8], d2[2][8], d3[2][8];
@@ -11020,14 +11150,19 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bm256_bn128_v1
             (void)oidx_sf0; (void)oidx_sf1;
         }
 
-        uint32_t xs_cur  = 0u;
-        uint32_t st      = 0u;
-        uint32_t st_prev = 2u;
+        uint32_t xs_cur     = 0u;
+        uint32_t st         = 0u;
+        uint32_t st_prev    = 2u;
+        uint32_t sh_cur_idx = 0u;
+        uint32_t sh_cur_blk = static_cast<uint32_t>(sm.s_active_sh_blk[0]);
+        uint32_t sh_buf     = 0u;
 
 #pragma unroll 1
         for (uint32_t ai = 0u; ai < n_active; ++ai) {
-            const uint32_t k128    = static_cast<uint32_t>(sm.s_active_k128[ai]);
-            const uint32_t cur_grp = USE_S2 ? (k128 >> 5) : (k128 >> 3);
+            const uint32_t k128     = static_cast<uint32_t>(sm.s_active_k128[ai]);
+            const uint32_t need_blk = k128 >> 3;
+            const uint32_t k_sub    = k128 & 7u;
+            const uint32_t cur_grp  = USE_S2 ? (k128 >> 5) : (k128 >> 3);
             if (cur_grp != loaded_grp) {
                 __syncthreads();
                 load_scales_grp(cur_grp);
@@ -11035,22 +11170,54 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bm256_bn128_v1
                 __syncthreads();
             }
 
-            const uint32_t cur_st = st;
-            const uint32_t cur_xs = xs_cur;
+            const uint32_t cur_st     = st;
+            const uint32_t cur_xs     = xs_cur;
+            const bool     sh_advance = (need_blk != sh_cur_blk);
+            uint32_t       old_sh_buf = sh_buf;
+            if (sh_advance) {
+                sh_cur_idx += 1u;
+                sh_cur_blk  = need_blk;
+                sh_buf     ^= 1u;
+            }
+
             detail_prefill_v8::mbar_wait(&sm.mb[cur_st], (ph_mask >> cur_st) & 1u);
             ph_mask ^= (1u << cur_st);
-            if (ai == 0u && n_active > 1u) {
-                detail_prefill_v8::cp_async_wait<1>();
+            if constexpr (TMA_H) {
+                if (ai == 0u) {
+                    if (n_sh_blks > 1u) detail_prefill_v8::cp_async_wait<1>();
+                    else                detail_prefill_v8::cp_async_wait<0>();
+                } else if (sh_advance) {
+                    detail_prefill_v8::cp_async_wait<0>();
+                }
             } else {
-                detail_prefill_v8::cp_async_wait<0>();
+                if (ai == 0u && n_active > 1u) {
+                    detail_prefill_v8::cp_async_wait<1>();
+                } else {
+                    detail_prefill_v8::cp_async_wait<0>();
+                }
             }
             __syncthreads();
 
             if (ai > 0u && ai + 2u < n_active) {
                 issue_wh(st_prev, static_cast<uint32_t>(sm.s_active_k128[ai + 2u]));
             }
-            if (ai > 0u && ai + 1u < n_active) {
-                issue_sf(cur_xs ^ 1u, static_cast<uint32_t>(sm.s_active_k128[ai + 1u]));
+            if constexpr (TMA_H) {
+                if (sh_advance && sh_cur_idx + 1u < n_sh_blks) {
+                    issue_sh_blk_nocommit(old_sh_buf, static_cast<uint32_t>(sm.s_active_sh_blk[sh_cur_idx + 1u]));
+                    detail_prefill_v8::cp_async_commit();
+                }
+            } else {
+                const bool need_h_next  = (ai > 0u && ai + 1u < n_active);
+                const bool need_sh_next = (sh_advance && sh_cur_idx + 1u < n_sh_blks);
+                if (need_h_next || need_sh_next) {
+                    if (need_h_next) {
+                        issue_h_nocommit(cur_xs ^ 1u, static_cast<uint32_t>(sm.s_active_k128[ai + 1u]));
+                    }
+                    if (need_sh_next) {
+                        issue_sh_blk_nocommit(old_sh_buf, static_cast<uint32_t>(sm.s_active_sh_blk[sh_cur_idx + 1u]));
+                    }
+                    detail_prefill_v8::cp_async_commit();
+                }
             }
 
             xs_cur  = cur_xs ^ 1u;
@@ -11058,7 +11225,8 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bm256_bn128_v1
             st      = (cur_st == 2u) ? 0u : (cur_st + 1u);
 
             if (!has_k128_mask) {
-                const int nz_sf = (tid < batch) ? (sm.u.p.s_x_sf[cur_xs][tid] != 0u) : 0;
+                const uint32_t sh_col_tid = (((k_sub >> 2) ^ ((tid >> 2) & 1u)) << 2) | (k_sub & 3u);
+                const int      nz_sf      = (tid < batch) ? (sm.u.p.s_sh_blk[sh_buf][tid][sh_col_tid] != 0u) : 0;
                 if (__syncthreads_or(nz_sf) == 0) continue;
             }
 
@@ -11094,8 +11262,9 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bm256_bn128_v1
                 const uint32_t tok_rb = tok_ra + 64u;
                 const bool     has_rb = (tok_rb < batch);
                 const uint32_t sf_tok = ((tid4 < 2u) ? tok_ra : tok_rb) + ((tid4 & 1u) << 3) + gid;
+                const uint32_t sh_col = (((k_sub >> 2) ^ ((sf_tok >> 2) & 1u)) << 2) | (k_sub & 3u);
                 sfb_hi_q[q4] = (tok_ra < batch && (tid4 < 2u || has_rb) && sf_tok < batch)
-                                   ? sm.u.p.s_x_sf[cur_xs][sf_tok] : 0u;
+                                   ? sm.u.p.s_sh_blk[sh_buf][sf_tok][sh_col] : 0u;
             }
 
             // --- First k64 half (B=0) ---
