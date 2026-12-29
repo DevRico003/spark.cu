@@ -1,6 +1,7 @@
 #include "http_server.hpp"
 #include "cpu_affinity.hpp"
 #include "json_min.hpp"
+#include "stop_sequences.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -566,15 +567,80 @@ bool decode_chunked_body(const std::string& raw, std::string& out) {
     return false;
 }
 
-bool read_http_request(int fd, HttpRequest& req, size_t max_body_bytes) {
+bool chunked_body_complete(std::string_view raw) {
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        const size_t crlf = raw.find("\r\n", pos);
+        if (crlf == std::string_view::npos) return false;
+        size_t size_end = crlf;
+        const size_t semi = raw.find(';', pos);
+        if (semi != std::string_view::npos && semi < crlf) size_end = semi;
+        size_t chunk_len = 0;
+        try {
+            chunk_len = static_cast<size_t>(std::stoull(std::string(raw.substr(pos, size_end - pos)), nullptr, 16));
+        } catch (...) {
+            return false;
+        }
+        pos = crlf + 2;
+        if (chunk_len == 0) return true;
+        if (chunk_len > raw.size() - pos || pos + chunk_len + 2 > raw.size()) return false;
+        if (raw.substr(pos + chunk_len, 2) != "\r\n") return false;
+        pos += chunk_len + 2;
+    }
+    return false;
+}
+
+bool send_100_continue(int fd) {
+    static constexpr std::string_view msg = "HTTP/1.1 100 Continue\r\n\r\n";
+    return send_all(fd, msg);
+}
+
+// Returns >0 bytes read, 0 on clean EOF, -1 on error, -2 on timeout.
+ssize_t recv_with_timeout(int fd, char* buf, size_t len, int timeout_ms) {
+    if (timeout_ms <= 0) {
+        while (true) {
+            ssize_t n = ::recv(fd, buf, len, 0);
+            if (n < 0 && errno == EINTR) continue;
+            return n;
+        }
+    }
+    pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    while (true) {
+        int rc = ::poll(&pfd, 1, timeout_ms);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (rc == 0) return -2;
+        if (pfd.revents & POLLIN) {
+            ssize_t n = ::recv(fd, buf, len, 0);
+            if (n < 0 && errno == EINTR) continue;
+            return n;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return 0;
+        return -1;
+    }
+}
+
+// status_out: 0=EOF/unclassified, 400=bad request, 408=timeout, 413=payload too large
+bool read_http_request(int fd, HttpRequest& req, size_t max_body_bytes,
+                       int timeout_ms = 0, int* status_out = nullptr) {
+    if (status_out) *status_out = 0;
     std::string buf;
     buf.reserve(4096);
     char tmp[4096];
 
+    auto read_chunk = [&]() -> ssize_t {
+        return recv_with_timeout(fd, tmp, sizeof(tmp), timeout_ms);
+    };
+
     size_t header_end = std::string::npos;
     while (header_end == std::string::npos) {
-        if (buf.size() > 65536) return false;
-        ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        if (buf.size() > 65536) { if (status_out) *status_out = 400; return false; }
+        ssize_t n = read_chunk();
+        if (n == -2) { if (status_out) *status_out = 408; return false; }
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
             return false;
@@ -621,21 +687,29 @@ bool read_http_request(int fd, HttpRequest& req, size_t max_body_bytes) {
     const size_t body_start = header_end + 4;
     std::string body_raw = buf.substr(body_start);
 
+    auto expect_it = req.headers.find("expect");
+    if (expect_it != req.headers.end() &&
+        to_lower_ascii(expect_it->second).find("100-continue") != std::string::npos) {
+        if (!send_100_continue(fd)) return false;
+    }
+
     auto te_it = req.headers.find("transfer-encoding");
     bool is_chunked = (te_it != req.headers.end()
                        && to_lower_ascii(te_it->second).find("chunked") != std::string::npos);
 
     if (is_chunked) {
-        while (body_raw.find("0\r\n\r\n") == std::string::npos) {
-            if (body_raw.size() > max_body_bytes) return false;
-            ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        while (!chunked_body_complete(body_raw)) {
+            if (body_raw.size() > max_body_bytes) { if (status_out) *status_out = 413; return false; }
+            ssize_t n = read_chunk();
+            if (n == -2) { if (status_out) *status_out = 408; return false; }
             if (n <= 0) {
                 if (n < 0 && errno == EINTR) continue;
                 break;
             }
             body_raw.append(tmp, static_cast<size_t>(n));
         }
-        if (!decode_chunked_body(body_raw, req.body)) return false;
+        if (!decode_chunked_body(body_raw, req.body)) { if (status_out) *status_out = 400; return false; }
+        if (req.body.size() > max_body_bytes) { if (status_out) *status_out = 413; return false; }
         return true;
     }
 
@@ -643,15 +717,19 @@ bool read_http_request(int fd, HttpRequest& req, size_t max_body_bytes) {
     auto cl_it = req.headers.find("content-length");
     if (cl_it != req.headers.end()) {
         try {
-            content_length = static_cast<size_t>(std::stoull(cl_it->second));
+            size_t consumed = 0;
+            content_length = static_cast<size_t>(std::stoull(cl_it->second, &consumed));
+            if (consumed != cl_it->second.size()) throw std::invalid_argument("trailing");
         } catch (...) {
+            if (status_out) *status_out = 400;
             return false;
         }
     }
-    if (content_length > max_body_bytes) return false;
+    if (content_length > max_body_bytes) { if (status_out) *status_out = 413; return false; }
 
     while (body_raw.size() < content_length) {
-        ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        ssize_t n = read_chunk();
+        if (n == -2) { if (status_out) *status_out = 408; return false; }
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
             return false;
@@ -992,6 +1070,11 @@ void HttpServer::stop() {
     if (was_running && accept_thread_.joinable()) {
         accept_thread_.join();
     }
+    // Wake any handler blocked in recv so stop() cannot hang on idle/partial clients.
+    {
+        std::lock_guard<std::mutex> lk(client_fds_mutex_);
+        for (int cfd : client_fds_) ::shutdown(cfd, SHUT_RDWR);
+    }
     // Wait cleanly for all active client handler threads to finish before destroying HttpServer
     std::unique_lock<std::mutex> lk(inflight_mutex_);
     inflight_cv_.wait(lk, [this]() { return inflight_handlers_ == 0; });
@@ -1012,6 +1095,7 @@ void HttpServer::dispatch_generation(int fd,
     };
     if (!is_alive()) {
         stats.finish_reason = "stop";
+        stats.cancelled = true;
         stats.e2e_ms = 0.0;
         return;
     }
@@ -1097,6 +1181,8 @@ void HttpServer::init_histograms() {
 
 void HttpServer::record_metrics(const GenerationStats& st, const std::string& request_id) {
     const char* finish_reason = st.finish_reason.empty() ? "stop" : st.finish_reason.c_str();
+    const char* metric_finish_reason =
+        (st.cancelled && std::string_view(finish_reason) == "stop") ? "cancelled" : finish_reason;
     const int32_t prompt = std::max(0, st.prompt_tokens);
     const int32_t cached = std::min(prompt, std::max(0, st.cached_prefix_tokens));
     const int32_t completion = std::max(0, st.completion_tokens);
@@ -1106,7 +1192,7 @@ void HttpServer::record_metrics(const GenerationStats& st, const std::string& re
                     "prefill_ms=%.2f decode_ms=%.2f ttft_ms=%.2f e2e_ms=%.2f queue_ms=%.2f "
                     "mtp_accepted=%d/%d%s\n",
                     request_id.empty() ? "-" : request_id.c_str(),
-                    finish_reason, prompt, completion, cached,
+                    metric_finish_reason, prompt, completion, cached,
                     std::max(0.0, st.prefill_ms), std::max(0.0, st.decode_ms),
                     std::max(0.0, st.ttft_ms), std::max(0.0, st.e2e_ms), std::max(0.0, st.queue_ms),
                     st.mtp_accepted, st.mtp_proposed,
@@ -1114,9 +1200,9 @@ void HttpServer::record_metrics(const GenerationStats& st, const std::string& re
     }
     std::lock_guard<std::mutex> lk(metrics_mutex_);
     total_requests_ += 1;
-    const bool ok = st.error.empty() && st.finish_reason != "error";
+    const bool ok = st.error.empty() && st.finish_reason != "error" && !st.cancelled;
     if (ok) ++request_success_total_;
-    ++finish_reason_counts_[finish_reason];
+    ++finish_reason_counts_[metric_finish_reason];
     const double pf_tok_s = completed_tokens_.record_prefill(st.prompt_tokens, st.cached_prefix_tokens, st.prefill_ms);
     if (st.prompt_tokens > 0 && st.prefill_ms > 0.0 && std::isfinite(st.prefill_ms)) {
         last_prefill_tok_s_ = pf_tok_s;
@@ -1138,6 +1224,7 @@ void HttpServer::record_metrics(const GenerationStats& st, const std::string& re
     decode_seconds_.observe(decode_ms / 1000.0);
     if (decode_ms > 0.0 && completion > 0) {
         total_decode_ms_ += decode_ms;
+        decode_completion_tokens_ += static_cast<uint64_t>(completion);
         last_decode_tok_s_ = static_cast<double>(completion) / (decode_ms / 1000.0);
     }
     // TTFT/e2e are a paired latency view: observe both only for successful
@@ -1172,7 +1259,7 @@ MetricsSnapshot HttpServer::metrics_snapshot() const {
         s.last_decode_tok_s = last_decode_tok_s_;
         s.last_prefill_tok_s = last_prefill_tok_s_;
         s.avg_decode_tok_s = (total_decode_ms_ > 0.0)
-                                 ? (static_cast<double>(s.total_completion_tokens) / (total_decode_ms_ / 1000.0))
+                                 ? (static_cast<double>(decode_completion_tokens_) / (total_decode_ms_ / 1000.0))
                                  : 0.0;
         s.mtp_acceptance_rate = (total_mtp_proposed_ > 0)
                                     ? (static_cast<double>(total_mtp_accepted_) / static_cast<double>(total_mtp_proposed_))
@@ -1239,8 +1326,16 @@ void HttpServer::accept_loop() {
                 std::lock_guard<std::mutex> lk(inflight_mutex_);
                 ++inflight_handlers_;
             }
+            {
+                std::lock_guard<std::mutex> lk(client_fds_mutex_);
+                client_fds_.insert(cfd);
+            }
             std::thread([this, cfd]() {
                 handle_client(cfd);
+                {
+                    std::lock_guard<std::mutex> lk(client_fds_mutex_);
+                    client_fds_.erase(cfd);
+                }
                 ::close(cfd);
                 std::lock_guard<std::mutex> lk(inflight_mutex_);
                 --inflight_handlers_;
@@ -1261,7 +1356,18 @@ void HttpServer::accept_loop() {
 
 void HttpServer::handle_client(int client_fd) {
     HttpRequest req;
-    if (!read_http_request(client_fd, req, cfg_.max_body_bytes)) {
+    int read_status = 0;
+    if (!read_http_request(client_fd, req, cfg_.max_body_bytes, cfg_.read_timeout_ms, &read_status)) {
+        if (read_status == 413) {
+            send_json_error(client_fd, 413, "Payload Too Large", "invalid_request_error",
+                            "request body exceeds max_body_bytes");
+        } else if (read_status == 408) {
+            send_json_error(client_fd, 408, "Request Timeout", "invalid_request_error",
+                            "timed out reading request");
+        } else if (read_status == 400) {
+            send_json_error(client_fd, 400, "Bad Request", "invalid_request_error",
+                            "malformed HTTP request");
+        }
         return;
     }
 
@@ -1328,50 +1434,42 @@ void HttpServer::handle_models(int fd) {
 
 void HttpServer::handle_metrics(int fd, bool want_json) {
     MetricsSnapshot m = metrics_snapshot();
-    char buf[4096];
     if (want_json) {
-        std::snprintf(
-            buf, sizeof(buf),
-            "{\"model\":%s,\"active_requests\":%llu,\"waiting_requests\":%llu,\"total_requests\":%llu,"
-            "\"request_success_total\":%llu,"
-            "\"total_prompt_tokens\":%llu,\"total_cached_prefix_tokens\":%llu,\"total_completion_tokens\":%llu,"
-            "\"total_prefill_seconds\":%.3f,\"total_decode_seconds\":%.3f,"
-            "\"kv_pool_used_tokens\":%lld,\"kv_pool_total_tokens\":%lld,\"prefix_cache_entries\":%lld,"
-            "\"decode_tok_s\":%.3f,\"prefill_tok_s\":%.3f,"
-            "\"avg_decode_tok_s\":%.3f,\"avg_prefill_tok_s\":%.3f,"
-            "\"mtp_acceptance_rate\":%.4f,\"mtp_accepted_tokens\":%llu,"
-            "\"mtp_proposed_tokens\":%llu,\"uptime_seconds\":%.2f,"
-            "\"scheduler_active_slots\":%llu,\"scheduler_prefilling_slots\":%llu,"
-            "\"scheduler_total_completed\":%llu,\"scheduler_total_failed\":%llu,"
-            "\"scheduler_total_cancelled\":%llu,\"scheduler_total_admitted\":%llu,"
-            "\"scheduler_total_batch_steps\":%llu,\"scheduler_max_concurrent_batch\":%llu}",
-            json_quote(cfg_.model_id).c_str(),
-            static_cast<unsigned long long>(m.active_requests),
-            static_cast<unsigned long long>(m.waiting_requests),
-            static_cast<unsigned long long>(m.total_requests),
-            static_cast<unsigned long long>(m.request_success_total),
-            static_cast<unsigned long long>(m.total_prompt_tokens),
-            static_cast<unsigned long long>(m.total_cached_prefix_tokens),
-            static_cast<unsigned long long>(m.total_completion_tokens),
-            m.total_prefill_seconds, m.total_decode_seconds,
-            static_cast<long long>(m.kv_pool_used_tokens),
-            static_cast<long long>(m.kv_pool_total_tokens),
-            static_cast<long long>(m.prefix_cache_entries),
-            m.last_decode_tok_s, m.last_prefill_tok_s,
-            m.avg_decode_tok_s, m.avg_prefill_tok_s,
-            m.mtp_acceptance_rate,
-            static_cast<unsigned long long>(m.total_mtp_accepted),
-            static_cast<unsigned long long>(m.total_mtp_proposed),
-            m.uptime_seconds,
-            static_cast<unsigned long long>(m.scheduler.active_slots),
-            static_cast<unsigned long long>(m.scheduler.prefilling_slots),
-            static_cast<unsigned long long>(m.scheduler.total_completed),
-            static_cast<unsigned long long>(m.scheduler.total_failed),
-            static_cast<unsigned long long>(m.scheduler.total_cancelled),
-            static_cast<unsigned long long>(m.scheduler.total_admitted),
-            static_cast<unsigned long long>(m.scheduler.total_batch_steps),
-            static_cast<unsigned long long>(m.scheduler.max_concurrent_batch_observed));
-        send_http_response(fd, 200, "OK", "application/json", buf);
+        std::ostringstream js;
+        js << "{\"model\":" << json_quote(cfg_.model_id)
+           << ",\"active_requests\":" << m.active_requests
+           << ",\"waiting_requests\":" << m.waiting_requests
+           << ",\"total_requests\":" << m.total_requests
+           << ",\"request_success_total\":" << m.request_success_total
+           << ",\"total_prompt_tokens\":" << m.total_prompt_tokens
+           << ",\"total_cached_prefix_tokens\":" << m.total_cached_prefix_tokens
+           << ",\"total_completion_tokens\":" << m.total_completion_tokens
+           << std::fixed << std::setprecision(3)
+           << ",\"total_prefill_seconds\":" << m.total_prefill_seconds
+           << ",\"total_decode_seconds\":" << m.total_decode_seconds
+           << ",\"kv_pool_used_tokens\":" << m.kv_pool_used_tokens
+           << ",\"kv_pool_total_tokens\":" << m.kv_pool_total_tokens
+           << ",\"prefix_cache_entries\":" << m.prefix_cache_entries
+           << ",\"decode_tok_s\":" << m.last_decode_tok_s
+           << ",\"prefill_tok_s\":" << m.last_prefill_tok_s
+           << ",\"avg_decode_tok_s\":" << m.avg_decode_tok_s
+           << ",\"avg_prefill_tok_s\":" << m.avg_prefill_tok_s
+           << std::setprecision(4)
+           << ",\"mtp_acceptance_rate\":" << m.mtp_acceptance_rate
+           << ",\"mtp_accepted_tokens\":" << m.total_mtp_accepted
+           << ",\"mtp_proposed_tokens\":" << m.total_mtp_proposed
+           << std::setprecision(2)
+           << ",\"uptime_seconds\":" << m.uptime_seconds
+           << ",\"scheduler_active_slots\":" << m.scheduler.active_slots
+           << ",\"scheduler_prefilling_slots\":" << m.scheduler.prefilling_slots
+           << ",\"scheduler_total_completed\":" << m.scheduler.total_completed
+           << ",\"scheduler_total_failed\":" << m.scheduler.total_failed
+           << ",\"scheduler_total_cancelled\":" << m.scheduler.total_cancelled
+           << ",\"scheduler_total_admitted\":" << m.scheduler.total_admitted
+           << ",\"scheduler_total_batch_steps\":" << m.scheduler.total_batch_steps
+           << ",\"scheduler_max_concurrent_batch\":" << m.scheduler.max_concurrent_batch_observed
+           << "}";
+        send_http_response(fd, 200, "OK", "application/json", js.str());
         return;
     }
 
@@ -1444,10 +1542,14 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
     oss << "# HELP " << ns << "_decode_tokens_per_second Latest request decode throughput (tok/s)\n"
         << "# TYPE " << ns << "_decode_tokens_per_second gauge\n"
         << ns << "_decode_tokens_per_second " << m.last_decode_tok_s << "\n"
+        << "# HELP " << ns << "_avg_decode_tokens_per_second Average decode throughput over measured decode requests (tok/s)\n"
+        << "# TYPE " << ns << "_avg_decode_tokens_per_second gauge\n"
         << ns << "_avg_decode_tokens_per_second " << m.avg_decode_tok_s << "\n"
         << "# HELP " << ns << "_prefill_tokens_per_second Latest completed request uncached prefill throughput (tok/s)\n"
         << "# TYPE " << ns << "_prefill_tokens_per_second gauge\n"
         << ns << "_prefill_tokens_per_second " << m.last_prefill_tok_s << "\n"
+        << "# HELP " << ns << "_avg_prefill_tokens_per_second Average uncached prefill throughput over measured prefills (tok/s)\n"
+        << "# TYPE " << ns << "_avg_prefill_tokens_per_second gauge\n"
         << ns << "_avg_prefill_tokens_per_second " << m.avg_prefill_tok_s << "\n"
         << "# HELP " << ns << "_mtp_acceptance_rate MTP speculative decoding draft acceptance rate\n"
         << "# TYPE " << ns << "_mtp_acceptance_rate gauge\n"
@@ -1675,6 +1777,20 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
             req.sampling.ignore_eos = v2->b_val;
         }
     }
+    auto parse_stop = [&](const char* key) {
+        const json::Value* sv = root.get(key);
+        if (!sv && sp_obj && sp_obj->is_object()) sv = sp_obj->get(key);
+        if (!sv) return;
+        if (sv->is_string()) {
+            if (!sv->s_val.empty()) req.sampling.stop.push_back(sv->s_val);
+        } else if (sv->is_array()) {
+            for (const auto& x : sv->a_val) {
+                if (x.is_string() && !x.s_val.empty()) req.sampling.stop.push_back(x.s_val);
+            }
+        }
+    };
+    parse_stop("stop");
+    parse_stop("stop_sequences");
 
     const bool want_echo = root.has("echo") && root.at("echo").as_bool(false);
     bool want_logprobs = false;
@@ -1842,6 +1958,16 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
         }, stats);
         const bool client_gone = is_client_disconnected(fd);
         if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
+        std::string generated_text;
+        std::string matched_stop;
+        bool seq_stopped = false;
+        if (!client_gone && stats.error.empty()) {
+            generated_text = tokenizer_.decode(generated_ids, /*skip_special_tokens=*/false);
+            if (!req.sampling.stop.empty()) {
+                seq_stopped = truncate_at_stop(generated_text, req.sampling.stop, matched_stop);
+                if (seq_stopped) stats.finish_reason = "stop";
+            }
+        }
         if (!client_gone && stats.error.empty() && stats.completion_tokens == 0 && stats.finish_reason == "stop") {
             // EOS generated on step 1 still counts as 1 completion token in OpenAI /v1/completions.
             stats.completion_tokens = 1;
@@ -1854,7 +1980,7 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
             return;
         }
 
-        std::string text = tokenizer_.decode(generated_ids, /*skip_special_tokens=*/false);
+        std::string text = std::move(generated_text);
         if (want_echo && !raw_prompt_text.empty()) text = raw_prompt_text + text;
 
         std::string resp;
@@ -1889,6 +2015,9 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
     std::string piece;
     std::string sse_buf;
     sse_buf.reserve(chunk_hdr.size() + 256);
+    StopSequenceMatcher stop_matcher(req.sampling.stop);
+    bool seq_stopped = false;
+    std::string matched_stop;
 
     auto emit_text = [&](std::string_view txt) {
         if (!client_ok || txt.empty()) return;
@@ -1906,12 +2035,42 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
         if (token_id == tokenizer_.special().eos && !req.sampling.ignore_eos) return false;
         piece.clear();
         utf8.push(tokenizer_.token_bytes(token_id, /*skip_special_tokens=*/false), piece);
-        if (!piece.empty()) emit_text(piece);
+        if (!piece.empty()) {
+            std::string out;
+            const bool hit = stop_matcher.feed(piece, out);
+            if (!out.empty()) emit_text(out);
+            if (hit) {
+                seq_stopped = true;
+                matched_stop = stop_matcher.matched();
+                return false;
+            }
+        }
         return client_ok;
     }, stats);
 
     if (is_client_disconnected(fd)) client_ok = false;
     if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
+    if(!seq_stopped && stats.error.empty()) {
+        piece.clear();
+        utf8.flush(piece);
+        if (!piece.empty()) {
+            std::string out;
+            const bool hit = stop_matcher.feed(piece, out);
+            if (!out.empty()) emit_text(out);
+            if (hit) { seq_stopped = true; matched_stop = stop_matcher.matched(); }
+        }
+        if (!seq_stopped) {
+            std::string tail;
+            stop_matcher.flush(tail);
+            if (!tail.empty()) emit_text(tail);
+        }
+    }
+    if (seq_stopped) {
+        stats.finish_reason = "stop";
+        stats.cancelled = false;
+    } else if (!client_ok && stats.error.empty()) {
+        stats.cancelled = true;
+    }
     record_metrics(stats, req.request_id);
 
     if (!stats.error.empty()) {
@@ -1924,10 +2083,6 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
         }
         return;
     }
-
-    piece.clear();
-    utf8.flush(piece);
-    if (!piece.empty()) emit_text(piece);
 
     if (client_ok) {
         std::string finish_chunk =
@@ -2189,6 +2344,16 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
             return running_.load(std::memory_order_relaxed);
         }, stats);
         if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
+        ParsedAssistantOutput parsed;
+        std::string matched_stop;
+        bool seq_stopped = false;
+        if (stats.error.empty()) {
+            parsed = tokenizer_.parse_assistant_output(generated_ids);
+            if (!parsed.content.empty() && !req.sampling.stop.empty()) {
+                seq_stopped = truncate_at_stop(parsed.content, req.sampling.stop, matched_stop);
+                if (seq_stopped) stats.finish_reason = "stop";
+            }
+        }
         record_metrics(stats, req.request_id);
         if (is_client_disconnected(fd)) return;
 
@@ -2197,8 +2362,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
             return;
         }
 
-        ParsedAssistantOutput parsed = tokenizer_.parse_assistant_output(generated_ids);
-        std::string finish_reason = !parsed.tool_calls.empty() ? "tool_calls" : stats.finish_reason;
+        std::string finish_reason = seq_stopped ? "stop" : (!parsed.tool_calls.empty() ? "tool_calls" : stats.finish_reason);
 
         std::string resp;
         resp.reserve(512 + parsed.content.size() + parsed.reasoning.size());
@@ -2258,7 +2422,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     std::string sse_buf;
     sse_buf.reserve(chunk_prefix.size() + 256);
 
-    auto emit_event = [&](const StreamEvent& ev) {
+    auto emit_raw = [&](const StreamEvent& ev) {
         if (!client_ok) return;
         std::string delta_json = ToolCallStreamParser::format_openai_delta(ev);
         if (delta_json.empty()) return;
@@ -2269,16 +2433,51 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         sse_buf += ",\"finish_reason\":null}]}\n\n";
         client_ok = send_all(fd, sse_buf);
     };
+    auto emit_content = [&](std::string_view text) {
+        StreamEvent cev;
+        cev.kind = StreamEventKind::Content;
+        cev.text = text;
+        emit_raw(cev);
+    };
+    StopSequenceMatcher stop_matcher(req.sampling.stop);
+    bool seq_stopped = false;
+    std::string matched_stop;
+    auto emit_event = [&](const StreamEvent& ev) {
+        if (!client_ok || seq_stopped) return;
+        if (ev.kind == StreamEventKind::Content) {
+            std::string out;
+            const bool hit = stop_matcher.feed(ev.text, out);
+            if (!out.empty()) emit_content(out);
+            if (hit) { seq_stopped = true; matched_stop = stop_matcher.matched(); }
+            return;
+        }
+        std::string out;
+        stop_matcher.flush(out);
+        if (!out.empty()) emit_content(out);
+        emit_raw(ev);
+    };
 
     dispatch_generation(fd, req, [&](int32_t token_id) -> bool {
         if (!client_ok || !running_.load(std::memory_order_relaxed)) return false;
         if (token_id == tokenizer_.special().eos && !req.sampling.ignore_eos) return false;
         parser.feed_token(token_id, emit_event);
-        return client_ok;
+        return client_ok && !seq_stopped;
     }, stats);
 
     if (is_client_disconnected(fd)) client_ok = false;
     if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
+    if (stats.error.empty()) {
+        parser.finish(emit_event);
+        std::string tail;
+        stop_matcher.flush(tail);
+        if (!tail.empty()) emit_content(tail);
+    }
+    if (seq_stopped) {
+        stats.finish_reason = "stop";
+        stats.cancelled = false;
+    } else if (!client_ok && stats.error.empty()) {
+        stats.cancelled = true;
+    }
     record_metrics(stats, req.request_id);
 
     if (!stats.error.empty()) {
@@ -2292,10 +2491,8 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         return;
     }
 
-    parser.finish(emit_event);
-
     if (client_ok) {
-        std::string finish_reason = parser.has_tool_calls() ? "tool_calls" : stats.finish_reason;
+        std::string finish_reason = seq_stopped ? "stop" : (parser.has_tool_calls() ? "tool_calls" : stats.finish_reason);
         // 1. Final choice chunk with finish_reason
         std::string finish_chunk = chunk_prefix + "{},\"finish_reason\":" + json_quote(finish_reason) + "}]}";
         client_ok = send_sse_data(fd, finish_chunk);
@@ -2592,7 +2789,8 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
     GenerationStats stats;
     stats.prompt_tokens = prompt_toks;
     const int32_t probed_prefix = probe_prefix_match_tokens(req.prompt_ids);
-    auto map_stop_reason = [](const std::string& fr, bool has_tools) -> const char* {
+    auto map_stop_reason = [](const std::string& fr, bool has_tools, bool seq_stopped = false) -> const char* {
+        if (seq_stopped) return "stop_sequence";
         if (has_tools) return "tool_use";
         if (fr == "length") return "max_tokens";
         return "end_turn";
@@ -2606,6 +2804,16 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
             return running_.load(std::memory_order_relaxed);
         }, stats);
         if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
+        ParsedAssistantOutput parsed;
+        std::string matched_stop;
+        bool seq_stopped = false;
+        if (stats.error.empty()) {
+            parsed = tokenizer_.parse_assistant_output(generated_ids);
+            if (!parsed.content.empty() && !req.sampling.stop.empty()) {
+                seq_stopped = truncate_at_stop(parsed.content, req.sampling.stop, matched_stop);
+                if (seq_stopped) stats.finish_reason = "stop";
+            }
+        }
         record_metrics(stats, req.request_id);
         if (is_client_disconnected(fd)) return;
 
@@ -2614,8 +2822,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
             return;
         }
 
-        ParsedAssistantOutput parsed = tokenizer_.parse_assistant_output(generated_ids);
-        const char* stop_reason = map_stop_reason(stats.finish_reason, !parsed.tool_calls.empty());
+        const char* stop_reason = map_stop_reason(stats.finish_reason, !parsed.tool_calls.empty(), seq_stopped);
 
         std::string resp;
         resp.reserve(512 + parsed.content.size() + parsed.reasoning.size());
@@ -2644,7 +2851,8 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
                     ",\"input\":" + ensure_json_object(tc.arguments_json) + "}";
         }
         resp += "],\"stop_reason\":" + json_quote(stop_reason) +
-                ",\"stop_sequence\":null,\"usage\":{\"input_tokens\":" + std::to_string(stats.prompt_tokens) +
+                ",\"stop_sequence\":" + (seq_stopped ? json_quote(matched_stop) : std::string("null")) +
+                ",\"usage\":{\"input_tokens\":" + std::to_string(stats.prompt_tokens) +
                 ",\"cache_read_input_tokens\":" + std::to_string(std::max(0, stats.cached_prefix_tokens)) +
                 ",\"output_tokens\":" + std::to_string(stats.completion_tokens) + "}}";
         const int32_t cached_toks = std::max(0, stats.cached_prefix_tokens);
@@ -2682,7 +2890,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
     std::string sse_buf;
     sse_buf.reserve(512);
 
-    auto emit_event = [&](const StreamEvent& ev) {
+    auto emit_raw = [&](const StreamEvent& ev) {
         if (!client_ok) return;
         switch (ev.kind) {
             case StreamEventKind::Reasoning:
@@ -2745,16 +2953,51 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
                 break;
         }
     };
+    auto emit_content = [&](std::string_view text) {
+        StreamEvent cev;
+        cev.kind = StreamEventKind::Content;
+        cev.text = text;
+        emit_raw(cev);
+    };
+    StopSequenceMatcher stop_matcher(req.sampling.stop);
+    bool seq_stopped = false;
+    std::string matched_stop;
+    auto emit_event = [&](const StreamEvent& ev) {
+        if (!client_ok || seq_stopped) return;
+        if (ev.kind == StreamEventKind::Content) {
+            std::string out;
+            const bool hit = stop_matcher.feed(ev.text, out);
+            if (!out.empty()) emit_content(out);
+            if (hit) { seq_stopped = true; matched_stop = stop_matcher.matched(); }
+            return;
+        }
+        std::string out;
+        stop_matcher.flush(out);
+        if (!out.empty()) emit_content(out);
+        emit_raw(ev);
+    };
 
     dispatch_generation(fd, req, [&](int32_t token_id) -> bool {
         if (!client_ok || !running_.load(std::memory_order_relaxed)) return false;
         if (token_id == tokenizer_.special().eos && !req.sampling.ignore_eos) return false;
         parser.feed_token(token_id, emit_event);
-        return client_ok;
+        return client_ok && !seq_stopped;
     }, stats);
 
     if (is_client_disconnected(fd)) client_ok = false;
     if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
+    if (stats.error.empty()) {
+        parser.finish(emit_event);
+        std::string tail;
+        stop_matcher.flush(tail);
+        if (!tail.empty()) emit_content(tail);
+    }
+    if (seq_stopped) {
+        stats.finish_reason = "stop";
+        stats.cancelled = false;
+    } else if (!client_ok && stats.error.empty()) {
+        stats.cancelled = true;
+    }
     record_metrics(stats, req.request_id);
 
     if (!stats.error.empty()) {
@@ -2767,14 +3010,14 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         return;
     }
 
-    parser.finish(emit_event);
     close_block();
 
     if (client_ok) {
-        const char* stop_reason = map_stop_reason(stats.finish_reason, parser.has_tool_calls());
+        const char* stop_reason = map_stop_reason(stats.finish_reason, parser.has_tool_calls(), seq_stopped);
         std::string md =
             "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":" + json_quote(stop_reason) +
-            ",\"stop_sequence\":null},\"usage\":{\"input_tokens\":" + std::to_string(stats.prompt_tokens) +
+            ",\"stop_sequence\":" + (seq_stopped ? json_quote(matched_stop) : std::string("null")) +
+            "},\"usage\":{\"input_tokens\":" + std::to_string(stats.prompt_tokens) +
             ",\"cache_read_input_tokens\":" + std::to_string(std::max(0, stats.cached_prefix_tokens)) +
             ",\"output_tokens\":" + std::to_string(stats.completion_tokens) + "}}";
         send_anthropic_sse(fd, "message_delta", md);

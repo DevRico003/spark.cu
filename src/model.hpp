@@ -1,6 +1,8 @@
 #pragma once
 
 #include "config.hpp"
+#include "env_utils.hpp"
+#include "prefill_chunk.hpp"
 #include "draft_context.hpp"
 #include "safetensors.hpp"
 #include "scratch_policy.hpp"
@@ -15,6 +17,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -297,7 +300,9 @@ struct EngineOptions {
     // Convenience preset factory: "exact" | "fp8" | "turbo" | "e32" | "ultra" | "hyper"
     static EngineOptions from_preset(const std::string& name) {
         EngineOptions o;
-        if (name == "fp8") {
+        if (name == "exact") {
+            return o;
+        } else if (name == "fp8") {
             o.quant_gdp = WeightDType::FP8; o.quant_latent = WeightDType::FP8; o.quant_lm_head = WeightDType::FP8;
             o.use_h2_moe = true; o.use_h2_fp8 = true; o.draft_head = DraftHeadMode::W2;
             o.use_fp8_prefill = true; o.use_w4a4_moe_prefill = true;
@@ -598,8 +603,10 @@ struct EngineOptions {
         } else if (name == "v12-turbo") {
             // V12-Turbo NonMoE Hessian-FITQ + Native MXFP4 MoE Champion:
             //   - Pair with --fitq-eora v11_fitq_nonmoe_hessian_patch.bin (1.15 GiB VRAM; MoE stays native MXFP4)
-            //   - Includes all V12-Crown prefill, PA-MoE-Spec, PA-aware EVICT + Rate Bandit, and M<=32 decode wins!
+            //   - Includes all V12-Crown prefill, PA-aware EVICT + Rate Bandit, and M<=32 decode wins!
             o = from_preset("v11-turbo");
+        } else {
+            throw std::invalid_argument("unknown preset: " + name);
         }
         return o;
     }
@@ -615,7 +622,6 @@ struct BatchStepIn {
     int mtp_pos = 0;            // Current logical MTP KV position for this slot
     float temperature = 0.0f;   // 0 = greedy; > 0 = Top-512 stochastic extraction
     float min_p = 0.0f;
-    uint64_t seed = 0;
     bool allow_shortlist = true;
     int32_t bias_token_id = -1; // Optional Think-Guard logit bias token ID (e.g. [/THINK])
     float bias_value = 0.0f;    // Additive logit bias applied before argmax / Top-512
@@ -1121,25 +1127,13 @@ public:
     //   - Supports per-slot Think-Guard logit bias & mixed greedy / stochastic requests!
     int batch_mtp_k_draft(int B, int max_kv_pos = 0) const {
         if (B >= 5) {
-            static const int b8_k = []() {
-                const char* e = std::getenv("SPARK_V107_B8_K");
-                return e ? std::max(1, std::min(3, std::atoi(e))) : 1;
-            }();
-            static const int b8_long_ctx = []() {
-                const char* e = std::getenv("SPARK_V107_B8_LONG_CTX");
-                return e ? std::atoi(e) : 32768;
-            }();
+            static const int b8_k = std::max(1, std::min(3, env_int("SPARK_V107_B8_K", 1)));
+            static const int b8_long_ctx = env_int("SPARK_V107_B8_LONG_CTX", 32768);
             return (B <= 8 && max_kv_pos <= b8_long_ctx) ? std::min(b8_k, batch_mtp_max_k(B)) : 1;
         }
         if (B == 4) {
-            static const int b4_k = []() {
-                const char* e = std::getenv("SPARK_V107_B4_K");
-                return e ? std::max(1, std::min(3, std::atoi(e))) : 2;
-            }();
-            static const int b4_long_ctx = []() {
-                const char* e = std::getenv("SPARK_V107_B4_LONG_CTX");
-                return e ? std::atoi(e) : 4096;
-            }();
+            static const int b4_k = std::max(1, std::min(3, env_int("SPARK_V107_B4_K", 2)));
+            static const int b4_long_ctx = env_int("SPARK_V107_B4_LONG_CTX", 4096);
             return (max_kv_pos > b4_long_ctx) ? 1 : std::min(b4_k, batch_mtp_max_k(B));
         }
         if (B >= 3 && opts_.batch_mtp_depth >= 1 && opts_.batch_mtp_depth <= 3) return opts_.batch_mtp_depth;
@@ -1870,12 +1864,7 @@ private:
     static constexpr int kIdxCandCap = 8192;   // candidate arena per row (compact-select template caps at 8192)
     static constexpr int kIdxPilotStride = 3328; // round_up_64(max(256, 524288/160))
     int effective_prefill_chunk() const {
-        static const int env_chunk = []() {
-            const char* e = std::getenv("SPARK_PREFILL_CHUNK");
-            return e ? std::atoi(e) : 0;
-        }();
-        if (env_chunk >= 4096 && env_chunk <= 32768) return env_chunk;
-        return opts_.use_prefill_v8 ? 32768 : 4096;
+        return chonk::effective_prefill_chunk(opts_.use_prefill_v8 ? kPrefillChunkSize : 4096);
     }
     static constexpr size_t kPrefillWMaxElems = 18560ULL * 3072ULL; // 108.75 MiB reusable BF16 Tensor Core weight buf
     int max_batch_tokens_ = 64;

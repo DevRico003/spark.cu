@@ -17,6 +17,7 @@
 //        reverse CTA scheduling, zero Indexer / zero TopK / zero indirection for rows 0..2047!)
 //      - Sparse 16-head-shared BF16 TC MQA for rows 2048..T-1
 
+#include "env_utils.hpp"
 #include "kernels_mxfp4.cuh"
 #include "kernels_fp8.cuh"
 #include "kernels_dsa.cuh"
@@ -4924,10 +4925,7 @@ inline void launch_dsa_indexer_score_tc_prefill_v107(
 //     - Gated by SPARK_V107_DSA_U8_IDX (default 1). ZERO cp.async.*.L2::cache_hint!
 // ============================================================================
 inline int spark_v107_dsa_u8_idx_enabled() {
-    static const int v = []() {
-        const char* e = std::getenv("SPARK_V107_DSA_U8_IDX");
-        return e ? std::atoi(e) : 1;
-    }();
+    static const int v = env_int("SPARK_V107_DSA_U8_IDX", 1);
     return v;
 }
 
@@ -13408,10 +13406,7 @@ inline void launch_dsa_sparse_mqa_fp8_qmma_v107(
     int q_row_stride = 4096,
     int kv_len = 0) {
     if (T_sparse <= 0) return;
-    static const int v107_dsa_mqa_opt = []() {
-        const char* e = std::getenv("SPARK_V107_DSA_MQA_OPT");
-        return e ? std::atoi(e) : 1;
-    }();
+    static const int v107_dsa_mqa_opt = env_int("SPARK_V107_DSA_MQA_OPT", 1);
     if (v107_dsa_mqa_opt != 0) {
         if (page_table == nullptr) {
             dsa_sparse_mqa_fp8_qmma_v107_opt_kernel<false, false><<<T_sparse, 128, 0, stream>>>(
@@ -13445,10 +13440,7 @@ inline bool launch_dsa_sparse_mqa_fp8_qmma_v107_mxfp8(
     int q_row_stride = 4096,
     int kv_len = 0) {
     if (T_sparse <= 0) return true;
-    static const int v107_dsa_mqa_opt = []() {
-        const char* e = std::getenv("SPARK_V107_DSA_MQA_OPT");
-        return e ? std::atoi(e) : 1;
-    }();
+    static const int v107_dsa_mqa_opt = env_int("SPARK_V107_DSA_MQA_OPT", 1);
     if (v107_dsa_mqa_opt == 0 || !O_e4m3_out || !O_sf_swiz_out) return false;
     if (page_table == nullptr) {
         dsa_sparse_mqa_fp8_qmma_v107_opt_kernel<false, true><<<T_sparse, 128, 0, stream>>>(

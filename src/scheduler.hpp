@@ -227,10 +227,6 @@ public:
     // Signal mid-stream client disconnect / cancellation (thread-safe, lock-free atomic flag).
     void cancel();
 
-    bool is_cancelled() const { return !state_->client_alive.load(std::memory_order_acquire); }
-    bool is_finished() const { return state_->finished.load(std::memory_order_acquire); }
-    uint64_t seq() const { return state_->seq; }
-
     // Stream tokens on the caller's thread (e.g., HTTP handler thread) immediately as they arrive.
     // If `emit_token(tok)` returns false, or optional `is_client_alive()` returns false while
     // waiting/streaming (e.g. client TCP disconnect during queue, prefill, or non-streaming),
@@ -331,6 +327,7 @@ private:
     };
 
     void scheduler_loop();
+    void fail_prompt_logprobs_queue(const std::string& reason);
     void wake_loop();
     // failed=true marks a backend/server-side failure (counted apart from completed/cancelled).
     void finish_slot(ActiveSlot& slot, const char* reason, bool cancelled, bool failed = false);

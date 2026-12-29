@@ -277,6 +277,43 @@ void test_json_round_trip() {
     std::printf("[PASS] Test 5: JSON round-trip (raw UTF-8 and ensure_ascii UTF-16 escapes)\n");
 }
 
+void test_strict_grammar_and_depth() {
+    // Trailing characters are rejected.
+    CHECK(parse_throws("{}\n{}"));
+    CHECK(parse_throws("true false"));
+    CHECK(parse_throws("123abc"));
+
+    // Malformed numbers are rejected.
+    CHECK(parse_throws("-"));
+    CHECK(parse_throws("1."));
+    CHECK(parse_throws(".5"));
+    CHECK(parse_throws("1e"));
+    CHECK(parse_throws("1e+"));
+    CHECK(parse_throws("01"));
+    CHECK(!parse_throws("0"));
+    CHECK(!parse_throws("-0"));
+    CHECK(!parse_throws("1.25e-3"));
+
+    // Unescaped control characters are rejected.
+    CHECK(parse_throws(std::string("\"a\nb\"", 5)));
+    CHECK(parse_throws(std::string("\"a\x01b\"")));
+    CHECK(!parse_throws("\"a\\nb\""));
+
+    // Nesting depth limit prevents stack exhaustion.
+    std::string deep;
+    for (int i = 0; i < 300; ++i) deep.push_back('[');
+    deep.push_back('0');
+    for (int i = 0; i < 300; ++i) deep.push_back(']');
+    CHECK(parse_throws(deep));
+    std::string ok;
+    for (int i = 0; i < 200; ++i) ok.push_back('[');
+    ok.push_back('0');
+    for (int i = 0; i < 200; ++i) ok.push_back(']');
+    CHECK(!parse_throws(ok));
+
+    std::printf("[PASS] Test 6: strict JSON grammar, control chars, trailing data and depth limit\n");
+}
+
 } // namespace
 
 int main() {
@@ -285,6 +322,7 @@ int main() {
     test_lone_low_surrogates();
     test_bmp_boundaries_and_malformed_escapes();
     test_json_round_trip();
+    test_strict_grammar_and_depth();
     std::printf("ALL JSON_MIN TESTS PASSED!\n");
     return 0;
 }

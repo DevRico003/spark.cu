@@ -10,6 +10,7 @@
 //   - Exact Top-64/128 -> Top-32 extraction from FP8 rescored logits (< 2 us) + 2-pass FP32 fallback
 //   - GPU CandidateSelector (rank=256 bilinear pair scorer, CUDA-Graph-safe device T>=0 & seed)
 
+#include "env_utils.hpp"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -1134,13 +1135,10 @@ __device__ __forceinline__ void dflash_fp8x4_to_f32x4(
 //       tokens AND Q_GRP Q-heads (64x less KV BW on q=16,kv=2; 16x less on q=24,kv=8!).
 //     - Splits context KV across num_splits CTAs (fixed grid -> 100% CUDA-Graph safe, 48 CTAs on GB10!).
 //     - Exact per-token sliding window (kv_start(b)) & causal/non-causal noise mask!
-//     - Env toggle: SPARK_V11_DFLASH_SHARED_KV=1 (default 1; 0 reverts to per-token kernel).
+//     - Env toggle: SPARK_V11_DFLASH_SHARED_KV=1 (default 0; 1 enables shared-KV kernel).
 // ---------------------------------------------------------------------------
 inline bool dflash_shared_kv_enabled() {
-    static const bool en = []() {
-        const char* e = std::getenv("SPARK_V11_DFLASH_SHARED_KV");
-        return (e != nullptr) ? (std::atoi(e) != 0) : false;
-    }();
+    static const bool en = env_bool("SPARK_V11_DFLASH_SHARED_KV", false);
     return en;
 }
 

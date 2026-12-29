@@ -10,6 +10,7 @@
 #include "vision.hpp"
 #include "prefix_plan.hpp"
 #include "env_utils.hpp"
+#include "prefill_chunk.hpp"
 #include "content_hint.hpp"
 #include "cpu_affinity.hpp"
 
@@ -41,7 +42,6 @@ static std::atomic<bool> g_stop_requested{false};
 using chonk::env_bool;
 using chonk::env_int;
 using chonk::env_float;
-using chonk::env_is_set;
 
 // Cap a decode round to both max_tokens and the remaining Think-Guard budget so a
 // multi-token/speculative round can never cross the hard thinking budget. If it
@@ -104,7 +104,7 @@ static void build_top512_probs(
 
     int order[512];
     for (int i = 0; i < 512; ++i) order[i] = i;
-    int k = (sp.top_k > 0 && sp.top_k < 512) ? sp.top_k : 256;
+    int k = (sp.top_k > 0) ? std::min<int>(512, sp.top_k) : 512;
     std::partial_sort(order, order + k, order + 512,
                       [&](int a, int b) { return vals[a] > vals[b]; });
 
@@ -1258,7 +1258,7 @@ public:
 
             if (cur_off == 0) {
                 ss.reset_fields();
-                ss.rng.seed(sampling.seed ? static_cast<uint64_t>(sampling.seed)
+                ss.rng.seed(sampling.seed >= 0 ? static_cast<uint64_t>(sampling.seed)
                                           : (static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
                                              (slot_id * 0x517cc1b727220a95ULL)));
 
@@ -1571,7 +1571,7 @@ public:
                     auto& ss = slots_[s];
                     ss.reset_fields();
                     ss.sam.attach_global(eng_.options().enable_global_sam ? &global_sam_ : nullptr);
-                    ss.rng.seed(sp.seed ? static_cast<uint64_t>(sp.seed)
+                    ss.rng.seed(sp.seed >= 0 ? static_cast<uint64_t>(sp.seed)
                                         : (static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^ (s * 0x517cc1b727220a95ULL)));
 
                     int32_t first_tok = argmax_out[c];
@@ -1645,8 +1645,10 @@ public:
             }
             auto& ss = slots_[slot_id];
             ss.reset_fields();
-            ss.rng.seed(sampling.seed ? static_cast<uint64_t>(sampling.seed)
-                                      : (static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^ (slot_id * 0x517cc1b727220a95ULL)));
+            ss.rng.seed(sampling.seed >= 0
+                            ? static_cast<uint64_t>(sampling.seed)
+                            : (static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
+                               (slot_id * 0x517cc1b727220a95ULL)));
 
             // `key_ids` is what the prefix cache compares: `eff_ids` with [IMG] tokens replaced by content ids.
             // Without images it stays empty and `eff_ids` itself is the key.
@@ -2117,6 +2119,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                ss.observe_content_hint(tok_, emitted, n_emit);
                 eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, m_ver);
                 ss.mtp_pos += ss.n_sync;
                 for (int j = 0; j < n_emit; ++j) {
@@ -2170,6 +2173,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                ss.observe_content_hint(tok_, emitted, n_emit);
                 eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, k_drafted + 1);
                 eng_.peagle3_sync_slot(sd.slot_id, n_emit, ss.peagle3_ctx_len,
                                        eng_.peagle3_is_ar() ? verify_toks : nullptr, true);
@@ -2658,6 +2662,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                ss.observe_content_hint(tok_, emitted, n_emit);
 
                 int win_node = alt_won ? ((n_emit >= 2) ? alt_idx : 0) : (n_emit - 1);
                 const uint32_t tree_path = (alt_won && n_emit >= 2) ? (static_cast<uint32_t>(alt_idx) << 4) : 0u;
@@ -2719,6 +2724,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                ss.observe_content_hint(tok_, emitted, n_emit);
                 const int win_node = (n_emit >= 1 && commit_idx[n_emit - 1] >= 0) ? commit_idx[n_emit - 1] : 0;
                 // Truncate accepted_path to n_emit nibbles if clamped by max_rem/EOS
                 const uint32_t trunc_mask = (n_emit >= 3) ? 0xFFFu : ((n_emit == 2) ? 0xFFu : 0xFu);
@@ -2784,6 +2790,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                ss.observe_content_hint(tok_, emitted, n_emit);
                 int win_node = alt_won ? ((n_emit >= 2) ? 4 : 0) : (n_emit - 1);
                 const uint32_t tree_path = (alt_won && n_emit >= 2) ? (4u << 4) : 0u;
                 eng_.commit_gdp_tree_slot(sd.slot_id, n_emit, tree_path, win_node, 5);
@@ -3043,6 +3050,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                ss.observe_content_hint(tok_, emitted, n_emit);
                 if (used_tree == 0) {
                     eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, 5);
                 } else {
@@ -3118,6 +3126,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                ss.observe_content_hint(tok_, emitted, n_emit);
                 eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, k_drafted + 1);
                 ss.mtp_pos += ss.n_sync;
                 for (int j = 0; j < n_emit; ++j) {
@@ -3213,6 +3222,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                ss.observe_content_hint(tok_, emitted, n_emit);
                 eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, eff_k + 1);
                 ss.mtp_pos += ss.n_sync;
                 for (int j = 0; j < n_emit; ++j) {
@@ -4060,6 +4070,8 @@ int main(int argc, char** argv) {
     std::string model_id = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
     std::string metrics_namespace = "spark_cu";
     chonk::EngineOptions opts;
+    std::vector<std::string> reordered_args_storage;
+    std::vector<char*> reordered_argv_storage;
     bool set_fast_lm = false, val_fast_lm = false;
     bool set_max_mtp = false; int val_max_mtp = 0;
     bool set_mtp_conf = false; float val_mtp_conf = 0.38f;
@@ -4152,6 +4164,42 @@ int main(int argc, char** argv) {
     bool set_v11_pf_wht16_shadows = false; bool val_v11_pf_wht16_shadows = false;
     bool canonical_tools = false; bool set_canonical_tools = false;
 
+    // Apply --preset before all other flags regardless of argument order. Validate every
+    // preset name up front and move only the final preset pair to the front (last wins).
+    {
+        int last_preset = -1;
+        for (int i = 1; i < argc; ++i) {
+            if (std::string_view(argv[i]) == "--preset" && i + 1 < argc) {
+                try {
+                    (void)chonk::EngineOptions::from_preset(argv[i + 1]);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "ERROR: %s\n", e.what());
+                    return 1;
+                }
+                last_preset = i;
+                ++i;
+            }
+        }
+        if (last_preset > 0) {
+            std::vector<std::string> reordered;
+            reordered.reserve(static_cast<size_t>(argc) + 1);
+            reordered.emplace_back(argv[0]);
+            reordered.emplace_back("--preset");
+            reordered.emplace_back(argv[last_preset + 1]);
+            for (int i = 1; i < argc; ++i) {
+                if (i == last_preset || i == last_preset + 1) continue;
+                if (std::string_view(argv[i]) == "--preset" && i + 1 < argc) { ++i; continue; }
+                reordered.emplace_back(argv[i]);
+            }
+            reordered_args_storage = std::move(reordered);
+            reordered_argv_storage.clear();
+            reordered_argv_storage.reserve(reordered_args_storage.size() + 1);
+            for (auto& arg : reordered_args_storage) reordered_argv_storage.push_back(arg.data());
+            reordered_argv_storage.push_back(nullptr);
+            argc = static_cast<int>(reordered_args_storage.size());
+            argv = reordered_argv_storage.data();
+        }
+    }
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
@@ -4710,9 +4758,8 @@ int main(int argc, char** argv) {
             sched_cfg.special_ids = tokenizer.special();
             sched_cfg.enable_think_guard = enable_think_guard;
             sched_cfg.prefill_chunk_tokens = chonk::kDefaultPrefillChunkTokens;
-            {
-                const int v = env_int("SPARK_PREFILL_CHUNK", 0);
-                if (v >= 2048 && v <= 32768) sched_cfg.prefill_chunk_tokens = v;
+            if (const int v = chonk::parse_prefill_chunk_env(); v > 0) {
+                sched_cfg.prefill_chunk_tokens = v;
             }
             sched_cfg.prefill_token_budget_per_tick = sched_cfg.prefill_chunk_tokens;
             sched_cfg.is_paragraph_boundary = [&](int32_t tok) {
@@ -4751,7 +4798,7 @@ int main(int argc, char** argv) {
             std::string serr;
             int bound = server.start(&serr);
             if (bound <= 0) { sched.stop(); throw std::runtime_error("HttpServer start failed: " + serr); }
-            std::printf("[spark.cu v12.0.0-rc1] Serving %s on http://%s:%d\n"
+            std::printf("[spark.cu v12.0.0-rc2] Serving %s on http://%s:%d\n"
                         "  Engine  : B=1..%d continuous batch | MTP=%d (eagle3_3tap=%d, dyn_morph=%d, morph=%d(tau=%.2f), while=%d, spec_tree=%d, dyn_max=%d, conf=%.2f, sam=K31:%d, bmtp_max=%d) | PEagle3=%d(B=%d,ar=%d) | DFlash2=%d(B=%d,%s) | DFlashV10=%d | max_seq=%d | kv_pool=%d tok | prefix_slots=%d\n"
                         "  Weights : gdp=%s(wo_fp8=%d,kl_arb=%d) dsa=%s sh=%s dn=%s lat=%s lm=%s(fast=%d) router=%s sym_int4=%d mtp=%s(moe=%s,k=%d,fp8kv=%d) moe=%s(k_min=%d,sched=%d,mass=%.3f,ratio=%.3f,dual=%d,mxfp4_s2=%d,keep_pf=%d) | draft=%d(vocab=%d)\n"
                         "  V9/V10  : fitq=%d(nm=%d,w1=%d,w2=%d,c=%.2f,maxM=%d) qtip_w1=%d(c=%.2f) w1_bp_c=%.2f(cs=%.2f,inp=%d) gdp_fp16=%d sh_w2_v10=%d w2_det=%d bushy5=%d dosa10=%d sp24=%d | w1_spec_c=%.2f(tau=%.2f,r1=%d) wo_topk=%d gdp_fp8s=%d(fuse_on=%d) w2_c4=%d w2_mlp768=%d | sparse_w2=%d(tau=%.3f) gdp_v8=%d pdl=%d prefill_v8=%d dsa_v8=%d vmm_kv=%d mtp_kv_ref=%d gpu_lev=%d | fp8_pf=%d nvfp4_pf=%d w4a4_pf=%d\n"

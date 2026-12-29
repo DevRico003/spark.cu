@@ -1,5 +1,6 @@
 #include "../src/content_hint.hpp"
 #include "../src/env_utils.hpp"
+#include "../src/prefill_chunk.hpp"
 #include "../src/mxfp8_chunk.hpp"
 
 #include <cassert>
@@ -91,6 +92,15 @@ int main() {
         h.observe(35, text, 1, decode);
         assert(h.checked && !h.json_promote_pending);
     }
+
+    // SPARK_PREFILL_CHUNK: single range [2048..32768], empty/invalid means unset.
+    assert(parse_prefill_chunk_value(nullptr) == 0);
+    assert(parse_prefill_chunk_value("") == 0);
+    assert(parse_prefill_chunk_value("1024") == 0);
+    assert(parse_prefill_chunk_value("2048") == 2048);
+    assert(parse_prefill_chunk_value("16384") == 16384);
+    assert(parse_prefill_chunk_value("32768") == 32768);
+    assert(parse_prefill_chunk_value("65536") == 0);
 
     std::puts("test_v11_env_chunk: ALL PASSED");
     return 0;

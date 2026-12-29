@@ -110,6 +110,9 @@ public:
         skip_ws();
         Value v = parse_value();
         skip_ws();
+        if (pos_ != len_) {
+            throw std::runtime_error("json: trailing characters at offset " + std::to_string(pos_));
+        }
         return v;
     }
 
@@ -117,6 +120,8 @@ private:
     const char* data_;
     size_t len_;
     size_t pos_;
+    size_t depth_ = 0;
+    static constexpr size_t kMaxDepth = 256;
 
     void skip_ws() {
         while (pos_ < len_) {
@@ -189,6 +194,7 @@ private:
                 return out;
             }
             if (c == '\\') break;
+            if (c < 0x20u) throw std::runtime_error("json: unescaped control character in string");
             ++pos_;
         }
         // Slow path with escape handling.
@@ -261,6 +267,9 @@ private:
                         throw std::runtime_error("json: invalid escape sequence");
                 }
             } else {
+                if (static_cast<unsigned char>(c) < 0x20u) {
+                    throw std::runtime_error("json: unescaped control character in string");
+                }
                 out.push_back(c);
             }
         }
@@ -271,16 +280,32 @@ private:
         size_t start = pos_;
         bool is_float = false;
         if (data_[pos_] == '-') ++pos_;
-        while (pos_ < len_ && data_[pos_] >= '0' && data_[pos_] <= '9') ++pos_;
+        if (pos_ >= len_ || data_[pos_] < '0' || data_[pos_] > '9') {
+            throw std::runtime_error("json: invalid number at offset " + std::to_string(start));
+        }
+        if (data_[pos_] == '0') {
+            ++pos_;
+            if (pos_ < len_ && data_[pos_] >= '0' && data_[pos_] <= '9') {
+                throw std::runtime_error("json: leading zero in number at offset " + std::to_string(start));
+            }
+        } else {
+            while (pos_ < len_ && data_[pos_] >= '0' && data_[pos_] <= '9') ++pos_;
+        }
         if (pos_ < len_ && data_[pos_] == '.') {
             is_float = true;
             ++pos_;
+            if (pos_ >= len_ || data_[pos_] < '0' || data_[pos_] > '9') {
+                throw std::runtime_error("json: missing fraction digits at offset " + std::to_string(start));
+            }
             while (pos_ < len_ && data_[pos_] >= '0' && data_[pos_] <= '9') ++pos_;
         }
         if (pos_ < len_ && (data_[pos_] == 'e' || data_[pos_] == 'E')) {
             is_float = true;
             ++pos_;
             if (pos_ < len_ && (data_[pos_] == '+' || data_[pos_] == '-')) ++pos_;
+            if (pos_ >= len_ || data_[pos_] < '0' || data_[pos_] > '9') {
+                throw std::runtime_error("json: missing exponent digits at offset " + std::to_string(start));
+            }
             while (pos_ < len_ && data_[pos_] >= '0' && data_[pos_] <= '9') ++pos_;
         }
         std::string tmp(data_ + start, pos_ - start);
@@ -297,6 +322,7 @@ private:
 
     Value parse_array() {
         next(); // '['
+        if (++depth_ > kMaxDepth) throw std::runtime_error("json: maximum nesting depth exceeded");
         Value v;
         v.type = Type::Array;
         skip_ws();
@@ -311,11 +337,13 @@ private:
             if (c == ']') break;
             if (c != ',') throw std::runtime_error("json: expected ',' or ']' in array");
         }
+        --depth_;
         return v;
     }
 
     Value parse_object() {
         next(); // '{'
+        if (++depth_ > kMaxDepth) throw std::runtime_error("json: maximum nesting depth exceeded");
         Value v;
         v.type = Type::Object;
         skip_ws();
@@ -334,6 +362,7 @@ private:
             if (c == '}') break;
             if (c != ',') throw std::runtime_error("json: expected ',' or '}' in object");
         }
+        --depth_;
         return v;
     }
 };

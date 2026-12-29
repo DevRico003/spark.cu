@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace chonk {
@@ -68,6 +69,7 @@ struct GenerationStats {
     int32_t cached_prefix_tokens = 0;
     bool think_guard_closed      = false;
     bool rep_guard_stopped       = false;
+    bool cancelled               = false;
 };
 
 // Callback invoked by engine for each generated token ID.
@@ -191,6 +193,8 @@ struct HttpServerConfig {
     size_t max_body_bytes = 32u * 1024u * 1024u;
     // V12: Canonicalize tool schemas & tool-call argument JSON keys for higher prefix-cache hit rates.
     bool canonical_tools = false;
+    // Per-recv socket read timeout for request headers/body (0 = no timeout).
+    int read_timeout_ms = 30000;
 };
 
 // V12 runtime controls for `--canonical-tools` and `X-Spark-Prefix-Match-Tokens` probing.
@@ -320,6 +324,8 @@ private:
     std::mutex inflight_mutex_;
     std::condition_variable inflight_cv_;
     int32_t inflight_handlers_ = 0;
+    std::mutex client_fds_mutex_;
+    std::unordered_set<int> client_fds_;
 
     // Metrics
     int64_t start_time_ms_ = 0;
@@ -332,6 +338,7 @@ private:
     uint64_t request_success_total_ = 0;
     std::map<std::string, uint64_t> finish_reason_counts_;
     double total_decode_ms_ = 0.0;
+    uint64_t decode_completion_tokens_ = 0;
     double last_prefill_tok_s_ = 0.0;
     double last_decode_tok_s_ = 0.0;
     MetricHistogram ttft_seconds_;
