@@ -1225,8 +1225,22 @@ void ContinuousBatchScheduler::scheduler_loop() {
                 dst.think_end_logit_bias = src.think_end_logit_bias;
                 dst.force_close_think = src.force_close_think;
             }
-            dst.remaining_think_tokens =
-                active[i].use_think_guard ? active[i].think_guard.remaining_think_tokens() : -1;
+            if (active[i].use_think_guard) {
+                const auto& tg = active[i].think_guard;
+                dst.remaining_think_tokens = tg.remaining_think_tokens();
+                if (!tg.in_thinking()) {
+                    const int32_t on_start = tg.remaining_think_budget_on_start();
+                    dst.think_start_token_id = (on_start >= 0) ? tg.config().think_start_id : -1;
+                    dst.think_budget_on_start = on_start;
+                } else {
+                    dst.think_start_token_id = -1;
+                    dst.think_budget_on_start = -1;
+                }
+            } else {
+                dst.remaining_think_tokens = -1;
+                dst.think_start_token_id = -1;
+                dst.think_budget_on_start = -1;
+            }
         }
 
         const uint64_t cur_b = static_cast<uint64_t>(n_act);

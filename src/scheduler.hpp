@@ -36,6 +36,12 @@ struct SlotDescriptor {
     // Remaining thinking tokens before the hard budget; >=0 caps multi-token rounds before commit
     // so the forced [/THINK] always starts and is fed in its own round. -1 = uncapped.
     int32_t remaining_think_tokens = -1;
+    // Pre-entry Think-Guard cap when not yet inside [THINK] under a finite budget (>=0,
+    // including 0 for enforce_zero_budget / reasoning_effort="none"): speculative backends
+    // truncate rounds containing `think_start_token_id` to at most `think_budget_on_start`
+    // tokens after it BEFORE committing GPU GDP/KV state. -1 = disabled / already in thinking.
+    int32_t think_start_token_id = -1;
+    int32_t think_budget_on_start = -1;
 };
 
 struct PrefillResult {
