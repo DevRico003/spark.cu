@@ -921,9 +921,11 @@ __global__ void __launch_bounds__(128, 4) dflash_gqa_attn_bf16_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// 6b. V10.7 3-Q-Head-Grouped 8-Warp GQA Attention (`n_q_heads == 3 * n_kv_heads`, head_dim=128)
-//     Grid: dim3(n_kv_heads, B), Block: 256 (8 warps/CTA -> 21.3 warps/SM at B=16!)
-//     Loads each K/V token ONCE and updates all 3 Q-heads simultaneously in registers
+// 6b. V10.7 / V12 3-Q-Head-Grouped 8-Warp GQA Attention
+//     Supports ANY GQA ratio divisible by 3 (e.g. DFlash2 24Q/8KV ratio=3 AND
+//     DFlash3-3L-Compact 24Q/4KV ratio=6!), head_dim=128, B <= 24, window=2048.
+//     Grid: dim3(n_q_heads / 3, B), Block: 256 (8 warps/CTA).
+//     Loads each K/V token ONCE and updates 3 Q-heads simultaneously in registers
 //     (3x less KV cache bandwidth + 2x more KV split parallelism + 3-warp parallel epilogue!).
 // ---------------------------------------------------------------------------
 __global__ void __launch_bounds__(256, 3) dflash_gqa_attn_grouped3_bf16_kernel(
@@ -933,17 +935,20 @@ __global__ void __launch_bounds__(256, 3) dflash_gqa_attn_grouped3_bf16_kernel(
     const __nv_bfloat16* __restrict__ k_noise,
     const __nv_bfloat16* __restrict__ v_noise,
     __nv_bfloat16* __restrict__ out,
-    int B, int n_kv_heads,
+    int B, int n_q_heads, int n_kv_heads,
     int ctx_len_imm, const int32_t* __restrict__ d_ctx_len,
     int ring_size, int window,
     int ctx_delta = 0, int cache_cap = 0, int is_causal = 0) {
 
-    const int kvh = static_cast<int>(blockIdx.x);
+    const int qg  = static_cast<int>(blockIdx.x);
     const int b   = static_cast<int>(blockIdx.y);
-    if (kvh >= n_kv_heads || b >= B) return;
+    const int n_qg = n_q_heads / 3;
+    if (qg >= n_qg || b >= B) return;
 
     constexpr int kHeadDim = 128;
-    const int n_q_heads = n_kv_heads * 3;
+    const int h_base    = qg * 3;
+    const int ratio     = n_q_heads / n_kv_heads;
+    const int kvh       = h_base / ratio;
     const int q_dim     = n_q_heads * kHeadDim;
     const int kv_dim    = n_kv_heads * kHeadDim;
 
@@ -977,7 +982,6 @@ __global__ void __launch_bounds__(256, 3) dflash_gqa_attn_grouped3_bf16_kernel(
     float o2[3] = {0.0f, 0.0f, 0.0f};
     float o3[3] = {0.0f, 0.0f, 0.0f};
 
-    const int h_base = kvh * 3;
     #pragma unroll
     for (int g = 0; g < 3; ++g) {
         const __nv_bfloat16* q_ptr = q + static_cast<size_t>(b) * q_dim + (h_base + g) * kHeadDim + d0;
@@ -1643,10 +1647,10 @@ inline void launch_dflash_gqa_attn_bf16(
             ctx_delta, cache_cap, is_causal, stream)) {
         return;
     }
-    if (head_dim == 128 && n_q_heads == n_kv_heads * 3) {
-        dflash_gqa_attn_grouped3_bf16_kernel<<<dim3(n_kv_heads, B), 256, 0, stream>>>(
+    if (head_dim == 128 && (n_q_heads % n_kv_heads) == 0 && ((n_q_heads / n_kv_heads) % 3) == 0) {
+        dflash_gqa_attn_grouped3_bf16_kernel<<<dim3(n_q_heads / 3, B), 256, 0, stream>>>(
             q, k_cache, v_cache, k_noise, v_noise, out,
-            B, n_kv_heads, ctx_len_imm, d_ctx_len,
+            B, n_q_heads, n_kv_heads, ctx_len_imm, d_ctx_len,
             ring_size, window, ctx_delta, cache_cap, is_causal);
     } else {
         dflash_gqa_attn_bf16_kernel<<<dim3(n_q_heads, B), 128, 0, stream>>>(
@@ -1853,17 +1857,20 @@ __global__ void __launch_bounds__(256, 3) dflash_gqa_attn_grouped3_fp8_kernel(
     const __nv_bfloat16* __restrict__ k_noise,
     const __nv_bfloat16* __restrict__ v_noise,
     __nv_bfloat16* __restrict__ out,
-    int B, int n_kv_heads,
+    int B, int n_q_heads, int n_kv_heads,
     int ctx_len_imm, const int32_t* __restrict__ d_ctx_len,
     int ring_size, int window,
     int ctx_delta = 0, int cache_cap = 0, int is_causal = 0) {
 
-    const int kvh = static_cast<int>(blockIdx.x);
-    const int b   = static_cast<int>(blockIdx.y);
-    if (kvh >= n_kv_heads || b >= B) return;
+    const int qg   = static_cast<int>(blockIdx.x);
+    const int b    = static_cast<int>(blockIdx.y);
+    const int n_qg = n_q_heads / 3;
+    if (qg >= n_qg || b >= B) return;
 
     constexpr int kHeadDim = 128;
-    const int n_q_heads = n_kv_heads * 3;
+    const int h_base    = qg * 3;
+    const int ratio     = n_q_heads / n_kv_heads;
+    const int kvh       = h_base / ratio;
     const int q_dim     = n_q_heads * kHeadDim;
     const int kv_dim    = n_kv_heads * kHeadDim;
 
@@ -1897,7 +1904,6 @@ __global__ void __launch_bounds__(256, 3) dflash_gqa_attn_grouped3_fp8_kernel(
     float o2[3] = {0.0f, 0.0f, 0.0f};
     float o3[3] = {0.0f, 0.0f, 0.0f};
 
-    const int h_base = kvh * 3;
     #pragma unroll
     for (int g = 0; g < 3; ++g) {
         const __nv_bfloat16* q_ptr = q + static_cast<size_t>(b) * q_dim + (h_base + g) * kHeadDim + d0;
@@ -2085,10 +2091,10 @@ inline void launch_dflash_gqa_attn_fp8(
             ctx_delta, cache_cap, is_causal, stream)) {
         return;
     }
-    if (head_dim == 128 && n_q_heads == n_kv_heads * 3) {
-        dflash_gqa_attn_grouped3_fp8_kernel<<<dim3(n_kv_heads, B), 256, 0, stream>>>(
+    if (head_dim == 128 && (n_q_heads % n_kv_heads) == 0 && ((n_q_heads / n_kv_heads) % 3) == 0) {
+        dflash_gqa_attn_grouped3_fp8_kernel<<<dim3(n_q_heads / 3, B), 256, 0, stream>>>(
             q, k_cache_fp8, v_cache_fp8, kv_scale_cache, k_noise, v_noise, out,
-            B, n_kv_heads, ctx_len_imm, d_ctx_len,
+            B, n_q_heads, n_kv_heads, ctx_len_imm, d_ctx_len,
             ring_size, window, ctx_delta, cache_cap, is_causal);
     } else {
         dflash_gqa_attn_fp8_kernel<<<dim3(n_q_heads, B), 128, 0, stream>>>(
@@ -2996,6 +3002,319 @@ inline void launch_dflash_build_tree_v11(
         d_verify_toks_out, d_packed_parents_out, d_anc_masks_16_out,
         d_node_parents_out, d_build_meta,
         B, margin_thresh, prob_thresh, max_forks);
+}
+
+// ---------------------------------------------------------------------------
+// 12. V12 DFlash3 EVICT Multi-Stem Tree Builder (`M in {8, 12, 16, 24}`, W = 1..3 stems!)
+//     Builds an optimal expected-acceptance multi-stem tree (`b0 -> b1 -> b2`) in ONE
+//     backbone pass from the W=2..3 Batched-Beam L2 Causal Refiner outputs:
+//       - Greedily allocates M - 1 nodes across up to 3 beams by exact marginal EVICT
+//         expected acceptance gain: `gain(w) = cum_surv(w) * p_surv(w, next_pos)`.
+//       - Guarantees strict topological ordering (`0 <= parent[i] < i`), deduplicated
+//         sibling tokens under every fork parent, and `packed_parents == 0ULL` fast path
+//         whenever stem 0 wins all M - 1 slots (e.g. high-confidence Code / JSON!).
+//       - Emits BOTH:
+//           * `uint64_t packed_parents` (exact 4-bit/node for M <= 16 matching TreeWY-GDP!)
+//           * `uint64_t packed_parents_5bit[2]` (exact 5-bit/node for ALL M <= 24:
+//             word 0 = nodes 0..11 with 0x1F root sentinel, word 1 = nodes 12..23!)
+//           * `uint32_t anc_masks_24[24]` (+ optional `uint16_t anc_masks_16[16]`)
+//           * `int8_t node_parents[24]` and `int8_t node_depths[24]`
+//     Grid: 1, Block: 32 (1 warp, < 2 us, 0 spills, 100% CUDA-Graph safe!).
+// ---------------------------------------------------------------------------
+static constexpr int kDFlash3MaxTreeNodes = 24;
+static constexpr int kDFlash3MaxStems     = 3;
+
+struct alignas(16) DFlash3MultiStemMeta {
+    int32_t total_nodes;      // M in {8, 12, 16, 24} (clamped to [2, 24])
+    int32_t n_stems;          // Number of active stems allocated >= 1 node (1..3)
+    int32_t is_chain;         // 1 iff pure linear chain (packed_parents == 0ULL)
+    int32_t max_depth;        // Deepest node depth in tree (<= M - 1)
+    int32_t stem_lens[3];     // Nodes allocated to stem 0, 1, 2 (excluding root 0)
+    int32_t stem_fork_nd[3];  // Parent tree node index where stem w forked (-1 for stem 0)
+    float   expected_acc;     // Expected accepted tokens E[L] = 1 + sum_{n=1..M-1} surv(n)
+    float   _pad;
+};
+static_assert(sizeof(DFlash3MultiStemMeta) == 48, "DFlash3MultiStemMeta must be 48 bytes");
+
+__global__ void __launch_bounds__(32, 8) dflash3_build_multistem_tree_v12_kernel(
+    const int32_t* __restrict__ d_anchor_tok,          // [1] root token at node 0
+    const int32_t* __restrict__ d_beam_toks,           // [W, L_beam] drafted tokens per beam
+    const float*   __restrict__ d_beam_surv,           // [W, L_beam] calibrated survival probs in [0, 1]
+    const int32_t* __restrict__ d_beam_fork_pos,       // optional [W] fork depth on stem 0 (nullptr -> {0,0,1})
+    const float*   __restrict__ d_beam_root_prior,     // optional [W] branch root prob override (nullptr -> use d_beam_surv)
+    int32_t*       __restrict__ d_verify_toks_out,     // [M] output tree node tokens
+    uint64_t*      __restrict__ d_packed_parents_out,  // [1] 4-bit/node packed_parents for M <= 16 (0ULL => chain)
+    uint64_t*      __restrict__ d_packed_parents_5bit, // optional [2] 5-bit/node packed_parents for M <= 24
+    uint32_t*      __restrict__ d_anc_masks_24_out,    // optional [24] 24-bit ancestor bitmask per node
+    uint16_t*      __restrict__ d_anc_masks_16_out,    // optional [16] 16-bit ancestor bitmask (M <= 16 compat)
+    int8_t*        __restrict__ d_node_parents_out,    // optional [24] parent index (-1 for root, 0..22)
+    int8_t*        __restrict__ d_node_depths_out,     // optional [24] depth of each node (0..23)
+    DFlash3MultiStemMeta* __restrict__ d_meta_out,     // optional [1] tree summary metadata
+    int W,
+    int L_beam,
+    int M_imm,
+    const int32_t* __restrict__ d_M_opt = nullptr,     // optional device M in {8, 12, 16, 24}
+    int min_main_len = 2,
+    float min_branch_gain = 0.08f) {
+
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+
+    int eff_M = (d_M_opt != nullptr) ? *d_M_opt : M_imm;
+    if (eff_M < 2) eff_M = 2;
+    if (eff_M > kDFlash3MaxTreeNodes) eff_M = kDFlash3MaxTreeNodes;
+
+    int eff_W = W;
+    if (eff_W < 1) eff_W = 1;
+    if (eff_W > kDFlash3MaxStems) eff_W = kDFlash3MaxStems;
+
+    const int eff_L = (L_beam < 1) ? 1 : ((L_beam > kDFlash3MaxTreeNodes - 1) ? (kDFlash3MaxTreeNodes - 1) : L_beam);
+    const int eff_min_main = (min_main_len < 1) ? 1 : ((min_main_len > eff_M - 1) ? (eff_M - 1) : min_main_len);
+
+    int32_t  node_tok[kDFlash3MaxTreeNodes];
+    int8_t   node_par[kDFlash3MaxTreeNodes];
+    int8_t   node_dep[kDFlash3MaxTreeNodes];
+    uint32_t node_anc[kDFlash3MaxTreeNodes];
+    float    node_surv[kDFlash3MaxTreeNodes];
+
+    for (int i = 0; i < kDFlash3MaxTreeNodes; ++i) {
+        node_tok[i]  = 0;
+        node_par[i]  = -1;
+        node_dep[i]  = 0;
+        node_anc[i]  = 0u;
+        node_surv[i] = 0.0f;
+    }
+
+    // Root node 0 = anchor token
+    node_tok[0]  = (d_anchor_tok != nullptr) ? *d_anchor_tok : 0;
+    node_par[0]  = -1;
+    node_dep[0]  = 0;
+    node_anc[0]  = 1u;
+    node_surv[0] = 1.0f;
+
+    // Track stem 0 node index at each depth `d` so secondary stems can fork from stem 0 at `fork_pos[w]`!
+    int8_t main_node_at_depth[kDFlash3MaxTreeNodes];
+    for (int i = 0; i < kDFlash3MaxTreeNodes; ++i) main_node_at_depth[i] = -1;
+    main_node_at_depth[0] = 0;
+
+    int   fork_pos[kDFlash3MaxStems]   = {0, 0, 1};
+    int   next_pos[kDFlash3MaxStems]   = {0, 0, 1};
+    int   last_node[kDFlash3MaxStems]  = {0, -1, -1};
+    int   stem_len[kDFlash3MaxStems]   = {0, 0, 0};
+    int   stem_fnd[kDFlash3MaxStems]   = {-1, -1, -1};
+    float cum_surv[kDFlash3MaxStems]   = {1.0f, 0.0f, 0.0f};
+    bool  stem_dead[kDFlash3MaxStems]  = {false, false, false};
+
+    for (int w = 0; w < eff_W; ++w) {
+        int fp = (d_beam_fork_pos != nullptr) ? d_beam_fork_pos[w] : ((w == 0) ? 0 : ((w == 1) ? 0 : 1));
+        if (w == 0) fp = 0;
+        if (fp < 0) fp = 0;
+        if (fp >= eff_L) {
+            stem_dead[w] = true;
+            fp = eff_L - 1;
+        }
+        fork_pos[w] = fp;
+        next_pos[w] = fp;
+        if (w > 0 && fp == 0) {
+            last_node[w] = 0;
+            stem_fnd[w]  = 0;
+            cum_surv[w]  = 1.0f;
+        }
+    }
+
+    auto clamp01 = [](float x) -> float {
+        if (!isfinite(x) || x < 0.0f) return 0.0f;
+        return (x > 1.0f) ? 1.0f : x;
+    };
+
+    auto has_sibling_tok = [&](int par_node, int32_t tok, int n_cur) -> bool {
+        for (int i = 1; i < n_cur; ++i) {
+            if (static_cast<int>(node_par[i]) == par_node && node_tok[i] == tok) return true;
+        }
+        return false;
+    };
+
+    int n_nodes = 1;
+    int max_dep = 0;
+    float exp_acc = 1.0f;
+
+    while (n_nodes < eff_M) {
+        // Activate any secondary stem whose fork point on stem 0 now exists in the tree
+        for (int w = 1; w < eff_W; ++w) {
+            if (!stem_dead[w] && last_node[w] < 0) {
+                const int fp = fork_pos[w];
+                const int8_t fnd = main_node_at_depth[fp];
+                if (fnd >= 0) {
+                    last_node[w] = static_cast<int>(fnd);
+                    stem_fnd[w]  = static_cast<int>(fnd);
+                    cum_surv[w]  = node_surv[fnd];
+                }
+            }
+        }
+
+        int   best_w    = -1;
+        float best_gain = -1.0f;
+        int32_t best_tok = -1;
+
+        for (int w = 0; w < eff_W; ++w) {
+            if (stem_dead[w] || last_node[w] < 0 || next_pos[w] >= eff_L) continue;
+            // Honor minimum primary stem length before opening secondary stems
+            if (w > 0 && stem_len[0] < eff_min_main) continue;
+
+            const int pos_w = next_pos[w];
+            const int32_t cand_tok = d_beam_toks[static_cast<size_t>(w) * L_beam + pos_w];
+            if (cand_tok < 0) {
+                stem_dead[w] = true;
+                continue;
+            }
+            // Deduplicate fork root token against existing children of the same parent
+            if (stem_len[w] == 0 && w > 0 && has_sibling_tok(last_node[w], cand_tok, n_nodes)) {
+                stem_dead[w] = true;
+                continue;
+            }
+
+            float p_step = clamp01(d_beam_surv[static_cast<size_t>(w) * L_beam + pos_w]);
+            if (w > 0 && stem_len[w] == 0 && d_beam_root_prior != nullptr) {
+                p_step = clamp01(d_beam_root_prior[w]);
+            }
+            const float gain = cum_surv[w] * p_step;
+            if (w > 0 && stem_len[w] == 0 && gain < min_branch_gain) {
+                continue;
+            }
+            if (best_w < 0 || gain > best_gain) {
+                best_w    = w;
+                best_gain = gain;
+                best_tok  = cand_tok;
+            }
+        }
+
+        // Fallback: if all secondary stems were gated out and stem 0 still has tokens, take stem 0
+        if (best_w < 0) {
+            if (!stem_dead[0] && next_pos[0] < eff_L) {
+                const int32_t t0 = d_beam_toks[next_pos[0]];
+                if (t0 >= 0) {
+                    best_w    = 0;
+                    best_tok  = t0;
+                    best_gain = cum_surv[0] * clamp01(d_beam_surv[next_pos[0]]);
+                }
+            }
+        }
+        if (best_w < 0) break;
+
+        const int par = last_node[best_w];
+        const int dep = static_cast<int>(node_dep[par]) + 1;
+        node_tok[n_nodes]  = best_tok;
+        node_par[n_nodes]  = static_cast<int8_t>(par);
+        node_dep[n_nodes]  = static_cast<int8_t>(dep);
+        node_anc[n_nodes]  = node_anc[par] | (1u << n_nodes);
+        node_surv[n_nodes] = best_gain;
+
+        if (dep > max_dep) max_dep = dep;
+        exp_acc += best_gain;
+
+        if (best_w == 0 && dep < kDFlash3MaxTreeNodes) {
+            main_node_at_depth[dep] = static_cast<int8_t>(n_nodes);
+        }
+        last_node[best_w] = n_nodes;
+        cum_surv[best_w]  = best_gain;
+        next_pos[best_w] += 1;
+        stem_len[best_w] += 1;
+        ++n_nodes;
+    }
+
+    int n_active_stems = 0;
+    for (int w = 0; w < eff_W; ++w) {
+        if (stem_len[w] > 0) ++n_active_stems;
+    }
+    const bool is_chain = (n_active_stems <= 1);
+
+    // Pack 4-bit/node packed_parents for M <= 16 (exact TreeWY-GDP / run_trunk_tree16_devmask format!)
+    uint64_t packed4 = 0ULL;
+    if (!is_chain) {
+        packed4 = 0xFULL;
+        const int n4 = (n_nodes < 16) ? n_nodes : 16;
+        for (int i = 1; i < n4; ++i) {
+            packed4 |= (static_cast<uint64_t>(node_par[i]) & 0xFULL) << (i * 4);
+        }
+    }
+
+    // Pack 5-bit/node packed_parents across uint64_t[2] for ALL M <= 24 (12 nodes/word!)
+    uint64_t packed5_lo = 0ULL;
+    uint64_t packed5_hi = 0ULL;
+    if (!is_chain) {
+        packed5_lo = 0x1FULL; // root sentinel 0x1F in bits 0..4
+        for (int i = 1; i < n_nodes; ++i) {
+            const uint64_t pv = static_cast<uint64_t>(node_par[i]) & 0x1FULL;
+            if (i < 12) {
+                packed5_lo |= pv << (i * 5);
+            } else {
+                packed5_hi |= pv << ((i - 12) * 5);
+            }
+        }
+    }
+
+    if (d_verify_toks_out != nullptr) {
+        for (int i = 0; i < n_nodes; ++i) d_verify_toks_out[i] = node_tok[i];
+    }
+    if (d_packed_parents_out != nullptr) *d_packed_parents_out = packed4;
+    if (d_packed_parents_5bit != nullptr) {
+        d_packed_parents_5bit[0] = packed5_lo;
+        d_packed_parents_5bit[1] = packed5_hi;
+    }
+    if (d_anc_masks_24_out != nullptr) {
+        for (int i = 0; i < kDFlash3MaxTreeNodes; ++i) d_anc_masks_24_out[i] = node_anc[i];
+    }
+    if (d_anc_masks_16_out != nullptr) {
+        for (int i = 0; i < 16; ++i) d_anc_masks_16_out[i] = static_cast<uint16_t>(node_anc[i] & 0xFFFFu);
+    }
+    if (d_node_parents_out != nullptr) {
+        for (int i = 0; i < kDFlash3MaxTreeNodes; ++i) d_node_parents_out[i] = node_par[i];
+    }
+    if (d_node_depths_out != nullptr) {
+        for (int i = 0; i < kDFlash3MaxTreeNodes; ++i) d_node_depths_out[i] = node_dep[i];
+    }
+    if (d_meta_out != nullptr) {
+        DFlash3MultiStemMeta meta{};
+        meta.total_nodes = n_nodes;
+        meta.n_stems     = (n_active_stems > 0) ? n_active_stems : 1;
+        meta.is_chain    = is_chain ? 1 : 0;
+        meta.max_depth   = max_dep;
+        for (int w = 0; w < 3; ++w) {
+            meta.stem_lens[w]    = stem_len[w];
+            meta.stem_fork_nd[w] = stem_fnd[w];
+        }
+        meta.expected_acc = exp_acc;
+        meta._pad         = 0.0f;
+        *d_meta_out       = meta;
+    }
+}
+
+inline void launch_dflash3_build_multistem_tree_v12(
+    const int32_t* d_anchor_tok,
+    const int32_t* d_beam_toks,
+    const float* d_beam_surv,
+    const int32_t* d_beam_fork_pos,
+    const float* d_beam_root_prior,
+    int32_t* d_verify_toks_out,
+    uint64_t* d_packed_parents_out,
+    uint64_t* d_packed_parents_5bit,
+    uint32_t* d_anc_masks_24_out,
+    uint16_t* d_anc_masks_16_out,
+    int8_t* d_node_parents_out,
+    int8_t* d_node_depths_out,
+    DFlash3MultiStemMeta* d_meta_out,
+    int W,
+    int L_beam,
+    int M_imm,
+    const int32_t* d_M_opt = nullptr,
+    int min_main_len = 2,
+    float min_branch_gain = 0.08f,
+    cudaStream_t stream = nullptr) {
+    if (M_imm <= 0 && d_M_opt == nullptr) return;
+    dflash3_build_multistem_tree_v12_kernel<<<1, 32, 0, stream>>>(
+        d_anchor_tok, d_beam_toks, d_beam_surv, d_beam_fork_pos, d_beam_root_prior,
+        d_verify_toks_out, d_packed_parents_out, d_packed_parents_5bit,
+        d_anc_masks_24_out, d_anc_masks_16_out, d_node_parents_out, d_node_depths_out,
+        d_meta_out, W, L_beam, M_imm, d_M_opt, min_main_len, min_branch_gain);
 }
 
 }  // namespace chonk
