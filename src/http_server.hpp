@@ -3,9 +3,11 @@
 #include "tekken.hpp"
 
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -53,6 +55,14 @@ struct GenerationStats {
     int32_t mtp_accepted         = 0;
     double prefill_ms            = 0.0;
     double decode_ms             = 0.0;
+    // Wall-clock timings measured by HttpServer around dispatch (ms).
+    // -1.0 means "not measured"; >= 0.0 is an observation (including 0.0), so
+    // Prometheus histograms can record measured-zero latencies instead of dropping them.
+    // ttft_ms: dispatch start -> first emitted token (queue + prefill included).
+    // e2e_ms: dispatch start -> dispatch return. queue_ms: scheduler enqueue -> admission (scheduler only).
+    double ttft_ms              = -1.0;
+    double e2e_ms               = -1.0;
+    double queue_ms             = -1.0;
     std::string finish_reason    = "stop"; // "stop", "length", "tool_calls", "error"
     std::string error;                     // non-empty => generation failed before/while producing tokens
     int32_t cached_prefix_tokens = 0;
@@ -95,6 +105,42 @@ struct TokenCounters {
     double record_prefill(int32_t prompt, int32_t cached, double ms);
 };
 
+// Scheduler engine telemetry, independent of HTTP handler counts (see /metrics).
+struct SchedulerTelemetry {
+    uint64_t active_slots = 0;
+    uint64_t prefilling_slots = 0;
+    uint64_t waiting_requests = 0;
+    uint64_t total_admitted = 0;
+    uint64_t total_completed = 0;
+    uint64_t total_cancelled = 0;
+    uint64_t total_failed = 0;
+    uint64_t total_batch_steps = 0;
+    uint64_t max_concurrent_batch_observed = 0;
+};
+
+// Prometheus-style cumulative histogram (upper-inclusive buckets, plus +Inf).
+struct MetricHistogram {
+    std::vector<double> buckets;
+    std::vector<uint64_t> counts; // counts[i] = observations <= buckets[i]
+    uint64_t total = 0;
+    double sum = 0.0;
+    void observe(double v) {
+        if (!std::isfinite(v)) return; // a NaN/Inf would permanently poison _sum
+        if (v < 0.0) v = 0.0;
+        for (size_t i = 0; i < buckets.size(); ++i) {
+            if (v <= buckets[i]) ++counts[i];
+        }
+        ++total;
+        sum += v;
+    }
+    void reset(const std::vector<double>& b) {
+        buckets = b;
+        counts.assign(b.size(), 0);
+        total = 0;
+        sum = 0.0;
+    }
+};
+
 // Abstract scheduler interface implemented by ContinuousBatchScheduler (scheduler.hpp).
 // Allows HttpServer to dispatch concurrently without a hard link dependency on scheduler.cpp.
 class IRequestScheduler {
@@ -106,6 +152,7 @@ public:
     virtual uint64_t waiting_count() const = 0;
     // Schedulers with live counters replace the completed-request fallback.
     virtual void snapshot_tokens(TokenCounters&) const {}
+    virtual SchedulerTelemetry telemetry() const { return {}; }
     virtual bool compute_prompt_logprobs(const std::vector<int32_t>& prompt_ids,
                                          PromptLogprobsResult& out) {
         (void)prompt_ids;
@@ -119,6 +166,7 @@ struct HttpServerConfig {
     std::string host = "0.0.0.0";
     int port = 8000;
     std::string model_id = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+    std::string metrics_namespace = "spark_cu"; // Prometheus prefix for spark_* metrics (see /metrics)
     int32_t max_model_len = 1048576;
     // Serialize calls into GenerateFn with a mutex (safe for single-stream GPU engine).
     // Ignored (non-blocking concurrent) when a ContinuousBatchScheduler is attached.
@@ -139,17 +187,30 @@ struct MetricsSnapshot : TokenCounters {
     uint64_t active_requests = 0;
     uint64_t waiting_requests = 0;
     uint64_t total_requests = 0;
+    uint64_t request_success_total = 0; // completed without error (finish_reason != "error")
     uint64_t total_mtp_proposed = 0;
     uint64_t total_mtp_accepted = 0;
+    double total_prefill_seconds = 0.0;
+    double total_decode_seconds = 0.0;
     double last_decode_tok_s = 0.0;
     double last_prefill_tok_s = 0.0;
     double avg_decode_tok_s = 0.0;
-    double avg_prefill_tok_s = 0.0;
+    double avg_prefill_tok_s = 0.0; // uncached prompt tokens / prefill time
     double mtp_acceptance_rate = 0.0;
     double uptime_seconds = 0.0;
     int64_t kv_pool_used_tokens = 0;
     int64_t kv_pool_total_tokens = 0;
     int64_t prefix_cache_entries = 0;
+    // Scheduler engine truth (empty when no scheduler is attached).
+    SchedulerTelemetry scheduler;
+    std::map<std::string, uint64_t> finish_reason_counts;
+    MetricHistogram ttft_seconds;
+    MetricHistogram e2e_seconds;
+    MetricHistogram queue_seconds;
+    MetricHistogram prefill_seconds;
+    MetricHistogram decode_seconds;
+    MetricHistogram request_prompt_tokens;
+    MetricHistogram request_generation_tokens;
 };
 
 // Zero-dependency POSIX HTTP/1.1 + SSE server for OpenAI & Anthropic APIs.
@@ -213,7 +274,8 @@ private:
     bool dispatch_prompt_logprobs(const std::vector<int32_t>& prompt_ids,
                                   PromptLogprobsResult& out);
 
-    void record_metrics(const GenerationStats& st);
+    void init_histograms();
+    void record_metrics(const GenerationStats& st, const std::string& request_id = "");
 
     HttpServerConfig cfg_;
     const TekkenTokenizer& tokenizer_;
@@ -242,9 +304,18 @@ private:
     TokenCounters completed_tokens_;
     uint64_t total_mtp_proposed_ = 0;
     uint64_t total_mtp_accepted_ = 0;
+    uint64_t request_success_total_ = 0;
+    std::map<std::string, uint64_t> finish_reason_counts_;
     double total_decode_ms_ = 0.0;
     double last_prefill_tok_s_ = 0.0;
     double last_decode_tok_s_ = 0.0;
+    MetricHistogram ttft_seconds_;
+    MetricHistogram e2e_seconds_;
+    MetricHistogram queue_seconds_;
+    MetricHistogram prefill_seconds_;
+    MetricHistogram decode_seconds_;
+    MetricHistogram request_prompt_tokens_;
+    MetricHistogram request_generation_tokens_;
 
     std::atomic<uint64_t> req_seq_{1};
 };

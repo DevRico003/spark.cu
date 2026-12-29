@@ -3859,6 +3859,7 @@ int main(int argc, char** argv) {
     std::string host = "0.0.0.0";
     int port = 8091;
     std::string model_id = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+    std::string metrics_namespace = "spark_cu";
     chonk::EngineOptions opts;
     bool set_fast_lm = false, val_fast_lm = false;
     bool set_max_mtp = false; int val_max_mtp = 0;
@@ -4263,6 +4264,7 @@ int main(int argc, char** argv) {
         else if (a == "--host" && i + 1 < argc) host = argv[++i];
         else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
         else if (a == "--served-model-name" && i + 1 < argc) model_id = argv[++i];
+        else if (a == "--metrics-namespace" && i + 1 < argc) metrics_namespace = argv[++i];
         else {
             const bool is_help = (a == "--help" || a == "-h");
             std::fprintf(is_help ? stdout : stderr,
@@ -4275,6 +4277,7 @@ int main(int argc, char** argv) {
                 "       [--gdp-state-fp8|--gdp-state-fp32] [--fuse-onorm-gated|--no-fuse-onorm-gated] [--w2-cluster4] [--w2-mlp768] [--mtp-morph|--no-mtp-morph] [--mtp-morph-tau <f>] [--mtp-while] [--peagle3 <path.safetensors>]\n"
                 "       [--moe-adaptive-ratio <f>] [--moe-layer-schedule 0..6] [--moe-adaptive-mass 0..1]\n"
                 "       [--max-batch 1..64] [--kv-tokens N] [--draft-vocab N] [--no-vision] [--vision-fp8|--no-vision-fp8] [--no-think-guard]\n"
+                "       [--metrics-namespace <name>]\n"
                 "       [--sparse-w2|--no-sparse-w2] [--relu2-tau <f>] [--gdp-v8|--no-gdp-v8] [--pdl|--no-pdl]\n"
                 "       [--prefill-v8|--no-prefill-v8] [--dsa-v8|--no-dsa-v8] [--vmm-kv|--no-vmm-kv]\n"
                 "       [--keep-gdp-wo-fp8|--no-keep-gdp-wo-fp8] [--keep-last-dense-fp8|--no-keep-last-dense-fp8]\n"
@@ -4460,6 +4463,7 @@ int main(int argc, char** argv) {
             scfg.host = host;
             scfg.port = port;
             scfg.model_id = model_id;
+            scfg.metrics_namespace = metrics_namespace;
             scfg.max_model_len = opts.max_seq_len;
             scfg.serialize_generation = (max_batch <= 1);
 

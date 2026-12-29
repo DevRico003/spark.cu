@@ -577,6 +577,14 @@ void ContinuousBatchScheduler::scheduler_loop() {
         return true;
     };
 
+    auto record_queue_time = [&](const std::shared_ptr<RequestHandle::SharedState>& st) {
+        if (st->enqueued_us <= 0) return;
+        const double qms =
+            static_cast<double>(std::max<int64_t>(0, now_steady_us() - st->enqueued_us)) / 1000.0;
+        std::lock_guard<std::mutex> lk(st->mu);
+        st->stats.queue_ms = qms;
+    };
+
     auto promote_prefilled_to_active = [&](int32_t sid,
                                            std::shared_ptr<RequestHandle::SharedState> st,
                                            int32_t p_len,
@@ -588,6 +596,8 @@ void ContinuousBatchScheduler::scheduler_loop() {
             std::lock_guard<std::mutex> lk(prefill_metrics_mutex_);
             prefill_metrics_.record_prefill(p_len, cached_prefix, prefill_ms);
         }
+        // queue_ms is recorded at admission by record_queue_time(); do not
+        // overwrite it here (that would add prefill time and race cancellation).
 
         ActiveSlot slot;
         slot.slot_id = sid;
@@ -912,6 +922,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
                             const int32_t sid = alloc_free_slot();
                             if (sid < 0) break;
                             total_admitted_.fetch_add(1, std::memory_order_relaxed);
+                            record_queue_time(st);
                             sids.push_back(sid);
                             BatchPrefillItem it;
                             it.slot_id = sid;
@@ -1053,6 +1064,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
                 }
 
                 total_admitted_.fetch_add(1, std::memory_order_relaxed);
+                record_queue_time(next_st);
 
                 // Chunk long prompts whenever backend supports chunking:
                 // - When active decode streams exist (or waiting peers): chunk anything > chunk_sz (8192) to keep decode gaps <=1.0s.
