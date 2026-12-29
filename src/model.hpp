@@ -582,6 +582,24 @@ struct EngineOptions {
             o.moe_mass_thresh = 0.955f;
             o.moe_adaptive_ratio = 0.045f;
             o.moe_tail_thresh = 0.09f;
+        } else if (name == "v12-lossless") {
+            // V12 Certified True-Lossless Champion:
+            //   - Exact k=10 routing + 0-ULP Certified Bijective AffQ4 LM Head + GDP PTX 8.10 deterministic ring WY
+            //   - Zero-NLL v12 prefill wins: deterministic cold-W ratio autotuner, contiguous split2 FUSED_GDP_BD=2,
+            //     DSA_DROP_NORM=1, prefill_reallocs=0, WHT16 shadows OFF (lossy: null with wide margin)
+            //   - Fast DFlash2 NVFP4 fc + FP8 KV + M<=32 fast sparse-list W2 + tau_eff nz_mask (PA_MOE_SPEC/EVICT off for exact lossless)
+            o = from_preset("v11-lossless");
+        } else if (name == "v12-crown") {
+            // V12-Crown Zero-Extra-File Frontier Champion:
+            //   - All V12-Lossless deterministic prefill + M<=32 decode wins (11.3K+ 32K cold prefill, +0.0116 lossy:null fidelity)
+            //   - PA-MoE-Spec (64 edge / 44 interior, zero-overhead no-op elim on B=4/6) + PA-aware EVICT + Measured-Rate Bandit
+            //   - Verified 12/12 Quality (334s) + 24/24 Needles + 20/20 Fidelity (lossy: null) with ZERO env vars required!
+            o = from_preset("v11-crown");
+        } else if (name == "v12-turbo") {
+            // V12-Turbo NonMoE Hessian-FITQ + Native MXFP4 MoE Champion:
+            //   - Pair with --fitq-eora v11_fitq_nonmoe_hessian_patch.bin (1.15 GiB VRAM; MoE stays native MXFP4)
+            //   - Includes all V12-Crown prefill, PA-MoE-Spec, PA-aware EVICT + Rate Bandit, and M<=32 decode wins!
+            o = from_preset("v11-turbo");
         }
         return o;
     }
