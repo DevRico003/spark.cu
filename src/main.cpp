@@ -9,6 +9,8 @@
 #include "mtp_adaptive.hpp"
 #include "vision.hpp"
 #include "prefix_plan.hpp"
+#include "env_utils.hpp"
+#include "content_hint.hpp"
 #include "cpu_affinity.hpp"
 
 #include <cuda_runtime.h>
@@ -35,24 +37,11 @@
 
 static std::atomic<bool> g_stop_requested{false};
 
-// Issue #21 safe env parsing helpers: treat nullptr and empty string "" as unset -> def.
-static inline bool env_bool(const char* name, bool def) {
-    const char* e = std::getenv(name);
-    if (!e || !e[0]) return def;
-    return std::atoi(e) != 0;
-}
-
-static inline int env_int(const char* name, int def) {
-    const char* e = std::getenv(name);
-    if (!e || !e[0]) return def;
-    return std::atoi(e);
-}
-
-static inline float env_float(const char* name, float def) {
-    const char* e = std::getenv(name);
-    if (!e || !e[0]) return def;
-    return static_cast<float>(std::atof(e));
-}
+// Issue #21 safe env parsing helpers live in env_utils.hpp.
+using chonk::env_bool;
+using chonk::env_int;
+using chonk::env_float;
+using chonk::env_is_set;
 
 // Cap a decode round to both max_tokens and the remaining Think-Guard budget so a
 // multi-token/speculative round can never cross the hard thinking budget. If it
@@ -1906,7 +1895,7 @@ public:
         if (B <= 0) return results;
         for (int b = 0; b < B; ++b) {
             if (active_slots[b].force_close_think) {
-                slots_[active_slots[b].slot_id].think_ended = true;
+                slots_[active_slots[b].slot_id].content_hint.mark_forced_think_close();
             }
         }
 
@@ -2862,8 +2851,8 @@ public:
                     static const bool v11_df_router = env_bool("SPARK_V11_DFLASH_ROUTER", true);
                     static const int promote_min_acc = env_int("SPARK_HYBRID_PROMOTE_MIN_ACC", 8);
                     static const int promote_streak = env_int("SPARK_HYBRID_PROMOTE_STREAK", 2);
-                    const bool json_promote = ss.json_promote_pending;
-                    ss.json_promote_pending = false;
+                    const bool json_promote = ss.content_hint.json_promote_pending;
+                    ss.content_hint.json_promote_pending = false;
                     bool promote_df = false;
                     if (v11_df_router) {
                         chonk::DualDrafterState dst{};
@@ -3505,6 +3494,8 @@ public:
             n_emit = chonk::truncate_spec_emit_for_think_budget(
                 emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
 
+            ss.observe_content_hint(tok_, emitted, n_emit);
+
             // Raw accepted/proposed is draft-quality signal: continuing rounds have
             // n_emit == n_acc + 1 (emitted and raw acceptance match); truncation only occurs on
             // terminal EOS/max_tokens rounds and force_close_think rounds are skipped above.
@@ -3709,11 +3700,8 @@ private:
         int last_snapped_len = 0;
         int chunk_initial_cached = 0;
         bool chunk_mtp_cache_valid = false;
-        bool think_ended = false;
-        bool content_hint_checked = false;
-        bool json_promote_pending = false;
         bool dflash_json_burst = false;
-        std::string content_sniff;
+        chonk::ContentHintState content_hint;
         chonk::MtpAcceptanceEma mtp_accept_ema;
         int32_t sync_toks[chonk::NemoChonkEngine::kMaxVerifySlots] = {};
         std::vector<int32_t> processed_tokens;
@@ -3722,25 +3710,8 @@ private:
         std::mt19937_64 rng;
 
         void observe_content_hint(const chonk::TekkenTokenizer& tok, const int32_t* emitted, int n_emit) {
-            if (content_hint_checked) return;
-            const int32_t think_end_tok = tok.special().think_end;
-            for (int j = 0; j < n_emit && !content_hint_checked; ++j) {
-                const int32_t tk = emitted[j];
-                if (!think_ended) {
-                    if (tk == think_end_tok) think_ended = true;
-                    continue;
-                }
-                if (tk == think_end_tok) continue;
-                const std::string piece = tok.decode(&tk, 1, true);
-                if (!piece.empty()) {
-                    content_sniff += piece;
-                    const size_t q = content_sniff.find_first_not_of(" \t\r\n");
-                    if (q != std::string::npos) {
-                        content_hint_checked = true;
-                        json_promote_pending = (content_sniff[q] == '[' || content_sniff[q] == '{');
-                    }
-                }
-            }
+            content_hint.observe(tok.special().think_end, emitted, n_emit,
+                                 [&](int32_t tk) { return tok.decode(&tk, 1, true); });
         }
 
         void reset_fields() {
@@ -3770,11 +3741,8 @@ private:
             last_snapped_len = 0;
             chunk_initial_cached = 0;
             chunk_mtp_cache_valid = false;
-            think_ended = false;
-            content_hint_checked = false;
-            json_promote_pending = false;
             dflash_json_burst = false;
-            content_sniff.clear();
+            content_hint.reset();
             mtp_accept_ema.reset();
             std::memset(sync_toks, 0, sizeof(sync_toks));
             processed_tokens.clear();
@@ -3795,7 +3763,9 @@ private:
                                          const chonk::SamplingParams& sampling) const {
         const bool prompt_ends_with_think =
             !prompt_toks.empty() && prompt_toks.back() == tok_.special().think;
-        ss.think_ended = (!prompt_ends_with_think && first_tok != tok_.special().think);
+        if (!prompt_ends_with_think && first_tok != tok_.special().think) {
+            ss.content_hint.mark_forced_think_close();
+        }
         ss.observe_content_hint(tok_, &first_tok, 1);
         static const bool df_hybrid_env = env_bool("SPARK_HYBRID_DFLASH", true);
         const bool hybrid_dflash = (df_hybrid_env && ss.use_mtp && eng_.options().load_mtp &&
@@ -3803,7 +3773,7 @@ private:
                                     sampling.temperature <= 0.0f &&
                                     eng_.options().spec_tree_nodes == 0 && !eng_.options().mtp_while &&
                                     eng_.options().max_mtp_depth < 2);
-        if (ss.json_promote_pending && hybrid_dflash && eng_.dflash_loaded()) {
+        if (ss.content_hint.json_promote_pending && hybrid_dflash && eng_.dflash_loaded()) {
             ss.prefer_dflash = true;
             ss.dflash_cur_block = eng_.dflash_block_size();
             ss.dflash_ema_acc = 6.5f;
@@ -3815,7 +3785,7 @@ private:
             ss.dflash_low_streak = 0;
             ss.dflash_marginal_streak = 0;
             ss.dflash_rounds_in_burst = 0;
-            ss.json_promote_pending = false;
+            ss.content_hint.json_promote_pending = false;
         }
     }
 

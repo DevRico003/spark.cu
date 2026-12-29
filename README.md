@@ -109,7 +109,13 @@ Copy `.env.example` to `.env` (gitignored) to customize paths or flags. Preceden
 | `SPARK_HYBRID_START_DFLASH` | `0` | Set `1` to start hybrid DFlash2/EAGLE decode in DFlash mode instead of EAGLE-first |
 | `SPARK_HYBRID_PROMOTE_MIN_ACC` / `SPARK_HYBRID_PROMOTE_STREAK` | `8` / `2` | Promote DFlash after consecutive rounds accepting at least this many tokens |
 | `SPARK_HYBRID_PROBE_SUM` | `2` | 3-round DFlash probe: demote when cumulative accepted tokens are at or below this |
-| `SPARK_MX_CHUNK_M` | `0` | Opt-in: chunk wide MXFP8 prefill GEMMs to this many rows (default `0` = off) |
+| `SPARK_MX_CHUNK_M` | `0` | Opt-in: chunk wide MXFP8 prefill GEMMs to this many rows (rounded down to a multiple of 16; `<16` disables); off by default |
+| `SPARK_V11_TREE_DFLASH` | `0` | Legacy 3-branch Tree-DFlash2 off by default (`1` enables); `SPARK_V11_TREE_STRUCT_BYPASS_EMA` default `6.0` |
+| `SPARK_V11_DFLASH_ROUTER` / `SPARK_V11_DFLASH_FAST` | `1` / `1` | Unified `{8,12,16}` dual-drafter router / FastNV4 DFlash decode path |
+| `SPARK_V11_DFLASH_FUSED_NV4` / `SPARK_V11_DFLASH_GRAPH_INGEST` | `1` / `1` | Fused NV4 DFlash / graphed tap ingest (empty env values keep defaults) |
+| `SPARK_V11_DOSA_DPOS` / `SPARK_V11_DOSA_SUPERBOX` / `SPARK_V11_DOSA_MIN_SEQ` | `1` / `1` / `8192` | DoSA++ runtime gates (long-context threshold in tokens) |
+| `SPARK_PREFILL_PREALLOC_CAP` / `SPARK_SKIP_PREFILL_WARMUP` | *(auto)* / `0` | Prefill scratch preallocation cap / skip load-time prefill warmup |
+| `SPARK_V11_PF_*` | *(preset)* | v11 prefill A/B toggles (Split-2 GDP, DSA MQA MXFP8, W2 T128 TMA, exact tap skip, dual-stream, `WHT16_SHW2/GDPWO` ...; empty string means default) |
 
 ### Recommended `.env` Configurations (KV Headroom)
 
@@ -185,7 +191,9 @@ make test_scheduler
 # 1. Host & CUDA unit tests (all pass with 0 warnings on GB10)
 make test_scratch_policy && ./build/test_scratch_policy
 make test_mtp_adaptive && ./build/test_mtp_adaptive
+make test_v11_env_chunk && ./build/test_v11_env_chunk
 make test_suffix_automaton && ./build/test_suffix_automaton
+make test_scheduler && ./build/test_scheduler /path/to/tekken.json
 make test_router_bias_fix && ./build/test_router_bias_fix
 
 # 2. Tech2Wild 10-Category & SparkDash C1..C32

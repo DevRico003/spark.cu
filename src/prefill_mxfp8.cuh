@@ -20,6 +20,7 @@
 // Link flag required: -lcublasLt
 
 #include "kernels_mxfp4.cuh"
+#include "mxfp8_chunk.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -995,17 +996,6 @@ inline void launch_rmsnorm_bf16_to_mxfp8_swiz(
 //                        CUBLAS_COMPUTE_32F, VEC32_UE8M0 block-32 scales,
 //                        CUBLASLT_POINTER_MODE_HOST alpha = 1.0f, beta = 0.0f)
 // ============================================================================
-// Opt-in MXFP8 prefill M-chunking (rows per GEMM chunk; aligned down to 16; 0 = disabled).
-static inline int mxfp8_chunk_m() {
-    static const int chunk = []() {
-        const char* e = std::getenv("SPARK_MX_CHUNK_M");
-        if (!e || e[0] == '\0') return 0;
-        const int v = std::atoi(e);
-        return (v >= 16) ? (v & ~15) : 0;
-    }();
-    return chunk;
-}
-
 class CublasLtMxfp8Context {
 public:
     CublasLtMxfp8Context() = default;

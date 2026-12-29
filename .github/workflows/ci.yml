@@ -31,6 +31,8 @@ jobs:
       - name: Run CPU unit tests
         run: |
           ./build/test_suffix_automaton
+          ./build/test_mtp_adaptive
+          ./build/test_v11_env_chunk
           ./build/test_scratch_policy
           ./build/test_scratch_vram_budget
           ./build/test_json_min

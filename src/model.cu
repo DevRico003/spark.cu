@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "env_utils.hpp"
 #include "prefix_plan.hpp"
 #include "kernels_mxfp4.cuh"
 #include "kernels_int4.cuh"
@@ -1257,59 +1258,38 @@ static inline int v107_nv4_pf_mask() {
 }
 
 static inline bool v11_moe_w2_t128_enabled() {
-    static const bool enabled = []() {
-        const char* e = std::getenv("SPARK_V11_MOE_W2_T128");
-        return (e != nullptr) ? (std::atoi(e) != 0) : false;
-    }();
+    static const bool enabled = env_bool("SPARK_V11_MOE_W2_T128", false);
     return enabled;
 }
 
 static inline bool v11_moe_w1_m16_hybrid_enabled() {
-    static const bool enabled = []() {
-        const char* e = std::getenv("SPARK_V11_MOE_W1_M16_HYBRID");
-        return (e != nullptr) ? (std::atoi(e) != 0) : false;
-    }();
+    static const bool enabled = env_bool("SPARK_V11_MOE_W1_M16_HYBRID", false);
     return enabled;
 }
 
 static inline bool v11_fused_mask_dedup_enabled() {
-    static const bool enabled = []() {
-        const char* e = std::getenv("SPARK_V11_FUSED_MASK_DEDUP");
-        return (e != nullptr) ? (std::atoi(e) != 0) : false;
-    }();
+    static const bool enabled = env_bool("SPARK_V11_FUSED_MASK_DEDUP", false);
     return enabled;
 }
 
 static inline int v11_qtip_w1_max_m() {
-    static const int cap = []() {
-        const char* e = std::getenv("SPARK_V11_QTIP_W1_MAX_M");
-        return (e != nullptr) ? std::max(1, std::min(16, std::atoi(e))) : 8;
-    }();
+    static const int cap = std::max(1, std::min(16, env_int("SPARK_V11_QTIP_W1_MAX_M", 8)));
     return cap;
 }
 
 // V11 Surgeon H (Decode B=16 Speed) A/B env-var toggles (silicon-verified GB10 defaults):
 static inline bool v11_dsa_m16_splitk_enabled() {
-    static const bool en = []() {
-        const char* e = std::getenv("SPARK_V11_DSA_M16_SPLITK");
-        return (e != nullptr) ? (std::atoi(e) != 0) : false;
-    }();
+    static const bool en = env_bool("SPARK_V11_DSA_M16_SPLITK", false);
     return en;
 }
 
 static inline bool v11_affq4_df_seed_enabled() {
-    static const bool en = []() {
-        const char* e = std::getenv("SPARK_V11_AFFQ4_DF_SEED");
-        return (e != nullptr) ? (std::atoi(e) != 0) : true;
-    }();
+    static const bool en = env_bool("SPARK_V11_AFFQ4_DF_SEED", true);
     return en;
 }
 
 static inline bool v11_fitq_m16_single_read_enabled() {
-    static const bool en = []() {
-        const char* e = std::getenv("SPARK_V11_FITQ_M16_SINGLE_READ");
-        return (e != nullptr) ? (std::atoi(e) != 0) : true;
-    }();
+    static const bool en = env_bool("SPARK_V11_FITQ_M16_SINGLE_READ", true);
     return en;
 }
 
@@ -1318,20 +1298,12 @@ static inline int v11_fitq_eff_max_m(int fitq_max_m) {
 }
 
 static inline int v11_fitq_dense_3instp_max_m() {
-    static const int cap = []() {
-        const char* e = std::getenv("SPARK_V11_FITQ_DENSE_3INSTP_MAX_M");
-        if (e != nullptr && e[0] != '\0') return std::max(0, std::atoi(e));
-        return 5;
-    }();
+    static const int cap = std::max(0, env_int("SPARK_V11_FITQ_DENSE_3INSTP_MAX_M", 5));
     return cap;
 }
 
 static inline int v11_fitq_w2_3instp_max_m() {
-    static const int cap = []() {
-        const char* e = std::getenv("SPARK_V11_FITQ_W2_3INSTP_MAX_M");
-        if (e != nullptr && e[0] != '\0') return std::max(0, std::atoi(e));
-        return 5;
-    }();
+    static const int cap = std::max(0, env_int("SPARK_V11_FITQ_W2_3INSTP_MAX_M", 5));
     return cap;
 }
 
@@ -1352,133 +1324,89 @@ static inline int v11_fitq_w2_eff_max_m(const LinearWeight& lw, int fitq_max_m) 
 }
 
 static inline bool v11_dflash_fused_nv4_enabled() {
-    static const bool en = []() {
-        const char* e = std::getenv("SPARK_V11_DFLASH_FUSED_NV4");
-        return (e != nullptr) ? (std::atoi(e) != 0) : true;
-    }();
+    static const bool en = env_bool("SPARK_V11_DFLASH_FUSED_NV4", true);
     return en;
 }
 
 static inline bool v11_dflash_graph_ingest_enabled() {
-    static const bool en = []() {
-        const char* e = std::getenv("SPARK_V11_DFLASH_GRAPH_INGEST");
-        return !(e && std::atoi(e) == 0);
-    }();
+    static const bool en = env_bool("SPARK_V11_DFLASH_GRAPH_INGEST", true);
     return en;
 }
 
 // V11 Wave 1C (12K+ Prefill Core) A/B env-var toggles (silicon-verified GB10 defaults):
 static inline int v11_pf_fused_gdp_bd() {
-    static const int mode = []() {
-        const char* e = std::getenv("SPARK_V11_PF_FUSED_GDP_BD");
-        return e ? std::atoi(e) : 0; // 0 = off (default; Split-2 GDP ldc=9216 is faster on GB10!)
-    }();
+    static const int mode = env_int("SPARK_V11_PF_FUSED_GDP_BD", 0);
     return mode;
 }
 
 static inline bool v11_pf_wr_sc_mxfp8() {
-    static const bool en = []() {
-        const char* e = std::getenv("SPARK_V11_PF_WR_SC_MXFP8");
-        return !(e && std::atoi(e) == 0);
-    }();
+    static const bool en = env_bool("SPARK_V11_PF_WR_SC_MXFP8", true);
     return en;
 }
 
 static inline bool v11_pf_dsa_mqa_mxfp8() {
-    static const bool en = []() {
-        const char* e = std::getenv("SPARK_V11_PF_DSA_MQA_MXFP8");
-        return !(e && std::atoi(e) == 0);
-    }();
+    static const bool en = env_bool("SPARK_V11_PF_DSA_MQA_MXFP8", true);
     return en;
 }
 
 static inline int v11_pf_moe_l2wave() {
     static const int wave = []() {
-        if (const char* e = std::getenv("SPARK_V11_PF_MOE_L2WAVE")) return std::atoi(e);
-        if (const char* e = std::getenv("SPARK_V106_WS_WAVE"))      return std::atoi(e);
-        return 0; // Default OFF on 48-SM GB10 (single wave saturates better)
+        if (env_is_set("SPARK_V11_PF_MOE_L2WAVE")) return env_int("SPARK_V11_PF_MOE_L2WAVE", 0);
+        if (env_is_set("SPARK_V106_WS_WAVE")) return env_int("SPARK_V106_WS_WAVE", 0);
+        return 0;
     }();
     return wave;
 }
 
 static inline bool v11_pf_up_proj_l2() {
-    static const bool en = []() {
-        const char* e = std::getenv("SPARK_V11_PF_UP_PROJ_L2");
-        return !(e && std::atoi(e) == 0);
-    }();
+    static const bool en = env_bool("SPARK_V11_PF_UP_PROJ_L2", true);
     return en;
 }
 
 static inline bool v11_pf_gdp_split2() {
-    static const bool en = []() {
-        const char* e = std::getenv("SPARK_V11_PF_GDP_SPLIT2");
-        return !(e && std::atoi(e) == 0);
-    }();
+    static const bool en = env_bool("SPARK_V11_PF_GDP_SPLIT2", true);
     return en;
 }
 
 static inline bool v11_pf_gdp_wo_8k() {
-    static const bool en = []() {
-        const char* e = std::getenv("SPARK_V11_PF_GDP_WO_8K");
-        return !(e && std::atoi(e) == 0);
-    }();
+    static const bool en = env_bool("SPARK_V11_PF_GDP_WO_8K", true);
     return en;
 }
 
 static inline bool v11_pf_wr_wht16_nv4() {
-    static const bool en = []() {
-        const char* e = std::getenv("SPARK_V11_PF_WR_WHT16_NV4");
-        return !(e && std::atoi(e) == 0);
-    }();
+    static const bool en = env_bool("SPARK_V11_PF_WR_WHT16_NV4", true);
     return en;
 }
 
 static inline bool v11_pf_w2_t128_tma() {
-    static const bool en = []() {
-        const char* e = std::getenv("SPARK_V11_PF_W2_T128_TMA");
-        return !(e && std::atoi(e) == 0);
-    }();
+    static const bool en = env_bool("SPARK_V11_PF_W2_T128_TMA", true);
     return en;
 }
 
 // V11 12.5K+ Bit-Exact Prefill Core A/B env-var toggles (all default ON, individually toggleable):
 static inline bool v11_pf_exact_tap_skip() {
-    static const bool en = []() {
-        const char* e = std::getenv("SPARK_V11_PF_EXACT_TAP_SKIP");
-        return !(e && std::atoi(e) == 0);
-    }();
+    static const bool en = env_bool("SPARK_V11_PF_EXACT_TAP_SKIP", true);
     return en;
 }
 
 static inline bool v11_pf_dsa_g2_mxfp8() {
-    static const bool en = []() {
-        const char* e = std::getenv("SPARK_V11_PF_DSA_G2_MXFP8");
-        return (e != nullptr) && (std::atoi(e) != 0);
-    }();
+    static const bool en = env_bool("SPARK_V11_PF_DSA_G2_MXFP8", false);
     return en;
 }
 
 static inline bool v11_pf_dsa_drop_norm() {
-    static const bool en = []() {
-        const char* e = std::getenv("SPARK_V11_PF_DSA_DROP_NORM");
-        return (e != nullptr) && (std::atoi(e) != 0);
-    }();
+    static const bool en = env_bool("SPARK_V11_PF_DSA_DROP_NORM", false);
     return en;
 }
 
 static inline bool v11_pf_w2_bm256_bn128() {
-    static const bool en = []() {
-        const char* e = std::getenv("SPARK_V11_PF_W2_BM256_BN128");
-        return (e != nullptr) && (std::atoi(e) != 0);
-    }();
+    static const bool en = env_bool("SPARK_V11_PF_W2_BM256_BN128", false);
     return en;
 }
 
 static inline int v11_pf_router_tile() {
     static const int tile = []() {
-        const char* e = std::getenv("SPARK_V11_PF_ROUTER_TILE");
-        if (!e) return 4096;
-        int v = std::atoi(e);
+        int v = env_int("SPARK_V11_PF_ROUTER_TILE", 4096);
         if (v < 256) v = 256;
         if (v > chonk::kRouterTile) v = chonk::kRouterTile;
         return (v + 127) & ~127;
@@ -1487,26 +1415,17 @@ static inline int v11_pf_router_tile() {
 }
 
 static inline bool v11_pf_dual_stream() {
-    static const bool en = []() {
-        const char* e = std::getenv("SPARK_V11_PF_DUAL_STREAM");
-        return !(e && std::atoi(e) == 0);
-    }();
+    static const bool en = env_bool("SPARK_V11_PF_DUAL_STREAM", true);
     return en;
 }
 
 static inline bool v11_pf_up_l2chain() {
-    static const bool en = []() {
-        const char* e = std::getenv("SPARK_V11_PF_UP_L2CHAIN");
-        return !(e && std::atoi(e) == 0);
-    }();
+    static const bool en = env_bool("SPARK_V11_PF_UP_L2CHAIN", true);
     return en;
 }
 
 static inline bool v107_wbd_nv4() {
-    static const bool en = []() {
-        const char* e = std::getenv("SPARK_V107_WBD_NV4");
-        return !(e && std::atoi(e) == 0);
-    }();
+    static const bool en = env_bool("SPARK_V107_WBD_NV4", true);
     return en;
 }
 
@@ -1516,34 +1435,24 @@ static inline bool v107_wbd_nv4() {
 //   - SPARK_V11_PF_SHW2_ALL28:  1 = also pack top-4 crest shared_w2 {9,45,64,66} for A/B (default 0)
 //   - SPARK_V11_PF_GDPWO_ALL32: 1 = also pack top-8 high-o_norm GDP wo {52,54,59,61,63,66,68,70} for A/B (default 0)
 static inline int v11_pf_wht16_shw2_env() {
-    static const int v = []() {
-        const char* e = std::getenv("SPARK_V11_PF_WHT16_SHW2");
-        return e ? (std::atoi(e) != 0 ? 1 : 0) : -1;
-    }();
+    static const int v = env_is_set("SPARK_V11_PF_WHT16_SHW2")
+        ? (env_bool("SPARK_V11_PF_WHT16_SHW2", false) ? 1 : 0) : -1;
     return v;
 }
 
 static inline int v11_pf_wht16_gdpwo_env() {
-    static const int v = []() {
-        const char* e = std::getenv("SPARK_V11_PF_WHT16_GDPWO");
-        return e ? (std::atoi(e) != 0 ? 1 : 0) : -1;
-    }();
+    static const int v = env_is_set("SPARK_V11_PF_WHT16_GDPWO")
+        ? (env_bool("SPARK_V11_PF_WHT16_GDPWO", false) ? 1 : 0) : -1;
     return v;
 }
 
 static inline bool v11_pf_shw2_all28() {
-    static const bool en = []() {
-        const char* e = std::getenv("SPARK_V11_PF_SHW2_ALL28");
-        return (e != nullptr) && (std::atoi(e) != 0);
-    }();
+    static const bool en = env_bool("SPARK_V11_PF_SHW2_ALL28", false);
     return en;
 }
 
 static inline bool v11_pf_gdpwo_all32() {
-    static const bool en = []() {
-        const char* e = std::getenv("SPARK_V11_PF_GDPWO_ALL32");
-        return (e != nullptr) && (std::atoi(e) != 0);
-    }();
+    static const bool en = env_bool("SPARK_V11_PF_GDPWO_ALL32", false);
     return en;
 }
 
@@ -5100,18 +5009,10 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
     max_pages_per_seq_ = (opts_.max_seq_len + kKvPageSize - 1) / kKvPageSize;
 
     // V11 DoSA++ runtime gates (default ON with >= 8192 gate: 61.77s 24/24 needles, 0 short-ctx overhead!)
-    dosa_dpos_v11_ = []() {
-        const char* e = std::getenv("SPARK_V11_DOSA_DPOS");
-        return (e != nullptr) ? (std::atoi(e) != 0) : true;
-    }();
-    dosa_superbox_v11_ = []() {
-        const char* e = std::getenv("SPARK_V11_DOSA_SUPERBOX");
-        return (e != nullptr) ? (std::atoi(e) != 0) : true;
-    }();
+    dosa_dpos_v11_ = env_bool("SPARK_V11_DOSA_DPOS", true);
+    dosa_superbox_v11_ = env_bool("SPARK_V11_DOSA_SUPERBOX", true);
     dosa_min_seq_v11_ = []() {
-        const char* e = std::getenv("SPARK_V11_DOSA_MIN_SEQ");
-        if (!e) return 8192;
-        const int v = std::atoi(e);
+        const int v = env_int("SPARK_V11_DOSA_MIN_SEQ", 8192);
         return (v >= 2048) ? v : 8192;
     }();
     const int max_sb_per_seq = (max_pages_per_seq_ + kDosaSuperBoxPages - 1) / kDosaSuperBoxPages;
@@ -7709,10 +7610,7 @@ void NemoChonkEngine::run_gdp(int layer_slot, int seq_slot, const __nv_bfloat16*
 
     // V10.6: Run GDP in 8192-token sub-passes (2x8192 per 16K chunk, cutting wqkv_gate/wo/ring reloads 2x!).
     // Overridable via SPARK_V106_GDP_CHUNK=4096 for clean A/B.
-    static const int v106_gdp_chunk = []() {
-        const char* e = std::getenv("SPARK_V106_GDP_CHUNK");
-        return (e && std::atoi(e) == 4096) ? 4096 : 8192;
-    }();
+    static const int v106_gdp_chunk = (env_int("SPARK_V106_GDP_CHUNK", 8192) == 4096) ? 4096 : 8192;
     if (T > v106_gdp_chunk && !save_ckpts) {
         const InflightGdpSnapCtx saved_snap = inflight_gdp_snap_;
         const auto* ext_sc_u8 = reinterpret_cast<const uint8_t*>(ext_nv4_scales);
@@ -8468,7 +8366,7 @@ void NemoChonkEngine::launch_dsa_indexer_tile(
         return;
     }
 
-    static const int v107_dsa_idx = []() { const char* e = std::getenv("SPARK_V107_DSA_IDX"); return e ? std::atoi(e) : 1; }();
+    static const int v107_dsa_idx = env_int("SPARK_V107_DSA_IDX", 1);
     const int fp32_score_rows = chonk::fp32_idx_score_rows_for_cap(idx_scores_cap_bytes_, score_stride, kIdxScoreTile);
     if (T >= 16 && g_stream_idx && cur_end > 16384) {
         if (v107_dsa_idx != 0) {
@@ -8490,7 +8388,7 @@ void NemoChonkEngine::launch_dsa_indexer_tile(
             return;
         }
         ensure_idx_stream_scratch(T);
-        static const int v106_dosa_pf = []() { const char* e = std::getenv("SPARK_V106_DOSA_PF"); return e ? std::atoi(e) : 1; }();
+        static const int v106_dosa_pf = env_int("SPARK_V106_DOSA_PF", 1);
         const __half2* dosa_bounds = (opts_.dosa_v10 && v106_dosa_pf != 0) ? st.dosa_page_minmax : nullptr;
         launch_indexer_streaming_select(
             q_fp8, w_tilde, st.idx_k_fp8, st.idx_k_scale,
@@ -8805,21 +8703,16 @@ void NemoChonkEngine::run_dsa(
             }
             if (T_sparse > 0) {
                 static const int v106_idx_tile = []() {
-                    const char* e = std::getenv("SPARK_V106_IDX_TILE");
-                    if (!e) return kIdxStreamTile;
-                    int v = std::atoi(e);
+                    const int v = env_int("SPARK_V106_IDX_TILE", kIdxStreamTile);
                     return (v >= 256 && v <= kIdxStreamTile) ? v : kIdxStreamTile;
                 }();
-                static const int v107_dsa_fp8_mqa_env = []() {
-                    const char* e = std::getenv("SPARK_V107_DSA_FP8_MQA");
-                    return e ? std::atoi(e) : -1;
-                }();
+                static const int v107_dsa_fp8_mqa_env = env_int("SPARK_V107_DSA_FP8_MQA", -1);
                 const int v107_dsa_fp8_mqa = (v107_dsa_fp8_mqa_env >= 0)
                     ? v107_dsa_fp8_mqa_env
                     : ((v11_pf_dsa_g2_mxfp8() && T_sparse >= 256) ? 2 : 1);
-                static const int v107_dsa_mqa = []() { const char* e = std::getenv("SPARK_V107_DSA_MQA"); return e ? std::atoi(e) : 1; }();
-                static const int v106_dsa_mqa = []() { const char* e = std::getenv("SPARK_V106_DSA_MQA"); return e ? std::atoi(e) : 0; }();
-                static const int v107_dsa_mqa_opt_en = []() { const char* e = std::getenv("SPARK_V107_DSA_MQA_OPT"); return e ? std::atoi(e) : 1; }();
+                static const int v107_dsa_mqa = env_int("SPARK_V107_DSA_MQA", 1);
+                static const int v106_dsa_mqa = env_int("SPARK_V106_DSA_MQA", 0);
+                static const int v107_dsa_mqa_opt_en = env_int("SPARK_V107_DSA_MQA_OPT", 1);
                 const int step_tile = (g_stream_idx && (kv_pos + T) > 16384) ? v106_idx_tile : kIdxScoreTile;
                 for (int t0 = 0; t0 < T_sparse; t0 += step_tile) {
                     const int bt = std::min(step_tile, T_sparse - t0);
@@ -9023,9 +8916,7 @@ void NemoChonkEngine::run_dsa(
                 }
             } else {
                 static const int v106_idx_tile2 = []() {
-                    const char* e = std::getenv("SPARK_V106_IDX_TILE");
-                    if (!e) return kIdxStreamTile;
-                    int v = std::atoi(e);
+                    const int v = env_int("SPARK_V106_IDX_TILE", kIdxStreamTile);
                     return (v >= 256 && v <= kIdxStreamTile) ? v : kIdxStreamTile;
                 }();
                 const int step_tile = (g_stream_idx && max_pos_end_all > 16384) ? v106_idx_tile2 : kIdxScoreTile;
@@ -9042,16 +8933,13 @@ void NemoChonkEngine::run_dsa(
     bool wo_done_in_4k_mxfp8 = false;
     const bool dsa_m16_splitk_mqa = (T == 16) && opts_.use_dsa_v8 && st.fp8_kv && v11_dsa_m16_splitk_enabled();
     if (T >= 16 && !dsa_m16_splitk_mqa) {
-        static const int v107_dsa_fp8_mqa2_env = []() {
-            const char* e = std::getenv("SPARK_V107_DSA_FP8_MQA");
-            return e ? std::atoi(e) : -1;
-        }();
+        static const int v107_dsa_fp8_mqa2_env = env_int("SPARK_V107_DSA_FP8_MQA", -1);
         const int v107_dsa_fp8_mqa2 = (v107_dsa_fp8_mqa2_env >= 0)
             ? v107_dsa_fp8_mqa2_env
             : ((v11_pf_dsa_g2_mxfp8() && T >= 256) ? 2 : 1);
-        static const int v107_dsa_mqa2 = []() { const char* e = std::getenv("SPARK_V107_DSA_MQA"); return e ? std::atoi(e) : 1; }();
-        static const int v106_dsa_mqa2 = []() { const char* e = std::getenv("SPARK_V106_DSA_MQA"); return e ? std::atoi(e) : 0; }();
-        static const int v107_dsa_mqa_opt2 = []() { const char* e = std::getenv("SPARK_V107_DSA_MQA_OPT"); return e ? std::atoi(e) : 1; }();
+        static const int v107_dsa_mqa2 = env_int("SPARK_V107_DSA_MQA", 1);
+        static const int v106_dsa_mqa2 = env_int("SPARK_V106_DSA_MQA", 0);
+        static const int v107_dsa_mqa_opt2 = env_int("SPARK_V107_DSA_MQA_OPT", 1);
         // NOTE: When d_kv_pos_ptr != nullptr (CUDA-graphed SAM verify), host kv_pos == 0; pass kv_len=0 so g2 runs without host kv_len!
         const int eff_kv_len = (d_kv_pos_ptr == nullptr) ? (kv_pos + T) : 0;
         const int32_t* eff_pt = identity_paged ? nullptr : pt_gpu;
@@ -10761,14 +10649,8 @@ void NemoChonkEngine::run_moe(
                 }
             }
             bool wrote_nz_mask = false;
-            static const int v107_bp_m16 = []() {
-                const char* e = std::getenv("SPARK_V107_BP_M16");
-                return (e != nullptr) ? std::atoi(e) : 0; // 0=off (proven fastest C4/C8/DFlash2!), 1=all M<=16, 2=B<=4&DF
-            }();
-            static const int v107_bp_max_cnt = []() {
-                const char* e = std::getenv("SPARK_V107_BP_MAX_CNT");
-                return (e != nullptr) ? std::atoi(e) : 1;
-            }();
+            static const int v107_bp_m16 = env_int("SPARK_V107_BP_M16", 0); // 0=off (proven fastest C4/C8/DFlash2!), 1=all M<=16, 2=B<=4&DF
+            static const int v107_bp_max_cnt = env_int("SPARK_V107_BP_MAX_CNT", 1);
             const bool allow_bp_m16 = (v107_bp_m16 == 1) ||
                                       (v107_bp_m16 >= 2 && (T <= 12 || dflash_capture_taps_));
             if (use_fitq_w1 && T <= 16) {
@@ -11034,15 +10916,15 @@ void NemoChonkEngine::run_moe_prefill_experts_on_stream(
     //  2) 16-Expert L2-Resident W1->W2 Waves (`H_wave` ~11.1 MB < 12 MiB = half of 24 MiB L2)
     //  3) Persistent per-expert `m_pass` loop (`BN=256`, 1x s_wsb/s_del load/expert, snaked k128)
     //  4) 1-Pass `BN=256` W4A8 (`e4m3 x e2m1`) on early-7 layers (strictly >= precision, 2x fewer W1 MMAs)
-    static const int v106_moe_mode = []() { const char* e = std::getenv("SPARK_V106_MOE_MODE"); return e ? std::atoi(e) : 0; }();
-    static const int v106_moe_wave = []() { const char* e = std::getenv("SPARK_V106_MOE_WAVE"); return e ? std::atoi(e) : 16; }();
+    static const int v106_moe_mode = env_int("SPARK_V106_MOE_MODE", 0);
+    static const int v106_moe_wave = env_int("SPARK_V106_MOE_WAVE", 16);
     const int        v11_ws_wave   = v11_pf_moe_l2wave();
-    static const int v106_moe_2t   = []() { const char* e = std::getenv("SPARK_V106_MOE_2TERM_LAYERS"); return e ? std::atoi(e) : 0; }();
-    static const int v106_moe_bm   = []() { const char* e = std::getenv("SPARK_V106_MOE_BM");   return (e && std::atoi(e) == 128) ? 128 : 256; }();
-    static const int v106_moe_w4a8 = []() { const char* e = std::getenv("SPARK_V106_MOE_W4A8"); return e ? std::atoi(e) : 1; }();
+    static const int v106_moe_2t   = env_int("SPARK_V106_MOE_2TERM_LAYERS", 0);
+    static const int v106_moe_bm   = (env_int("SPARK_V106_MOE_BM", 256) == 128) ? 128 : 256;
+    static const int v106_moe_w4a8 = env_int("SPARK_V106_MOE_W4A8", 1);
 
-    static const int v107_moe_bn256 = []() { const char* e = std::getenv("SPARK_V107_MOE_BN256"); return e ? std::atoi(e) : 0; }();
-    static const int v107_moe_w2    = []() { const char* e = std::getenv("SPARK_V107_MOE_W2");    return e ? std::atoi(e) : 1; }();
+    static const int v107_moe_bn256 = env_int("SPARK_V107_MOE_BN256", 0);
+    static const int v107_moe_w2    = env_int("SPARK_V107_MOE_W2", 1);
     const bool use_ws_pf = (T >= 512);
     const bool use_v106_pf = use_ws_pf && (v106_moe_mode != 0) && (d_moe_pf_tile_offsets_ != nullptr);
     const bool use_v107_pf = use_ws_pf && !use_v106_pf && (v107_moe_bn256 != 0);
@@ -16766,23 +16648,14 @@ void NemoChonkEngine::load_dflash2(const std::string& dir) {
         if (!layer_is_sliding[l]) dflash_w_.all_sliding = false;
     }
 
-    const bool v11_df_fast = []() {
-        const char* e = std::getenv("SPARK_V11_DFLASH_FAST");
-        return (e != nullptr) ? (std::atoi(e) != 0) : true;
-    }();
-    const bool v11_df_fc_nv4 = []() {
-        const char* e = std::getenv("SPARK_V11_DFLASH_FC_NV4");
-        return (e != nullptr) && (std::atoi(e) != 0);
-    }();
-    const bool v11_df_fp8_kv = []() {
-        const char* e = std::getenv("SPARK_V11_DFLASH_FP8_KV");
-        return (e != nullptr) && (std::atoi(e) != 0);
-    }();
+    const bool v11_df_fast = env_bool("SPARK_V11_DFLASH_FAST", true);
+    const bool v11_df_fc_nv4 = env_bool("SPARK_V11_DFLASH_FC_NV4", false);
+    const bool v11_df_fp8_kv = env_bool("SPARK_V11_DFLASH_FP8_KV", false);
     dflash_fast_enabled_ = v11_df_fast;
     dflash_fp8_kv_ = v11_df_fp8_kv && (dflash_w_.head_dim == 128);
 
     const WeightDType qdt = opts_.quant_dflash;
-    // Toggleable fc [3072, 15360] BF16 (94.4 MB) -> WHT16-NVFP4 (26.5 MB) via SPARK_V11_DFLASH_FC_NV4=1 (or SPARK_V11_DFLASH_FAST=1)
+    // Toggleable fc [3072, 15360] BF16 (94.4 MB) -> WHT16-NVFP4 (26.5 MB) via SPARK_V11_DFLASH_FC_NV4=1
     const WeightDType fc_dt = (v11_df_fc_nv4 && qdt != WeightDType::BF16)
                                   ? WeightDType::WHT16_NVFP4
                                   : WeightDType::BF16;
@@ -20803,14 +20676,8 @@ void NemoChonkEngine::run_profile_breakdown(const std::vector<int32_t>& prompt_i
                             }
                         }
                         bool wrote_nz_m16 = false;
-                        static const bool v107_bp_m16_prof = []() {
-                            const char* e = std::getenv("SPARK_V107_BP_M16");
-                            return (e != nullptr) && (std::atoi(e) != 0);
-                        }();
-                        static const int v107_bp_max_cnt_prof = []() {
-                            const char* e = std::getenv("SPARK_V107_BP_MAX_CNT");
-                            return (e != nullptr) ? std::atoi(e) : 2;
-                        }();
+                        static const bool v107_bp_m16_prof = env_bool("SPARK_V107_BP_M16", false);
+                        static const int v107_bp_max_cnt_prof = env_int("SPARK_V107_BP_MAX_CNT", 2);
                         if (prof_use_fitq_w1 && T <= 16) {
                             prof_fitq_w1(d_moe_num_unique_, d_moe_unique_exp_, nullptr, nullptr,
                                          d_moe_u_cnt_, d_moe_u_toks_, d_moe_u_slots_, max_cnt_stride);
@@ -23067,14 +22934,8 @@ void NemoChonkEngine::step_mtp_dyn_morph_c1(
 
     constexpr float kDynMorphP4MinThresh  = 0.35f; // True cumulative P(reach a4) = p0*p1*p2*p3 >= 0.35!
     constexpr float kDynMorphC6CostRatio  = 0.105f; // (T_c6 - T_c4)/T_c4 ~= 0.092 + safety margin!
-    static const float kDynMorphP6MinThresh = []() {
-        const char* e = std::getenv("SPARK_V106_P6_MIN");
-        return e ? std::strtof(e, nullptr) : 0.25f;
-    }();
-    static const float kDynMorphC11CostRatio = []() {
-        const char* e = std::getenv("SPARK_V106_C11_RATIO");
-        return e ? std::strtof(e, nullptr) : 0.14f;
-    }();
+    static const float kDynMorphP6MinThresh = env_float("SPARK_V106_P6_MIN", 0.25f);
+    static const float kDynMorphC11CostRatio = env_float("SPARK_V106_C11_RATIO", 0.14f);
     if (!opts_.enable_cuda_graph) {
         emit_pre_drafts(0, false);
         uint32_t h_mode = 0;
