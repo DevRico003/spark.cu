@@ -8336,7 +8336,7 @@ inline cudaError_t launch_gdp_prefill_cluster2_v11(
         static_cast<uint32_t*>(nullptr), 0u, static_cast<const uint8_t*>(nullptr), size_t(0),
         u_snap_tok, d_conv_q_snap, d_conv_k_snap, d_conv_v_snap,
         y_e4m3_out, y_sf_T_out, eff_y_sf_stride, y_sf_swiz,
-        static_cast<const __nv_bfloat16*>(nullptr));
+        static_cast<const __nv_bfloat16*>(nullptr), 9216u);
 }
 
 // Direct host launcher for V12 Front 3 CHUNK_T=32 (L=96) FP8 m16n8k32 Cluster-2 WY GDP Prefill.
