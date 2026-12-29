@@ -3218,6 +3218,153 @@ public:
             }
         }
 
+        // ====================================================================
+        // V12 Front 1 Phase 3: Batched Multi-Slot DFlash2 (`SPARK_V12_BATCH_DFLASH=1`, default 0!)
+        //   B = 2..8, blk = 4..8 (M = B * blk <= 32), 1-Graph [Ingest -> 5L DFlash2 -> Verify -> LM Head]
+        //   0.0000 KL lossless for BOTH T=0 greedy AND T>0 Leviathan rejection sampling!
+        // ====================================================================
+        if (B >= 2 && B <= chonk::NemoChonkEngine::kMaxDflashBatchSlots && eng_.dflash_batch_enabled()) {
+            const int df_blk = eng_.dflash_batch_block_size(B);
+            const int df_K   = df_blk - 1;
+            const int df_max_ctx = eng_.dflash_batch_max_ctx();
+            bool can_batch_dflash = (df_blk >= 2 && B * df_blk <= chonk::NemoChonkEngine::kMaxDflashBatchM);
+            for (int b = 0; b < B && can_batch_dflash; ++b) {
+                const auto& sd = active_slots[b];
+                if (sd.slot_id < 0 || sd.slot_id >= chonk::NemoChonkEngine::kMaxDflashBatchSlots ||
+                    sd.kv_pos + df_blk >= eng_.options().max_seq_len ||
+                    sd.kv_pos >= df_max_ctx ||
+                    df_blk > eng_.gdp_rollback_capacity(sd.slot_id)) {
+                    can_batch_dflash = false;
+                }
+            }
+            if (can_batch_dflash) {
+                constexpr int kMaxDfB   = chonk::NemoChonkEngine::kMaxDflashBatchSlots;
+                constexpr int kMaxDfBlk = chonk::NemoChonkEngine::kMaxDflashBatchBlk;
+                int slot_arr[kMaxDfB] = {};
+                chonk::NemoChonkEngine::DFlashBatchSlotIn  df_in[kMaxDfB]{};
+                chonk::NemoChonkEngine::DFlashBatchSlotOut df_out[kMaxDfB]{};
+                bool any_stoch = false;
+                for (int b = 0; b < B; ++b) {
+                    if (active_slots[b].sampling.temperature > 0.0f) any_stoch = true;
+                }
+                std::vector<int32_t> df_cids;
+                std::vector<float>   df_cprobs;
+                std::vector<int32_t> t_cids;
+                std::vector<float>   t_cvals;
+                if (any_stoch) {
+                    df_cids.resize(static_cast<size_t>(B) * df_K * 32);
+                    df_cprobs.resize(static_cast<size_t>(B) * df_K * 32);
+                    t_cids.resize(static_cast<size_t>(B) * df_blk * 512);
+                    t_cvals.resize(static_cast<size_t>(B) * df_blk * 512);
+                }
+
+                for (int b = 0; b < B; ++b) {
+                    const auto& sd = active_slots[b];
+                    auto& ss = slots_[sd.slot_id];
+                    slot_arr[b] = sd.slot_id;
+                    // Guard against cross-request stale KV on a reused slot whose first step wasn't prefill-seeded!
+                    if (sd.generated_tokens <= 1 && ss.dflash_pending_ingest == 0 &&
+                        !eng_.dflash_batch_slot_prefill_seeded(sd.slot_id)) {
+                        eng_.dflash_batch_reset_slot(sd.slot_id);
+                    }
+                    const int pending = ss.dflash_pending_ingest;
+                    const int cached_len = eng_.dflash_batch_slot_ctx_len(sd.slot_id);
+                    df_in[b].anchor_tok      = sd.last_token;
+                    df_in[b].kv_pos          = sd.kv_pos;
+                    df_in[b].n_sync          = (pending > 0 && cached_len == sd.kv_pos - pending) ? pending : 0;
+                    df_in[b].temperature     = sd.sampling.temperature;
+                    df_in[b].rng_seed        = (sd.sampling.temperature > 0.0f) ? ss.rng() : 0ULL;
+                    df_in[b].allow_shortlist = ss.allow_shortlist;
+                    df_in[b].bias_token_id   = (sd.think_end_logit_bias > 0.0f) ? sd.think_end_token_id : -1;
+                    df_in[b].bias_value      = sd.think_end_logit_bias;
+                    if (sd.sampling.temperature > 0.0f) {
+                        df_out[b].out_df_cand_ids   = df_cids.data() + static_cast<size_t>(b) * df_K * 32;
+                        df_out[b].out_df_cand_probs = df_cprobs.data() + static_cast<size_t>(b) * df_K * 32;
+                        df_out[b].out_t_cand_ids    = t_cids.data() + static_cast<size_t>(b) * df_blk * 512;
+                        df_out[b].out_t_cand_vals   = t_cvals.data() + static_cast<size_t>(b) * df_blk * 512;
+                    }
+                }
+
+                eng_.step_dflash_batch(B, df_blk, slot_arr, df_in, df_out);
+
+                int cgb_acc[kMaxDfB]  = {};
+                int cgb_mver[kMaxDfB] = {};
+                std::vector<std::pair<int32_t, float>> probs;
+                if (any_stoch) probs.reserve(512);
+
+                for (int b = 0; b < B; ++b) {
+                    const auto& sd = active_slots[b];
+                    auto& ss = slots_[sd.slot_id];
+                    int32_t emitted[kMaxDfBlk] = {};
+                    int n_acc = 0;
+
+                    if (sd.force_close_think) {
+                        emitted[0] = sd.think_end_token_id;
+                        n_acc = 0;
+                    } else if (sd.sampling.temperature <= 0.0f) {
+                        while (n_acc < df_K && df_out[b].target_toks[n_acc] == df_out[b].verify_toks[n_acc + 1]) ++n_acc;
+                        for (int i = 0; i < n_acc; ++i) emitted[i] = df_out[b].verify_toks[i + 1];
+                        emitted[n_acc] = df_out[b].target_toks[n_acc];
+                    } else {
+                        const int32_t* b_df_ids   = df_out[b].out_df_cand_ids;
+                        const float*   b_df_probs = df_out[b].out_df_cand_probs;
+                        const int32_t* b_t_ids    = df_out[b].out_t_cand_ids;
+                        const float*   b_t_vals   = df_out[b].out_t_cand_vals;
+                        for (int i = 0; i < df_K; ++i) {
+                            build_top512_probs(b_t_ids + i * 512, b_t_vals + i * 512, sd.sampling, probs);
+                            int32_t chosen = 0;
+                            if (spec_verify_stochastic_draft_k(
+                                    probs, b_df_ids + i * 32, b_df_probs + i * 32,
+                                    32, df_out[b].verify_toks[i + 1], ss.rng, chosen)) {
+                                emitted[i] = df_out[b].verify_toks[i + 1];
+                                n_acc = i + 1;
+                            } else {
+                                emitted[i] = chosen;
+                                break;
+                            }
+                        }
+                        if (n_acc == df_K) {
+                            build_top512_probs(b_t_ids + df_K * 512, b_t_vals + df_K * 512, sd.sampling, probs);
+                            emitted[df_K] = sample_from_probs(probs, ss.rng);
+                        }
+                    }
+
+                    const int max_rem = effective_max_emit_tokens(sd);
+                    int n_emit = std::min(n_acc + 1, max_rem);
+                    for (int i = 0; i < n_emit; ++i) {
+                        if (emitted[i] == eos_id) { n_emit = i + 1; break; }
+                    }
+                    n_emit = chonk::truncate_spec_emit_for_think_budget(
+                        emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+
+                    ss.observe_content_hint(tok_, emitted, n_emit);
+                    cgb_acc[b]  = n_emit - 1;
+                    cgb_mver[b] = df_blk;
+                    ss.dflash_pending_ingest = n_emit;
+                    ss.dflash_staged_taps    = 0;
+                    for (int i = 0; i < n_emit; ++i) {
+                        ss.processed_tokens.push_back(df_out[b].verify_toks[i]);
+                        ss.sync_toks[i] = emitted[i];
+                        if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[i]);
+                    }
+                    eng_.update_slot_draft_context(sd.slot_id, emitted, n_emit);
+                    ss.n_sync = n_emit;
+                    ss.last_hidden_row = n_emit - 1;
+
+                    chonk::BatchStepOutput bo;
+                    bo.slot_id          = sd.slot_id;
+                    bo.token_id         = emitted[0];
+                    bo.mtp_proposed     = df_K;
+                    bo.mtp_accepted     = std::min(n_acc, n_emit - 1);
+                    bo.num_extra_tokens = n_emit - 1;
+                    for (int e = 0; e < bo.num_extra_tokens; ++e) bo.extra_tokens[e] = emitted[e + 1];
+                    results[b] = bo;
+                }
+                eng_.commit_gdp_batch(B, slot_arr, cgb_acc, cgb_mver);
+                return results;
+            }
+        }
+
         // Check if all active slots can run Batched 1-Graph MTP together (B = 1..batch_mtp_max_b, up to 16/32!)
         // V10.4: Single-source-of-truth k_draft + sync_stride shared with model.cu
         int max_batch_kv_pos = 0;

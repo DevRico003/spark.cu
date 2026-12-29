@@ -1507,6 +1507,55 @@ public:
         int32_t* out_cand_ids, float* out_cand_vals,
         float top_p = 1.0f, int32_t top_k = 0);
 
+    // V12 Front 1 Phase 3: Batched Multi-Slot DFlash2 Speculative Decoding (B=2..8, blk=4..8, M=B*blk<=32, 0.0000 KL!)
+    static constexpr int kMaxDflashBatchSlots     = 8;
+    static constexpr int kMaxDflashBatchBlk       = 8;
+    static constexpr int kMaxDflashBatchM         = 32;
+    static constexpr int kDflashBatchTapStride    = 16;
+
+    struct DFlashBatchSlotIn {
+        int32_t  anchor_tok      = 0;
+        int      kv_pos          = 0;
+        int      n_sync          = 0;       // accepted tokens from previous round in d_slot_dflash_taps_
+        float    temperature     = 0.0f;
+        uint64_t rng_seed        = 0ULL;
+        bool     allow_shortlist = true;
+        int32_t  bias_token_id   = -1;
+        float    bias_value      = 0.0f;
+    };
+
+    struct DFlashBatchSlotOut {
+        int32_t  verify_toks[kMaxDflashBatchBlk] = {};
+        int32_t  target_toks[kMaxDflashBatchBlk] = {};
+        int32_t* out_df_cand_ids   = nullptr; // optional [(blk - 1) * 32]
+        float*   out_df_cand_probs = nullptr; // optional [(blk - 1) * 32]
+        int32_t* out_t_cand_ids    = nullptr; // optional [blk * 512]
+        float*   out_t_cand_vals   = nullptr; // optional [blk * 512]
+    };
+
+    bool dflash_batch_enabled() const;
+    int  dflash_batch_block_size(int B) const;
+    int  dflash_batch_max_ctx() const;
+    int  dflash_batch_slot_ctx_len(int slot) const {
+        return (slot >= 0 && slot < kMaxDflashBatchSlots) ? dflash_batch_ctx_len_[slot] : -1;
+    }
+    bool dflash_batch_slot_prefill_seeded(int slot) const {
+        return (slot >= 0 && slot < kMaxDflashBatchSlots) ? dflash_batch_prefill_seeded_[slot] : false;
+    }
+    void dflash_batch_reset_slot(int slot) {
+        if (slot >= 0 && slot < kMaxDflashBatchSlots) {
+            dflash_batch_ctx_start_[slot]      = 0;
+            dflash_batch_ctx_len_[slot]        = -1;
+            dflash_batch_prefill_seeded_[slot] = false;
+        }
+    }
+    void ingest_dflash_ctx_batch(
+        int B, int blk, const int* slots,
+        const int* ingest_pos, const int* sync_lens);
+    void step_dflash_batch(
+        int B, int blk, const int* slots,
+        const DFlashBatchSlotIn* in, DFlashBatchSlotOut* out);
+
     // Component-level CUDA-event profiling breakdown (M=1, M=4, MTP-1, + prefill T=512 & T=2048!)
     void run_profile_breakdown(const std::vector<int32_t>& prompt_ids);
     void run_profile_prefill(int T = 512);
@@ -2139,6 +2188,53 @@ private:
     float*    d_dflash_eagle_p0_ = nullptr;              // [1]
     cudaGraphExec_t g_dflash_tree_fused_[17][2] = {};    // [B=2..16][has_eagle_alt=0..1]
     int g_dflash_tree_fused_key_[17][2] = {};
+    // V12 Front 1 Phase 3: Lazily-allocated Multi-Slot FP8 DFlash2 KV Cache, Scratch & Captured Graphs (B=2..8, M<=32)
+    bool     dflash_batch_alloc_ = false;
+    int      dflash_batch_layer_cap_[5] = {};
+    int      dflash_batch_ctx_start_[kMaxDflashBatchSlots] = {};
+    int      dflash_batch_ctx_len_[kMaxDflashBatchSlots] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    bool     dflash_batch_prefill_seeded_[kMaxDflashBatchSlots] = {};
+    uint8_t* d_dflash_batch_k_fp8_[kMaxDflashBatchSlots][5] = {};
+    uint8_t* d_dflash_batch_v_fp8_[kMaxDflashBatchSlots][5] = {};
+    float2*  d_dflash_batch_kv_sc_[kMaxDflashBatchSlots][5] = {};
+    uint8_t** d_dflash_batch_k_ptrs_[5] = {};    // [5] device arrays of [kMaxDflashBatchSlots] K FP8 cache pointers
+    uint8_t** d_dflash_batch_v_ptrs_[5] = {};    // [5] device arrays of [kMaxDflashBatchSlots] V FP8 cache pointers
+    float2**  d_dflash_batch_sc_ptrs_[5] = {};   // [5] device arrays of [kMaxDflashBatchSlots] float2 scale pointers
+    __nv_bfloat16* d_slot_dflash_taps_ = nullptr;        // [8, kDflashBatchTapStride, 5 * 3072] per-slot verify 5-taps
+    __nv_bfloat16* d_dflash_batch_h_ = nullptr;          // [32, 3072]
+    __nv_bfloat16* d_dflash_batch_xn_ = nullptr;         // [32, 3072]
+    __nv_bfloat16* d_dflash_batch_xc_ = nullptr;         // [32, 3072]
+    __nv_bfloat16* d_dflash_batch_dyn_ = nullptr;        // [32, dyn_dim]
+    __nv_bfloat16* d_dflash_batch_qkv_ = nullptr;        // [32, q_dim + 2 * kv_dim]
+    __nv_bfloat16* d_dflash_batch_q_ = nullptr;          // [32, q_dim]
+    __nv_bfloat16* d_dflash_batch_kn_ = nullptr;         // [32, kv_dim]
+    __nv_bfloat16* d_dflash_batch_vn_ = nullptr;         // [32, kv_dim]
+    __nv_bfloat16* d_dflash_batch_ao_ = nullptr;         // [32, max(D, q_dim)]
+    __nv_bfloat16* d_dflash_batch_gu_ = nullptr;         // [32, 2 * inter_dim]
+    __nv_bfloat16* d_dflash_batch_mid_ = nullptr;        // [32, inter_dim]
+    __nv_bfloat16* d_dflash_batch_hsel_ = nullptr;       // [32, selector_rank]
+    __half*        d_dflash_batch_x_h_ = nullptr;        // [32, max(fc.in_dim, 5 * D)]
+    float*         d_dflash_batch_part_v_ = nullptr;     // [32 * 1024]
+    int32_t*       d_dflash_batch_part_i_ = nullptr;     // [32 * 1024]
+    float*         d_dflash_batch_top_v_ = nullptr;      // [32 * 32]
+    int32_t*       d_dflash_batch_top_i_ = nullptr;      // [32 * 32]
+    float*         d_dflash_batch_probs_ = nullptr;      // [32 * 32]
+    int32_t*       d_dflash_batch_out_toks_ = nullptr;   // [32]
+    int32_t*       d_dflash_batch_block_ids_ = nullptr;  // [32]
+    int32_t*       d_dflash_batch_anchors_ = nullptr;    // [8]
+    int32_t*       d_dflash_batch_ctx_lens_ = nullptr;   // [8]
+    int32_t*       d_dflash_batch_ctx_starts_ = nullptr; // [8]
+    int32_t*       d_dflash_batch_ingest_pos_ = nullptr; // [8]
+    int32_t*       d_dflash_batch_sync_lens_ = nullptr;  // [8]
+    void*          d_dflash_batch_sample_params_ = nullptr; // opaque DFlashSampleParamsGpu[8]
+    cudaGraphExec_t g_dflash_batch_[kMaxDflashBatchSlots + 1][kMaxDflashBatchBlk + 1] = {};
+    uint64_t        g_dflash_batch_key_[kMaxDflashBatchSlots + 1][kMaxDflashBatchBlk + 1] = {};
+    cudaGraphExec_t g_dflash_batch_sample_[kMaxDflashBatchSlots + 1][kMaxDflashBatchBlk + 1] = {};
+    uint64_t        g_dflash_batch_sample_key_[kMaxDflashBatchSlots + 1][kMaxDflashBatchBlk + 1] = {};
+    void ensure_dflash_batch_allocated();
+    void free_dflash_batch();
+    void dflash_batch_ingest_slot_taps_on_stream(int slot, const __nv_bfloat16* d_taps, int n_tokens, int pos_start);
+    void ingest_dflash_ctx_batch_on_stream(int B, int blk);
     void* d_draft_conf_ = nullptr;             // opaque kernels::DraftConfOut* [1] on device
     void* h_draft_conf_pinned_ = nullptr;      // opaque kernels::DraftConfOut* [1] pinned host (<5 us sync!)
     // Draft head & GPU Top-512 sampler scratch
