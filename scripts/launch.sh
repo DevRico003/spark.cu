@@ -103,7 +103,7 @@ if [ -z "$MODEL_DIR" ]; then
   exit 1
 fi
 
-MODE="${1:-${SPARK_PROFILE:-v10-crown}}"
+MODE="${1:-${SPARK_PROFILE:-v11-crown}}"
 PORT="${2:-${SPARK_PORT:-8080}}"
 HOST="${SPARK_HOST:-0.0.0.0}"
 MAX_SEQ="${SPARK_MAX_SEQ:-1048576}"

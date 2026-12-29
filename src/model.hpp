@@ -1,6 +1,8 @@
 #pragma once
 
 #include "config.hpp"
+#include "env_utils.hpp"
+#include "prefill_chunk.hpp"
 #include "draft_context.hpp"
 #include "safetensors.hpp"
 #include "scratch_policy.hpp"
@@ -14,6 +16,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -577,6 +580,8 @@ struct EngineOptions {
             o.moe_mass_thresh = 0.955f;
             o.moe_adaptive_ratio = 0.045f;
             o.moe_tail_thresh = 0.09f;
+        } else {
+            throw std::invalid_argument("unknown preset: " + name);
         }
         return o;
     }
@@ -1091,21 +1096,12 @@ public:
     //   - Supports per-slot Think-Guard logit bias & mixed greedy / stochastic requests!
     int batch_mtp_k_draft(int B, int max_kv_pos = 0) const {
         if (B >= 5) {
-            static const int b8_k = []() {
-                const char* e = std::getenv("SPARK_V107_B8_K");
-                return e ? std::max(1, std::min(3, std::atoi(e))) : 1;
-            }();
+            static const int b8_k = std::max(1, std::min(3, env_int("SPARK_V107_B8_K", 1)));
             return (B <= 8 && max_kv_pos <= 32768) ? b8_k : 1;
         }
         if (B == 4) {
-            static const int b4_k = []() {
-                const char* e = std::getenv("SPARK_V107_B4_K");
-                return e ? std::max(1, std::min(3, std::atoi(e))) : 2;
-            }();
-            static const int b4_long_ctx = []() {
-                const char* e = std::getenv("SPARK_V107_B4_LONG_CTX");
-                return e ? std::atoi(e) : 4096;
-            }();
+            static const int b4_k = std::max(1, std::min(3, env_int("SPARK_V107_B4_K", 2)));
+            static const int b4_long_ctx = env_int("SPARK_V107_B4_LONG_CTX", 4096);
             return (max_kv_pos > b4_long_ctx) ? 1 : b4_k;
         }
         if (B >= 3 && opts_.batch_mtp_depth >= 1 && opts_.batch_mtp_depth <= 3) return opts_.batch_mtp_depth;
@@ -1786,12 +1782,7 @@ private:
     static constexpr int kIdxCandCap = 8192;   // candidate arena per row (compact-select template caps at 8192)
     static constexpr int kIdxPilotStride = 3328; // round_up_64(max(256, 524288/160))
     int effective_prefill_chunk() const {
-        static const int env_chunk = []() {
-            const char* e = std::getenv("SPARK_PREFILL_CHUNK");
-            return e ? std::atoi(e) : 0;
-        }();
-        if (env_chunk >= 4096 && env_chunk <= 32768) return env_chunk;
-        return opts_.use_prefill_v8 ? 32768 : 4096;
+        return chonk::effective_prefill_chunk(opts_.use_prefill_v8 ? kPrefillChunkSize : 4096);
     }
     static constexpr size_t kPrefillWMaxElems = 18560ULL * 3072ULL; // 108.75 MiB reusable BF16 Tensor Core weight buf
     int max_batch_tokens_ = 64;

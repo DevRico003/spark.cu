@@ -1,5 +1,6 @@
 #include "scheduler.hpp"
 #include "cpu_affinity.hpp"
+#include "prefill_chunk.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -703,16 +704,12 @@ void ContinuousBatchScheduler::scheduler_loop() {
         }
     };
 
-    static const bool has_explicit_prefill_chunk = []() {
-        const char* e = std::getenv("SPARK_PREFILL_CHUNK");
-        int v = (e && e[0] != '\0') ? std::atoi(e) : 0;
-        return (v >= 2048 && v <= 32768);
-    }();
+    const bool has_explicit_chunk = has_explicit_prefill_chunk();
     auto step_one_prefill_chunk = [&](PrefillingSlot& ps) -> int32_t {
         const int32_t rem = ps.prompt_tokens - ps.chunk_offset;
         // Interleave at fine `chunk_sz` (8192 tok ~0.75s) whenever decode streams are active;
         // run full 32768-tok chunks when solo unless SPARK_PREFILL_CHUNK was explicitly set.
-        const int32_t solo_chunk = has_explicit_prefill_chunk ? chunk_sz : std::max<int32_t>(chunk_sz, 32768);
+        const int32_t solo_chunk = has_explicit_chunk ? chunk_sz : std::max<int32_t>(chunk_sz, 32768);
         const int32_t eff_chunk_sz = active.empty() ? solo_chunk : chunk_sz;
         const int32_t this_len = std::min(rem, eff_chunk_sz);
         const bool is_final = (ps.chunk_offset + this_len >= ps.prompt_tokens);
@@ -1070,7 +1067,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
                 // - When active decode streams exist (or waiting peers): chunk anything > chunk_sz (8192) to keep decode gaps <=1.0s.
                 // - When solo idle: only chunk prompts > 32768 so Cold 8K/16K/32K stay single-shot!
                 const int32_t prompt_len = static_cast<int32_t>(next_st->req.prompt_ids.size());
-                const int32_t solo_admit = has_explicit_prefill_chunk ? chunk_sz : std::max<int32_t>(chunk_sz, 32768);
+                const int32_t solo_admit = has_explicit_chunk ? chunk_sz : std::max<int32_t>(chunk_sz, 32768);
                 const int32_t admit_thresh =
                     (active.empty() && prefilling.empty() && waiting_count_.load(std::memory_order_relaxed) == 0)
                         ? solo_admit

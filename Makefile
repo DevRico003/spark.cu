@@ -139,7 +139,7 @@ $(BUILD_DIR)/test_batched_suffix: $(TEST_DIR)/test_batched_suffix.cpp $(SRC_DIR)
 $(BUILD_DIR)/test_mtp_adaptive: $(TEST_DIR)/test_mtp_adaptive.cpp $(SRC_DIR)/mtp_adaptive.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_mtp_adaptive.cpp $(LDFLAGS) -o $@
 
-$(BUILD_DIR)/test_v11_env_chunk: $(TEST_DIR)/test_v11_env_chunk.cpp $(SRC_DIR)/env_utils.hpp $(SRC_DIR)/mxfp8_chunk.hpp $(SRC_DIR)/content_hint.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/test_v11_env_chunk: $(TEST_DIR)/test_v11_env_chunk.cpp $(SRC_DIR)/env_utils.hpp $(SRC_DIR)/mxfp8_chunk.hpp $(SRC_DIR)/content_hint.hpp $(SRC_DIR)/prefill_chunk.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_v11_env_chunk.cpp $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/test_scratch_policy: $(TEST_DIR)/test_scratch_policy.cpp $(SRC_DIR)/scratch_policy.hpp | $(BUILD_DIR)
