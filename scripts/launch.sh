@@ -103,7 +103,7 @@ if [ -z "$MODEL_DIR" ]; then
   exit 1
 fi
 
-MODE="${1:-${SPARK_PROFILE:-v10-crown}}"
+MODE="${1:-${SPARK_PROFILE:-v11-crown}}"
 PORT="${2:-${SPARK_PORT:-8080}}"
 HOST="${SPARK_HOST:-0.0.0.0}"
 MAX_SEQ="${SPARK_MAX_SEQ:-1048576}"
@@ -216,7 +216,7 @@ case "$MODE" in
   lossless)
     FLAGS=(--preset hyper --mtp 3 --batch-mtp "$LEGACY_BMTP" --fast-lm-head --prompt-lookup) ;;
   *)
-    echo "Unknown profile: $MODE (use v11-crown|v11-lossless|v11-turbo|v10-crown|v10-lossless|v10-turbo|v10-exact|v9-lossless|v9-lossless-turbo|v7-lossless|v7-turbo)" >&2
+    echo "Unknown profile: $MODE (use v11-crown|v11-lossless|v11-turbo|v10-crown|v10-lossless|v10-turbo|v10-turbo-adaptive|v10-exact|v9-lossless|v9-lossless-turbo|v7-lossless|v7-turbo)" >&2
     exit 1 ;;
 esac
 

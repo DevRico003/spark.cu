@@ -189,11 +189,14 @@ make test_scheduler
 
 ```bash
 # 1. Host & CUDA unit tests (all pass with 0 warnings on GB10)
+#    Non-tokenizer host tests: `make test_host` (skips tokenizer tests unless TEKKEN_JSON is set)
+TEKKEN_JSON=/path/to/tekken.json make test_host
 make test_scratch_policy && ./build/test_scratch_policy
 make test_mtp_adaptive && ./build/test_mtp_adaptive
 make test_v11_env_chunk && ./build/test_v11_env_chunk
 make test_suffix_automaton && ./build/test_suffix_automaton
-make test_scheduler && ./build/test_scheduler /path/to/tekken.json
+make test_prefix_plan && ./build/test_prefix_plan
+make test_kv_headroom && ./build/test_kv_headroom
 make test_router_bias_fix && ./build/test_router_bias_fix
 
 # 2. Tech2Wild 10-Category & SparkDash C1..C32

@@ -28,8 +28,12 @@ jobs:
         run: |
           make -j$(nproc) host
 
+      - name: Syntax-check launch script
+        run: bash -n scripts/launch.sh
+
       - name: Run CPU unit tests
         run: |
+          ./build/test_loader
           ./build/test_suffix_automaton
           ./build/test_mtp_adaptive
           ./build/test_v11_env_chunk
@@ -37,7 +41,18 @@ jobs:
           ./build/test_scratch_vram_budget
           ./build/test_json_min
           ./build/test_think_guard
+          ./build/test_prefix_plan
+          ./build/test_kv_headroom
+          ./build/test_draft_context
+          ./build/test_batched_suffix
+          if [ -n "${TEKKEN_JSON:-}" ] && [ -f "${TEKKEN_JSON}" ]; then
+            ./build/test_tekken "$TEKKEN_JSON"
+            ./build/test_http_server "$TEKKEN_JSON"
+            ./build/test_scheduler "$TEKKEN_JSON"
+          else
+            echo "SKIP tokenizer tests (set TEKKEN_JSON to enable)"
+          fi
 
-      - name: Verify Python benchmark/tool syntax
+      - name: Verify Python benchmark/tool/test syntax
         run: |
-          python3 -m py_compile benchmarks/*.py tools/*.py
+          python3 -m py_compile benchmarks/*.py tools/*.py tests/*.py

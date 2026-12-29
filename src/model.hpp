@@ -592,7 +592,6 @@ struct BatchStepIn {
     int mtp_pos = 0;            // Current logical MTP KV position for this slot
     float temperature = 0.0f;   // 0 = greedy; > 0 = Top-512 stochastic extraction
     float min_p = 0.0f;
-    uint64_t seed = 0;
     bool allow_shortlist = true;
     int32_t bias_token_id = -1; // Optional Think-Guard logit bias token ID (e.g. [/THINK])
     float bias_value = 0.0f;    // Additive logit bias applied before argmax / Top-512

@@ -40,7 +40,7 @@ CORE_HDRS   := $(SRC_DIR)/json_min.hpp $(SRC_DIR)/config.hpp $(SRC_DIR)/safetens
                $(SRC_DIR)/think_guard.hpp $(SRC_DIR)/scheduler.hpp $(SRC_DIR)/vision.hpp \
                $(SRC_DIR)/prefix_plan.hpp $(SRC_DIR)/kv_budget.hpp $(SRC_DIR)/draft_context.hpp \
                $(SRC_DIR)/image_decode.hpp $(SRC_DIR)/suffix_automaton.hpp \
-               $(SRC_DIR)/vmm_slab.hpp $(SRC_DIR)/kv_disk_store.hpp $(SRC_DIR)/cpu_affinity.hpp \
+               $(SRC_DIR)/vmm_slab.hpp $(SRC_DIR)/cpu_affinity.hpp $(SRC_DIR)/env_utils.hpp $(SRC_DIR)/content_hint.hpp $(SRC_DIR)/mxfp8_chunk.hpp $(SRC_DIR)/batched_suffix.hpp \
                $(SRC_DIR)/scratch_policy.hpp $(SRC_DIR)/scratch_vram_budget.hpp $(SRC_DIR)/mtp_adaptive.hpp
 KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DIR)/kernels_fp8.cuh \
                $(SRC_DIR)/kernels_gdp.cuh $(SRC_DIR)/kernels_dsa.cuh $(SRC_DIR)/kernels_misc.cuh \
@@ -63,7 +63,7 @@ KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DI
 
 all: engine
 
-host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_scheduler $(BUILD_DIR)/test_suffix_automaton $(BUILD_DIR)/test_scratch_policy $(BUILD_DIR)/test_scratch_vram_budget $(BUILD_DIR)/test_json_min $(BUILD_DIR)/test_think_guard $(BUILD_DIR)/test_mtp_adaptive $(BUILD_DIR)/test_v11_env_chunk
+host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_scheduler $(BUILD_DIR)/test_suffix_automaton $(BUILD_DIR)/test_scratch_policy $(BUILD_DIR)/test_scratch_vram_budget $(BUILD_DIR)/test_json_min $(BUILD_DIR)/test_think_guard $(BUILD_DIR)/test_mtp_adaptive $(BUILD_DIR)/test_v11_env_chunk $(BUILD_DIR)/test_prefix_plan $(BUILD_DIR)/test_kv_headroom $(BUILD_DIR)/test_draft_context $(BUILD_DIR)/test_batched_suffix
 
 cuda: bench engine
 
@@ -81,8 +81,10 @@ test_nvfp4_wht16: $(BUILD_DIR)/test_nvfp4_wht16
 test_gdp_v8: $(BUILD_DIR)/test_gdp_v8
 test_prefill_v8: $(BUILD_DIR)/test_prefill_v8
 test_prefix_plan: $(BUILD_DIR)/test_prefix_plan
+	./$(BUILD_DIR)/test_prefix_plan
 test_scheduler: $(BUILD_DIR)/test_scheduler
 test_kv_headroom: $(BUILD_DIR)/test_kv_headroom
+	./$(BUILD_DIR)/test_kv_headroom
 test_v107_wr_race: $(BUILD_DIR)/test_v107_wr_race
 test_router_bias_fix: $(BUILD_DIR)/test_router_bias_fix
 test_affq4_lm_head: $(BUILD_DIR)/test_affq4_lm_head
@@ -156,10 +158,13 @@ $(BUILD_DIR)/test_json_min: $(TEST_DIR)/test_json_min.cpp $(SRC_DIR)/json_min.hp
 $(BUILD_DIR)/test_think_guard: $(TEST_DIR)/test_think_guard.cpp $(SRC_DIR)/think_guard.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_think_guard.cpp $(LDFLAGS) -o $@
 
-test_host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_draft_context $(BUILD_DIR)/test_batched_suffix $(BUILD_DIR)/test_mtp_adaptive $(BUILD_DIR)/test_v11_env_chunk $(BUILD_DIR)/test_scratch_policy $(BUILD_DIR)/test_scratch_vram_budget $(BUILD_DIR)/test_json_min $(BUILD_DIR)/test_think_guard
+TEKKEN_JSON ?= $(firstword $(wildcard ../meta/tekken.json) $(wildcard models/NemoChonk-Nano-95B-A7B-Preview/tekken.json))
+
+test_host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_scheduler $(BUILD_DIR)/test_suffix_automaton $(BUILD_DIR)/test_prefix_plan $(BUILD_DIR)/test_kv_headroom $(BUILD_DIR)/test_draft_context $(BUILD_DIR)/test_batched_suffix $(BUILD_DIR)/test_mtp_adaptive $(BUILD_DIR)/test_v11_env_chunk $(BUILD_DIR)/test_scratch_policy $(BUILD_DIR)/test_scratch_vram_budget $(BUILD_DIR)/test_json_min $(BUILD_DIR)/test_think_guard
 	./$(BUILD_DIR)/test_loader
-	./$(BUILD_DIR)/test_tekken
-	./$(BUILD_DIR)/test_http_server
+	./$(BUILD_DIR)/test_suffix_automaton
+	./$(BUILD_DIR)/test_prefix_plan
+	./$(BUILD_DIR)/test_kv_headroom
 	./$(BUILD_DIR)/test_draft_context
 	./$(BUILD_DIR)/test_batched_suffix
 	./$(BUILD_DIR)/test_mtp_adaptive
@@ -168,6 +173,13 @@ test_host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_h
 	./$(BUILD_DIR)/test_scratch_vram_budget
 	./$(BUILD_DIR)/test_json_min
 	./$(BUILD_DIR)/test_think_guard
+	@if [ -n "$(TEKKEN_JSON)" ] && [ -f "$(TEKKEN_JSON)" ]; then \
+	  ./$(BUILD_DIR)/test_tekken "$(TEKKEN_JSON)" && \
+	  ./$(BUILD_DIR)/test_http_server "$(TEKKEN_JSON)" && \
+	  ./$(BUILD_DIR)/test_scheduler "$(TEKKEN_JSON)"; \
+	else \
+	  echo "SKIP tokenizer tests: set TEKKEN_JSON=/path/to/tekken.json (default ../meta/tekken.json)"; \
+	fi
 
 $(BUILD_DIR)/bench_mxfp4_fp8: $(TEST_DIR)/bench_mxfp4_fp8.cu $(KERNEL_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@

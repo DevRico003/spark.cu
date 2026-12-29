@@ -227,10 +227,6 @@ public:
     // Signal mid-stream client disconnect / cancellation (thread-safe, lock-free atomic flag).
     void cancel();
 
-    bool is_cancelled() const { return !state_->client_alive.load(std::memory_order_acquire); }
-    bool is_finished() const { return state_->finished.load(std::memory_order_acquire); }
-    uint64_t seq() const { return state_->seq; }
-
     // Stream tokens on the caller's thread (e.g., HTTP handler thread) immediately as they arrive.
     // If `emit_token(tok)` returns false, cancels the request immediately and returns.
     void stream(const TokenEmitFn& emit_token, GenerationStats& stats_out);

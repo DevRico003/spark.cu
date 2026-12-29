@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "../src/scheduler.hpp"
 #include "../src/json_min.hpp"
 
@@ -455,7 +456,7 @@ static int test_live_metrics(const std::string& tekken_path) {
 
 int main(int argc, char** argv) {
     const std::string tekken_path =
-        (argc > 1) ? std::string(argv[1]) : std::string("../meta/tekken.json");
+        (argc > 1) ? std::string(argv[1]) : (std::getenv("TEKKEN_JSON") ? std::string(std::getenv("TEKKEN_JSON")) : std::string("../meta/tekken.json"));
     CHECK(test_live_metrics(tekken_path) == 0);
     if (argc > 2 && std::string(argv[2]) == "--metrics-only") return 0;
     // 1. 4 concurrent streaming requests (MAX_BATCH = 4) + prefix cache reuse
