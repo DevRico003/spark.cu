@@ -543,23 +543,30 @@ __device__ __forceinline__ int select_evict_dflash_block_from_top32_device(
 #endif
 
 // V12 HybridDrafterController: wraps DualDrafterState + optional EVICT Prose mode
-// (`SPARK_V12_EVICT_DFLASH=1`) unlocking lean B in {4, 6, 8} DFlash2 on Prose
-// without requiring the v11 `n_acc >= 8 x 2` promotion lockout.
+// (`SPARK_V12_EVICT_DFLASH=1`) + Unified Multi-Stem Beam-3 Tree mode
+// (`SPARK_V12_MULTISTEM_TREE=1`) unlocking Prose without requiring the v11
+// `n_acc >= 8 x 2` promotion lockout.
 struct HybridDrafterController {
     DualDrafterState state{};
     EvictBlockConfig evict_cfg{};
-    bool evict_prose_enabled = false; // SPARK_V12_EVICT_DFLASH=1
-    int  df_B_cfg            = 16;
-    bool fixed_block         = false;
-    bool hybrid_dflash       = true;
-    int  promo_mode          = 0;
-    int  promote_min_acc     = 8;
-    int  promote_streak      = 2;
-    int  probe_sum_limit     = 2;
-    int  evict_zero_streak   = 0;
+    bool evict_prose_enabled    = false; // SPARK_V12_EVICT_DFLASH=1
+    bool multistem_tree_enabled = false; // SPARK_V12_MULTISTEM_TREE=1
+    int  df_B_cfg               = 16;
+    bool fixed_block            = false;
+    bool hybrid_dflash          = true;
+    int  promo_mode             = 0;
+    int  promote_min_acc        = 8;
+    int  promote_streak         = 2;
+    int  probe_sum_limit        = 2;
+    int  evict_zero_streak      = 0;
 
     static bool env_evict_prose_enabled() {
         const char* e = std::getenv("SPARK_V12_EVICT_DFLASH");
+        return (e != nullptr) && (std::atoi(e) != 0);
+    }
+
+    static bool env_multistem_tree_enabled() {
+        const char* e = std::getenv("SPARK_V12_MULTISTEM_TREE");
         return (e != nullptr) && (std::atoi(e) != 0);
     }
 
@@ -567,6 +574,7 @@ struct HybridDrafterController {
         df_B_cfg = cfg_df_B;
         evict_cfg.max_b = cfg_df_B;
         evict_prose_enabled = env_evict_prose_enabled();
+        multistem_tree_enabled = env_multistem_tree_enabled();
         evict_cfg.evict_prose_enabled = evict_prose_enabled;
     }
 
@@ -575,7 +583,14 @@ struct HybridDrafterController {
         evict_cfg.max_b = cfg_df_B;
         evict_cfg.evict_prose_enabled = evict_prose_enabled;
         evict_zero_streak = 0;
-        if (evict_prose_enabled) {
+        if (multistem_tree_enabled) {
+            // Unlock Multi-Stem Beam-3 DFlash2 directly on Prose at B=8 without n_acc >= 8 x 2 lockout!
+            state.reset(/*start_dflash=*/true, cfg_df_B);
+            state.dflash_cur_block = std::min(8, std::max(4, cfg_df_B));
+            state.dflash_ema_acc = start_dflash ? 6.5f : 3.5f;
+            state.dflash_probe_rounds = 0;
+            state.dflash_probe_acc = 0;
+        } else if (evict_prose_enabled) {
             // Unlock lean DFlash2 directly on Prose without waiting for n_acc >= 8 x 2 lockout!
             state.reset(/*start_dflash=*/true, cfg_df_B);
             state.dflash_cur_block = start_dflash
@@ -589,6 +604,10 @@ struct HybridDrafterController {
     }
 
     int select_block(const float* top1_probs, int max_rem, int kv_avail) const {
+        if (multistem_tree_enabled) {
+            return quantize_dflash_block(
+                state.dflash_cur_block, df_B_cfg, max_rem, kv_avail, fixed_block, /*allow_lean_buckets=*/false);
+        }
         if (evict_prose_enabled && !fixed_block && top1_probs != nullptr) {
             const int b_star = select_evict_dflash_block(
                 top1_probs, df_B_cfg,
@@ -605,6 +624,52 @@ struct HybridDrafterController {
         int n_acc, int df_B,
         float e_acc, float tail_surv, float e_acc_proj15,
         const float* next_top1_probs = nullptr) {
+        if (multistem_tree_enabled) {
+            const float fwd_e = (e_acc_proj15 > 0.0f) ? e_acc_proj15 : e_acc;
+            float obs_eff = static_cast<float>(n_acc);
+            if (n_acc >= df_B - 1 && fwd_e > obs_eff) {
+                obs_eff = std::min(fwd_e, static_cast<float>(df_B_cfg - 1));
+            }
+            state.dflash_ema_acc = 0.60f * state.dflash_ema_acc + 0.40f * obs_eff;
+            ++state.dflash_rounds_in_burst;
+            ++state.dflash_total_rounds;
+
+            if (!fixed_block) {
+                if (state.dflash_json_burst || (df_B_cfg >= 16 && state.dflash_ema_acc >= 7.5f)) {
+                    state.dflash_cur_block = std::min(16, df_B_cfg);
+                } else if (df_B_cfg >= 12 && state.dflash_ema_acc >= 4.5f) {
+                    state.dflash_cur_block = std::min(12, df_B_cfg);
+                } else {
+                    state.dflash_cur_block = std::min(8, df_B_cfg);
+                }
+            }
+
+            if (!hybrid_dflash) return false;
+
+            // Stay active in Multi-Stem DFlash2 on Prose; only demote on sustained total collapse.
+            if (n_acc == 0) {
+                ++evict_zero_streak;
+            } else {
+                evict_zero_streak = 0;
+            }
+            if (evict_zero_streak >= 3 && state.dflash_ema_acc < 1.0f) {
+                state.prefer_dflash = false;
+                state.dflash_json_burst = false;
+                state.dflash_cooldown = 4;
+                state.eagle_ema_acc = 2.0f;
+                state.eagle_high_streak = 0;
+                state.dflash_low_streak = 0;
+                state.dflash_marginal_streak = 0;
+                state.dflash_rounds_in_burst = 0;
+                state.dflash_probe_rounds = 0;
+                state.dflash_probe_acc = 0;
+                evict_zero_streak = 0;
+                return true;
+            }
+            state.prefer_dflash = true;
+            return false;
+        }
+
         if (!evict_prose_enabled) {
             return dual_drafter_on_dflash_round(
                 state, n_acc, df_B, df_B_cfg,
@@ -675,6 +740,44 @@ struct HybridDrafterController {
     // Update controller after an EAGLE-3 DynMorph verify round.
     // Returns true iff EAGLE-3 should promote to DFlash2.
     bool on_eagle_round(int n_acc, bool json_promote = false) {
+        if (multistem_tree_enabled) {
+            state.eagle_ema_acc = 0.65f * state.eagle_ema_acc + 0.35f * static_cast<float>(n_acc);
+            if (json_promote) {
+                state.prefer_dflash = true;
+                state.dflash_cur_block = std::min(16, df_B_cfg);
+                state.dflash_ema_acc = 7.5f;
+                state.dflash_probe_rounds = 0;
+                state.dflash_probe_acc = 0;
+                state.dflash_json_burst = true;
+                state.dflash_cooldown = 0;
+                state.eagle_high_streak = 0;
+                evict_zero_streak = 0;
+                return true;
+            }
+            if (state.dflash_cooldown > 0) {
+                --state.dflash_cooldown;
+                return false;
+            }
+            // Unlock Multi-Stem Beam-3 DFlash2 at B=8 without n_acc >= 8 x 2 lockout!
+            if (n_acc >= 2 || state.eagle_ema_acc >= 1.5f) {
+                state.prefer_dflash = true;
+                state.dflash_cur_block = (n_acc >= 5 && df_B_cfg >= 12)
+                    ? std::min(12, df_B_cfg)
+                    : std::min(8, df_B_cfg);
+                state.dflash_ema_acc = std::max(3.0f, static_cast<float>(n_acc));
+                state.dflash_probe_rounds = 0;
+                state.dflash_probe_acc = 0;
+                state.dflash_json_burst = false;
+                state.eagle_high_streak = 0;
+                state.dflash_low_streak = 0;
+                state.dflash_marginal_streak = 0;
+                state.dflash_rounds_in_burst = 0;
+                evict_zero_streak = 0;
+                return true;
+            }
+            return false;
+        }
+
         if (!evict_prose_enabled) {
             return dual_drafter_on_eagle_round(
                 state, n_acc, df_B_cfg, promo_mode,

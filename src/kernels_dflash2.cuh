@@ -3010,6 +3010,565 @@ inline void launch_dflash_build_tree_v11(
 }
 
 // ---------------------------------------------------------------------------
+// 11b. V12 1-CTA 3-Stem CandidateSelector Beam-3 (`<<<1, 256>>>`, ~0.015 ms!)
+//      Reads DFlash2's ALREADY-COMPUTED [M, 32] Top-32 unary logits + cands +
+//      h_sel[M, rank=256] + pred_cb/succ_cb (+ optional EAGLE-3 d0/p0) with ZERO
+//      extra DFlash2 forward passes, and emits 3 calibrated autoregressive stems:
+//        - Stem 0 (fork_pos=0): Primary chain a0 -> a1 -> ... with exact softmax
+//          probs q_0[p] (supports greedy T=0 and exact stochastic sampling T>0!).
+//        - Stem 1 (fork_pos=0): Seeded at p=0 by eagle_d0 (when distinct from a0
+//          and eagle_p0 > q_top2(0)) else top2(p=0), then autoregressively continued
+//          via pred_cb[b_{p-1}] * h_sel[p] . succ_cb[cid] over [M, 32] candidates!
+//        - Stem 2 (fork_pos=0 or 1): Dynamically selects on-GPU argmax(p_cand0_3rd,
+//          q_0[0] * p_top2_at_1) -> either 3rd distinct candidate at p=0 (unused
+//          eagle_d0 or top3(p=0)) OR fork_pos=1 seeded by top2(p=1 | a0), then
+//          autoregressively continued via pred_cb!
+//      Also supports pure unary fallback when pred_cb == nullptr!
+// ---------------------------------------------------------------------------
+__global__ void __launch_bounds__(256, 2) dflash_candidate_selector_beam3_v12_kernel(
+    const float* __restrict__ unary,               // [M, 32] FP32
+    const int32_t* __restrict__ cands,             // [M, 32] INT32 vocab IDs
+    const __nv_bfloat16* __restrict__ h_sel,       // [M, rank] BF16 (nullable -> unary fallback)
+    const __nv_bfloat16* __restrict__ pred_cb,     // [V, rank] BF16 (nullable -> unary fallback)
+    const __nv_bfloat16* __restrict__ succ_cb,     // [V, rank] BF16 (nullable -> unary fallback)
+    int32_t anchor_tok_imm,
+    const int32_t* __restrict__ d_anchor_tok,      // optional [1]
+    const int32_t* __restrict__ d_eagle_d0,        // optional [1] EAGLE-3 d0 alt token
+    const float*   __restrict__ d_eagle_p0,        // optional [1] EAGLE-3 d0 calibrated prob
+    int32_t* __restrict__ d_beam_toks,             // [3 * M] output drafted tokens (row stride M)
+    float*   __restrict__ d_beam_surv,             // [3 * M] output calibrated step survivals
+    int32_t* __restrict__ d_beam_fork_pos,         // [3] output fork depths ({0, 0, 0 or 1})
+    int M,
+    int rank,
+    float temperature = 0.0f,
+    uint64_t rng_seed = 0ULL,
+    const float*    __restrict__ d_temp = nullptr,
+    const uint64_t* __restrict__ d_seed = nullptr,
+    int32_t*       __restrict__ out_primary_toks  = nullptr, // optional [M]
+    float*         __restrict__ out_primary_probs = nullptr, // optional [M, 32]
+    DFlashConfOut* __restrict__ out_conf          = nullptr) {
+
+    const int r    = static_cast<int>(threadIdx.x); // 0..255
+    const int wid  = r >> 5;                        // 0..7
+    const int lane = r & 31;                        // 0..31
+
+    if (M <= 0) return;
+
+    __shared__ int32_t s_pred;
+    __shared__ alignas(16) float s_ph[512];
+    __shared__ float s_w[8];
+    __shared__ float s_scores[32];
+
+    __shared__ int32_t s_a0;
+    __shared__ float   s_q0_0;
+    __shared__ int32_t s_t2_id;
+    __shared__ float   s_q_t2;
+    __shared__ int32_t s_t3_id;
+    __shared__ float   s_q_t3;
+    __shared__ int32_t s_t2_at1_id;
+    __shared__ float   s_q_t2_at1;
+    __shared__ int32_t s_b0;
+    __shared__ int32_t s_eagle_used;
+    __shared__ int32_t s_fork2;
+
+    if (r == 0) {
+        s_pred       = (d_anchor_tok != nullptr) ? *d_anchor_tok : anchor_tok_imm;
+        s_a0         = -1;
+        s_q0_0       = 0.0f;
+        s_t2_id      = -1;
+        s_q_t2       = 0.0f;
+        s_t3_id      = -1;
+        s_q_t3       = 0.0f;
+        s_t2_at1_id  = -1;
+        s_q_t2_at1   = 0.0f;
+        s_b0         = -1;
+        s_eagle_used = 0;
+        s_fork2      = 0;
+    }
+    __syncthreads();
+
+    const bool has_pair    = (pred_cb != nullptr && succ_cb != nullptr && h_sel != nullptr && rank > 0);
+    const float eff_temp   = (d_temp != nullptr) ? *d_temp : temperature;
+    const float eff_inv_t  = (eff_temp > 0.0f) ? (1.0f / eff_temp) : 1.0f;
+    const uint64_t eff_seed = (d_seed != nullptr) ? *d_seed : rng_seed;
+
+    uint64_t rng = eff_seed + 0x9E3779B97F4A7C15ULL;
+    rng = (rng ^ (rng >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    rng = (rng ^ (rng >> 27)) * 0x94D049BB133111EBULL;
+    rng ^= (rng >> 31);
+    if (rng == 0) rng = 0x123456789ABCDEFULL;
+
+    auto clamp01 = [](float x) -> float {
+        if (!isfinite(x) || x < 0.0f) return 0.0f;
+        return (x > 1.0f) ? 1.0f : x;
+    };
+
+    // Parallel 256-thread transition scorer for slot `p` conditioned on `pred`
+    auto score_slot = [&](int p, int32_t pred) {
+        const int32_t* p_cands = cands + static_cast<size_t>(p) * 32;
+        const float*   p_unary = unary + static_cast<size_t>(p) * 32;
+
+        if (!has_pair || pred < 0) {
+            if (r < 32) {
+                const int32_t cid = p_cands[r];
+                const float u_val = p_unary[r];
+                s_scores[r] = (cid >= 0 && isfinite(u_val)) ? u_val : -INFINITY;
+            }
+            __syncthreads();
+            return;
+        }
+
+        if (rank <= 512) {
+            const __nv_bfloat16* pred_row = pred_cb + static_cast<size_t>(pred) * rank;
+            const __nv_bfloat16* h_row    = h_sel   + static_cast<size_t>(p) * rank;
+            for (int idx = r; idx < rank; idx += 256) {
+                s_ph[idx] = __bfloat162float(__ldg(pred_row + idx)) * __bfloat162float(__ldg(h_row + idx));
+            }
+            __syncthreads();
+
+            for (int k = wid; k < 32; k += 8) {
+                const int32_t cid = p_cands[k];
+                float sum = 0.0f;
+                if (cid >= 0) {
+                    const __nv_bfloat16* succ_row = succ_cb + static_cast<size_t>(cid) * rank;
+                    if (rank == 256) {
+                        const uint4 sv   = __ldg(reinterpret_cast<const uint4*>(succ_row) + lane);
+                        const float4 ph0 = reinterpret_cast<const float4*>(s_ph)[lane * 2 + 0];
+                        const float4 ph1 = reinterpret_cast<const float4*>(s_ph)[lane * 2 + 1];
+                        const float2 f0  = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sv.x));
+                        const float2 f1  = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sv.y));
+                        const float2 f2  = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sv.z));
+                        const float2 f3  = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sv.w));
+                        sum = fmaf(ph0.x, f0.x, sum);
+                        sum = fmaf(ph0.y, f0.y, sum);
+                        sum = fmaf(ph0.z, f1.x, sum);
+                        sum = fmaf(ph0.w, f1.y, sum);
+                        sum = fmaf(ph1.x, f2.x, sum);
+                        sum = fmaf(ph1.y, f2.y, sum);
+                        sum = fmaf(ph1.z, f3.x, sum);
+                        sum = fmaf(ph1.w, f3.y, sum);
+                    } else {
+                        for (int idx = lane; idx < rank; idx += 32) {
+                            sum = fmaf(s_ph[idx], __bfloat162float(__ldg(succ_row + idx)), sum);
+                        }
+                    }
+                }
+#if defined(__CUDA_ARCH__)
+#pragma unroll
+#endif
+                for (int off = 16; off > 0; off >>= 1) {
+                    sum += __shfl_down_sync(0xFFFFFFFFu, sum, off);
+                }
+                if (lane == 0) {
+                    const float u_val = p_unary[k];
+                    s_scores[k] = (cid >= 0 && isfinite(u_val)) ? (u_val + sum) : -INFINITY;
+                }
+            }
+            __syncthreads();
+        } else {
+            const __nv_bfloat16* pred_row = pred_cb + static_cast<size_t>(pred) * rank;
+            const __nv_bfloat16* h_row    = h_sel   + static_cast<size_t>(p) * rank;
+            for (int k = 0; k < 32; ++k) {
+                const int32_t cid = p_cands[k];
+                float prod = 0.0f;
+                if (cid >= 0) {
+                    const __nv_bfloat16* succ_row = succ_cb + static_cast<size_t>(cid) * rank;
+                    for (int idx = r; idx < rank; idx += 256) {
+                        prod = fmaf(
+                            __bfloat162float(__ldg(pred_row + idx)) * __bfloat162float(__ldg(h_row + idx)),
+                            __bfloat162float(__ldg(succ_row + idx)),
+                            prod);
+                    }
+                }
+#if defined(__CUDA_ARCH__)
+#pragma unroll
+#endif
+                for (int off = 16; off > 0; off >>= 1) prod += __shfl_down_sync(0xFFFFFFFFu, prod, off);
+                if (lane == 0) s_w[wid] = prod;
+                __syncthreads();
+                if (wid == 0) {
+                    float v = (lane < 8) ? s_w[lane] : 0.0f;
+                    for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+                    if (lane == 0) {
+                        const float u_val = p_unary[k];
+                        s_scores[k] = (cid >= 0 && isfinite(u_val)) ? (u_val + v) : -INFINITY;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    };
+
+    // -----------------------------------------------------------------------
+    // PASS 1: Stem 0 (fork_pos = 0) — Primary chain a0 -> a1 -> ...
+    // -----------------------------------------------------------------------
+    float conf_surv   = 1.0f;
+    float conf_e_acc  = 0.0f;
+    float conf_q_sum  = 0.0f;
+    float conf_q_last = 0.0f;
+
+    for (int p = 0; p < M; ++p) {
+        const int32_t pred = s_pred;
+        score_slot(p, pred);
+
+        if (r == 0) {
+            const int32_t* p_cands = cands + static_cast<size_t>(p) * 32;
+            int best_k = 0;
+            float best_s = s_scores[0];
+            int32_t best_id = p_cands[0];
+            for (int k = 1; k < 32; ++k) {
+                const float sk = s_scores[k];
+                const int32_t idk = p_cands[k];
+                if (dflash_better_logit(sk, idk, best_s, best_id)) {
+                    best_s  = sk;
+                    best_id = idk;
+                    best_k  = k;
+                }
+            }
+
+            float probs[32];
+            float sum = 0.0f;
+            if (isfinite(best_s)) {
+                for (int k = 0; k < 32; ++k) {
+                    const float sk = s_scores[k];
+                    const float w  = isfinite(sk) ? expf((sk - best_s) * eff_inv_t) : 0.0f;
+                    probs[k] = w;
+                    sum += w;
+                }
+            } else {
+                for (int k = 0; k < 32; ++k) probs[k] = (k == best_k) ? 1.0f : 0.0f;
+                sum = 1.0f;
+            }
+            const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+            for (int k = 0; k < 32; ++k) {
+                probs[k] = (inv_sum > 0.0f) ? (probs[k] * inv_sum) : ((k == best_k) ? 1.0f : 0.0f);
+            }
+            if (out_primary_probs != nullptr) {
+                float* dst_p = out_primary_probs + static_cast<size_t>(p) * 32;
+                for (int k = 0; k < 32; ++k) dst_p[k] = probs[k];
+            }
+
+            int chosen_k = best_k;
+            if (eff_temp > 0.0f) {
+                const float u = dflash_xorshift_u01(rng);
+                float cdf = 0.0f;
+                bool picked = false;
+                int last_pos_k = best_k;
+                for (int k = 0; k < 32; ++k) {
+                    if (probs[k] > 0.0f) last_pos_k = k;
+                    cdf += probs[k];
+                    if (!picked && u < cdf) {
+                        chosen_k = k;
+                        picked = true;
+                    }
+                }
+                if (!picked) chosen_k = last_pos_k;
+            }
+
+            const int32_t next_tok = p_cands[chosen_k];
+            const float q_chosen   = clamp01(probs[chosen_k]);
+            d_beam_toks[p] = next_tok;
+            d_beam_surv[p] = q_chosen;
+            if (out_primary_toks != nullptr) out_primary_toks[p] = next_tok;
+
+            if (out_conf != nullptr) {
+                const float q_conf = (eff_temp > 0.0f)
+                    ? clamp01(0.5f * (q_chosen + clamp01(probs[best_k])))
+                    : q_chosen;
+                conf_surv  *= q_conf;
+                conf_e_acc += conf_surv;
+                conf_q_sum += q_conf;
+                conf_q_last = q_conf;
+            }
+
+            if (p == 0) {
+                s_a0   = next_tok;
+                s_q0_0 = q_chosen;
+                int t2_k = -1;
+                float t2_s = -INFINITY;
+                int32_t t2_id = -1;
+                for (int k = 0; k < 32; ++k) {
+                    if (k == chosen_k) continue;
+                    const int32_t idk = p_cands[k];
+                    const float sk    = s_scores[k];
+                    if (idk < 0 || idk == next_tok || !isfinite(sk)) continue;
+                    if (t2_k < 0 || dflash_better_logit(sk, idk, t2_s, t2_id)) {
+                        t2_k  = k;
+                        t2_s  = sk;
+                        t2_id = idk;
+                    }
+                }
+                int t3_k = -1;
+                float t3_s = -INFINITY;
+                int32_t t3_id = -1;
+                for (int k = 0; k < 32; ++k) {
+                    if (k == chosen_k || k == t2_k) continue;
+                    const int32_t idk = p_cands[k];
+                    const float sk    = s_scores[k];
+                    if (idk < 0 || idk == next_tok || idk == t2_id || !isfinite(sk)) continue;
+                    if (t3_k < 0 || dflash_better_logit(sk, idk, t3_s, t3_id)) {
+                        t3_k  = k;
+                        t3_s  = sk;
+                        t3_id = idk;
+                    }
+                }
+                s_t2_id = t2_id;
+                s_q_t2  = (t2_k >= 0) ? clamp01(probs[t2_k]) : 0.0f;
+                s_t3_id = t3_id;
+                s_q_t3  = (t3_k >= 0) ? clamp01(probs[t3_k]) : 0.0f;
+            } else if (p == 1) {
+                int t2_k = -1;
+                float t2_s = -INFINITY;
+                int32_t t2_id = -1;
+                for (int k = 0; k < 32; ++k) {
+                    if (k == chosen_k) continue;
+                    const int32_t idk = p_cands[k];
+                    const float sk    = s_scores[k];
+                    if (idk < 0 || idk == next_tok || !isfinite(sk)) continue;
+                    if (t2_k < 0 || dflash_better_logit(sk, idk, t2_s, t2_id)) {
+                        t2_k  = k;
+                        t2_s  = sk;
+                        t2_id = idk;
+                    }
+                }
+                s_t2_at1_id = t2_id;
+                s_q_t2_at1  = (t2_k >= 0) ? clamp01(probs[t2_k]) : 0.0f;
+            }
+            s_pred = next_tok;
+        }
+        __syncthreads();
+    }
+
+    // -----------------------------------------------------------------------
+    // PASS 2: Stem 1 (fork_pos = 0) — Seeded by top2(p=0) or EAGLE-3 d0
+    // -----------------------------------------------------------------------
+    if (r == 0) {
+        const int32_t e_id = (d_eagle_d0 != nullptr) ? *d_eagle_d0 : -1;
+        const float   e_p  = (d_eagle_p0 != nullptr) ? clamp01(*d_eagle_p0) : 0.0f;
+        int32_t b0 = s_t2_id;
+        float   p_b0 = s_q_t2;
+        int32_t used_e = 0;
+        if (e_id >= 0 && e_id != s_a0 && e_p > s_q_t2) {
+            b0     = e_id;
+            p_b0   = e_p;
+            used_e = 1;
+        } else if (e_id >= 0 && e_id == s_t2_id) {
+            used_e = 1;
+        }
+        d_beam_toks[M + 0] = b0;
+        d_beam_surv[M + 0] = p_b0;
+        s_b0               = b0;
+        s_eagle_used       = used_e;
+        s_pred             = b0;
+    }
+    __syncthreads();
+
+    for (int p = 1; p < M; ++p) {
+        const int32_t pred = s_pred;
+        if (pred < 0) {
+            if (r == 0) {
+                d_beam_toks[M + p] = -1;
+                d_beam_surv[M + p] = 0.0f;
+            }
+            __syncthreads();
+            continue;
+        }
+        score_slot(p, pred);
+        if (r == 0) {
+            const int32_t* p_cands = cands + static_cast<size_t>(p) * 32;
+            float best_s = s_scores[0];
+            int32_t best_id = p_cands[0];
+            for (int k = 1; k < 32; ++k) {
+                const float sk    = s_scores[k];
+                const int32_t idk = p_cands[k];
+                if (dflash_better_logit(sk, idk, best_s, best_id)) {
+                    best_s  = sk;
+                    best_id = idk;
+                }
+            }
+            float q_best = 0.0f;
+            if (isfinite(best_s)) {
+                float z = 0.0f;
+                for (int k = 0; k < 32; ++k) {
+                    const float sk = s_scores[k];
+                    if (isfinite(sk)) z += expf((sk - best_s) * eff_inv_t);
+                }
+                q_best = (z > 0.0f) ? clamp01(1.0f / z) : 0.0f;
+            }
+            d_beam_toks[M + p] = best_id;
+            d_beam_surv[M + p] = q_best;
+            s_pred = best_id;
+        }
+        __syncthreads();
+    }
+
+    // -----------------------------------------------------------------------
+    // PASS 3: Stem 2 (fork_pos = 0 or 1) — Dynamic argmax(p_cand0_3rd, q0[0]*p_top2_at_1)
+    // -----------------------------------------------------------------------
+    if (r == 0) {
+        const int32_t e_id = (d_eagle_d0 != nullptr) ? *d_eagle_d0 : -1;
+        const float   e_p  = (d_eagle_p0 != nullptr) ? clamp01(*d_eagle_p0) : 0.0f;
+
+        int32_t cand0_3rd_id = -1;
+        float   p_cand0_3rd  = 0.0f;
+        if (s_t2_id >= 0 && s_t2_id != s_a0 && s_t2_id != s_b0) {
+            cand0_3rd_id = s_t2_id;
+            p_cand0_3rd  = s_q_t2;
+        } else if (s_t3_id >= 0 && s_t3_id != s_a0 && s_t3_id != s_b0) {
+            cand0_3rd_id = s_t3_id;
+            p_cand0_3rd  = s_q_t3;
+        }
+        if (!s_eagle_used && e_id >= 0 && e_id != s_a0 && e_id != s_b0) {
+            if (cand0_3rd_id < 0 || e_p > p_cand0_3rd) {
+                cand0_3rd_id = e_id;
+                p_cand0_3rd  = e_p;
+            }
+        }
+
+        const float score_fork1 = (M >= 2 && s_t2_at1_id >= 0) ? (s_q0_0 * s_q_t2_at1) : -1.0f;
+        if (M >= 2 && s_t2_at1_id >= 0 && (score_fork1 > p_cand0_3rd || cand0_3rd_id < 0)) {
+            s_fork2 = 1;
+            d_beam_toks[2 * M + 0] = s_a0;
+            d_beam_surv[2 * M + 0] = s_q0_0;
+            d_beam_toks[2 * M + 1] = s_t2_at1_id;
+            d_beam_surv[2 * M + 1] = s_q_t2_at1;
+            s_pred = s_t2_at1_id;
+        } else {
+            s_fork2 = 0;
+            d_beam_toks[2 * M + 0] = cand0_3rd_id;
+            d_beam_surv[2 * M + 0] = p_cand0_3rd;
+            s_pred = cand0_3rd_id;
+        }
+        if (d_beam_fork_pos != nullptr) {
+            d_beam_fork_pos[0] = 0;
+            d_beam_fork_pos[1] = 0;
+            d_beam_fork_pos[2] = s_fork2;
+        }
+    }
+    __syncthreads();
+
+    const int stem2_start = (s_fork2 == 1) ? 2 : 1;
+    for (int p = stem2_start; p < M; ++p) {
+        const int32_t pred = s_pred;
+        if (pred < 0) {
+            if (r == 0) {
+                d_beam_toks[2 * M + p] = -1;
+                d_beam_surv[2 * M + p] = 0.0f;
+            }
+            __syncthreads();
+            continue;
+        }
+        score_slot(p, pred);
+        if (r == 0) {
+            const int32_t* p_cands = cands + static_cast<size_t>(p) * 32;
+            float best_s = s_scores[0];
+            int32_t best_id = p_cands[0];
+            for (int k = 1; k < 32; ++k) {
+                const float sk    = s_scores[k];
+                const int32_t idk = p_cands[k];
+                if (dflash_better_logit(sk, idk, best_s, best_id)) {
+                    best_s  = sk;
+                    best_id = idk;
+                }
+            }
+            float q_best = 0.0f;
+            if (isfinite(best_s)) {
+                float z = 0.0f;
+                for (int k = 0; k < 32; ++k) {
+                    const float sk = s_scores[k];
+                    if (isfinite(sk)) z += expf((sk - best_s) * eff_inv_t);
+                }
+                q_best = (z > 0.0f) ? clamp01(1.0f / z) : 0.0f;
+            }
+            d_beam_toks[2 * M + p] = best_id;
+            d_beam_surv[2 * M + p] = q_best;
+            s_pred = best_id;
+        }
+        __syncthreads();
+    }
+
+    if (r == 0 && out_conf != nullptr) {
+        const float mean_q = (M > 0) ? (conf_q_sum / static_cast<float>(M)) : 0.0f;
+        float q_ext = 0.5f * (mean_q + conf_q_last);
+        if (q_ext > 0.92f) q_ext = 0.92f;
+        if (q_ext < 0.0f)  q_ext = 0.0f;
+        float e_proj = conf_e_acc;
+        float s_ext  = conf_surv;
+        for (int p = M; p < 15; ++p) {
+            s_ext  *= q_ext;
+            e_proj += s_ext;
+        }
+        out_conf->e_acc        = conf_e_acc;
+        out_conf->tail_surv    = conf_surv;
+        out_conf->mean_q       = mean_q;
+        out_conf->e_acc_proj15 = e_proj;
+    }
+}
+
+inline void launch_dflash_candidate_selector_beam3_v12(
+    const float* unary,
+    const int32_t* cands,
+    const __nv_bfloat16* h_sel,
+    const __nv_bfloat16* pred_cb,
+    const __nv_bfloat16* succ_cb,
+    int32_t anchor_tok_imm,
+    const int32_t* d_anchor_tok,
+    const int32_t* d_eagle_d0,
+    const float* d_eagle_p0,
+    int32_t* d_beam_toks,
+    float* d_beam_surv,
+    int32_t* d_beam_fork_pos,
+    int M,
+    int rank,
+    float temperature = 0.0f,
+    uint64_t rng_seed = 0ULL,
+    const float* d_temp = nullptr,
+    const uint64_t* d_seed = nullptr,
+    int32_t* out_primary_toks = nullptr,
+    float* out_primary_probs = nullptr,
+    DFlashConfOut* out_conf = nullptr,
+    cudaStream_t stream = nullptr) {
+    if (M <= 0 || d_beam_toks == nullptr || d_beam_surv == nullptr) return;
+    dflash_candidate_selector_beam3_v12_kernel<<<1, 256, 0, stream>>>(
+        unary, cands, h_sel, pred_cb, succ_cb,
+        anchor_tok_imm, d_anchor_tok, d_eagle_d0, d_eagle_p0,
+        d_beam_toks, d_beam_surv, d_beam_fork_pos,
+        M, rank, temperature, rng_seed, d_temp, d_seed,
+        out_primary_toks, out_primary_probs, out_conf);
+}
+
+inline void launch_dflash_candidate_selector_beam3_v12_params(
+    const float* unary,
+    const int32_t* cands,
+    const __nv_bfloat16* h_sel,
+    const __nv_bfloat16* pred_cb,
+    const __nv_bfloat16* succ_cb,
+    int32_t anchor_tok_imm,
+    const int32_t* d_anchor_tok,
+    const int32_t* d_eagle_d0,
+    const float* d_eagle_p0,
+    int32_t* d_beam_toks,
+    float* d_beam_surv,
+    int32_t* d_beam_fork_pos,
+    int M,
+    int rank,
+    const DFlashSampleParamsGpu* d_params,
+    int32_t* out_primary_toks = nullptr,
+    float* out_primary_probs = nullptr,
+    DFlashConfOut* out_conf = nullptr,
+    cudaStream_t stream = nullptr) {
+    if (M <= 0 || d_beam_toks == nullptr || d_beam_surv == nullptr) return;
+    const float* d_temp = (d_params != nullptr) ? &d_params->temperature : nullptr;
+    const uint64_t* d_seed = (d_params != nullptr) ? &d_params->seed : nullptr;
+    dflash_candidate_selector_beam3_v12_kernel<<<1, 256, 0, stream>>>(
+        unary, cands, h_sel, pred_cb, succ_cb,
+        anchor_tok_imm, d_anchor_tok, d_eagle_d0, d_eagle_p0,
+        d_beam_toks, d_beam_surv, d_beam_fork_pos,
+        M, rank, 0.0f, 0ULL, d_temp, d_seed,
+        out_primary_toks, out_primary_probs, out_conf);
+}
+
+// ---------------------------------------------------------------------------
 // 12. V12 DFlash3 EVICT Multi-Stem Tree Builder (`M in {8, 12, 16, 24}`, W = 1..3 stems!)
 //     Builds an optimal expected-acceptance multi-stem tree (`b0 -> b1 -> b2`) in ONE
 //     backbone pass from the W=2..3 Batched-Beam L2 Causal Refiner outputs:

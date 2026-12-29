@@ -2205,6 +2205,8 @@ public:
             static const bool df_hybrid_env = env_bool("SPARK_HYBRID_DFLASH", true);
             static const bool df_tree_v11 = env_bool("SPARK_V11_TREE_DFLASH", false);
             static const bool df_tree_eagle_alt = env_bool("SPARK_V11_TREE_DFLASH_EAGLE_ALT", false);
+            static const bool df_multistem_v12 = env_bool("SPARK_V12_MULTISTEM_TREE", false);
+            static const bool df_multistem_eagle_alt = env_bool("SPARK_V12_MULTISTEM_EAGLE_ALT", true);
             static const float df_tree_margin = env_float("SPARK_V11_TREE_DFLASH_MARGIN", 1.5f);
             static const float df_tree_prob = env_float("SPARK_V11_TREE_DFLASH_PROB", 0.55f);
             static const int df_tree_max_forks = std::max(1, std::min(4, env_int("SPARK_V11_TREE_DFLASH_MAX_FORKS", 3)));
@@ -2215,11 +2217,15 @@ public:
                                         eng_.options().spec_tree_nodes == 0 && !eng_.options().mtp_while &&
                                         eng_.options().max_mtp_depth < 2);
             const bool v12_evict = ss.hybrid_ctrl.evict_prose_enabled;
-            const int df_target_B = (!df_fixed_block && df_B_cfg >= (v12_evict ? 4 : (v11_df_router ? 8 : 12))) ? ss.dflash_cur_block : df_B_cfg;
-            const int df_B = (v11_df_router || df_fixed_block || v12_evict)
-                ? chonk::quantize_dflash_block(df_target_B, df_B_cfg, max_rem, kv_avail, df_fixed_block, v12_evict)
+            const bool v12_multistem = df_multistem_v12;
+            const bool lean_buckets = v12_evict && !v12_multistem;
+            const int df_target_B = (!df_fixed_block && df_B_cfg >= (lean_buckets ? 4 : ((v11_df_router || v12_multistem) ? 8 : 12))) ? ss.dflash_cur_block : df_B_cfg;
+            const int df_B = (v11_df_router || df_fixed_block || v12_evict || v12_multistem)
+                ? chonk::quantize_dflash_block(df_target_B, df_B_cfg, max_rem, kv_avail, df_fixed_block, lean_buckets)
                 : std::min({df_target_B, df_B_cfg, max_rem, kv_avail + 1});
-            if ((!hybrid_dflash || ss.prefer_dflash) && !sd.force_close_think && sd.think_end_logit_bias <= 0.0f &&
+            const bool allow_df_now = (!hybrid_dflash || ss.prefer_dflash ||
+                                       (v12_multistem && ss.dflash_cooldown == 0));
+            if (allow_df_now && !sd.force_close_think && sd.think_end_logit_bias <= 0.0f &&
                 df_B >= 2 && eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps)) {
                 if (ss.dflash_staged_taps > 0) {
                     eng_.dflash_flush_staged_taps(
@@ -2235,15 +2241,18 @@ public:
                 int     win_path[16] = {};
                 for (int j = 0; j < 16; ++j) win_path[j] = j;
                 int n_acc = 0;
-                const bool use_tree_now = df_tree_v11 && df_B >= 4 &&
-                    ss.dflash_probe_rounds == 0 && !ss.dflash_json_burst &&
-                    !(df_B >= 16 && df_tree_struct_bypass_ema > 0.0f && ss.dflash_ema_acc >= df_tree_struct_bypass_ema);
+                const bool use_tree_now =
+                    (v12_multistem && df_B >= 4) ||
+                    (df_tree_v11 && df_B >= 4 &&
+                     ss.dflash_probe_rounds == 0 && !ss.dflash_json_burst &&
+                     !(df_B >= 16 && df_tree_struct_bypass_ema > 0.0f && ss.dflash_ema_acc >= df_tree_struct_bypass_ema));
                 bool used_eagle_alt_now = false;
 
                 if (use_tree_now) {
                     int8_t node_parents[16] = {};
                     const int eff_forks = (df_B <= 8) ? std::min(df_tree_max_forks, 1) : df_tree_max_forks;
-                    used_eagle_alt_now = df_tree_eagle_alt && ss.use_mtp && eng_.options().load_mtp &&
+                    const bool want_eagle_alt = v12_multistem ? df_multistem_eagle_alt : df_tree_eagle_alt;
+                    used_eagle_alt_now = want_eagle_alt && ss.use_mtp && eng_.options().load_mtp &&
                                          ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
                                          (ss.mtp_pos == sd.kv_pos - ss.n_sync) &&
                                          (ss.mtp_pos + ss.n_sync < eng_.options().max_seq_len);
@@ -2256,6 +2265,7 @@ public:
                             used_eagle_alt_now ? ss.n_sync : 0, used_eagle_alt_now ? ss.mtp_pos : 0,
                             verify_toks, target_toks, node_parents, nullptr, nullptr,
                             nullptr, nullptr, nullptr, nullptr, &df_conf);
+                        // Exact topological multi-stem greedy walk (handles arbitrary M<=16 parent trees, 0.0000 KL!)
                         int cur = 0;
                         int plen = 1;
                         win_path[0] = 0;
@@ -2293,44 +2303,79 @@ public:
                             verify_toks, target_toks, node_parents, &b_main, nullptr,
                             df_cand_ids, df_cand_probs, t_ids.data(), t_vals.data(), &df_conf);
 
+                        // Exact multi-child without-replacement stochastic tree verification (0.0000 KL!)
+                        // Handles arbitrary M<=16 multi-stem parent topologies (Stem 0 Leviathan + residual
+                        // without-replacement across ALL alt children, plus exact Traversal walk down Stem 1/2!).
                         std::vector<std::pair<int32_t, float>> probs;
                         probs.reserve(512);
                         int cur = 0;
                         int plen = 1;
                         int depth = 0;
+                        bool on_stem0 = true;
                         win_path[0] = 0;
                         while (true) {
                             build_top512_probs(t_ids.data() + static_cast<size_t>(cur) * 512,
                                                t_vals.data() + static_cast<size_t>(cur) * 512, sd.sampling, probs);
-                            const int prim_child = (cur + 1 < b_main && static_cast<int>(node_parents[cur + 1]) == cur)
-                                ? (cur + 1) : -1;
-                            if (prim_child >= 0 && depth < K && plen < 16) {
-                                int32_t chosen = 0;
-                                if (spec_verify_stochastic_draft_k(
-                                        probs, df_cand_ids + depth * 32, df_cand_probs + depth * 32,
-                                        32, verify_toks[prim_child], ss.rng, chosen)) {
-                                    emitted[n_acc++] = verify_toks[prim_child];
-                                    cur = prim_child;
-                                    win_path[plen++] = cur;
-                                    ++depth;
-                                    continue;
+                            int children[16];
+                            int n_children = 0;
+                            for (int c = cur + 1; c < df_B && n_children < 16; ++c) {
+                                if (static_cast<int>(node_parents[c]) == cur) {
+                                    children[n_children++] = c;
                                 }
-                                int alt_child = -1;
-                                for (int c = b_main; c < df_B; ++c) {
-                                    if (static_cast<int>(node_parents[c]) == cur && verify_toks[c] == chosen) {
-                                        alt_child = c;
-                                        break;
+                            }
+                            if (n_children > 0 && plen < 16) {
+                                const int prim_child = (on_stem0 && depth < K &&
+                                                        (v12_multistem || (cur + 1 < b_main && children[0] == cur + 1)))
+                                    ? children[0] : -1;
+                                if (prim_child >= 0) {
+                                    int32_t chosen = 0;
+                                    if (spec_verify_stochastic_draft_k(
+                                            probs, df_cand_ids + depth * 32, df_cand_probs + depth * 32,
+                                            32, verify_toks[prim_child], ss.rng, chosen)) {
+                                        emitted[n_acc++] = verify_toks[prim_child];
+                                        cur = prim_child;
+                                        win_path[plen++] = cur;
+                                        ++depth;
+                                        continue;
                                     }
+                                    int alt_child = -1;
+                                    for (int ci = 0; ci < n_children; ++ci) {
+                                        const int c = children[ci];
+                                        if (c != prim_child && verify_toks[c] == chosen) {
+                                            alt_child = c;
+                                            break;
+                                        }
+                                    }
+                                    if (alt_child >= 0) {
+                                        emitted[n_acc++] = chosen;
+                                        cur = alt_child;
+                                        win_path[plen++] = cur;
+                                        ++depth;
+                                        on_stem0 = false;
+                                        continue;
+                                    }
+                                    emitted[n_acc] = chosen;
+                                    break;
+                                } else {
+                                    const int32_t chosen = sample_from_probs(probs, ss.rng);
+                                    int matched_child = -1;
+                                    for (int ci = 0; ci < n_children; ++ci) {
+                                        const int c = children[ci];
+                                        if (verify_toks[c] == chosen) {
+                                            matched_child = c;
+                                            break;
+                                        }
+                                    }
+                                    if (matched_child >= 0) {
+                                        emitted[n_acc++] = chosen;
+                                        cur = matched_child;
+                                        win_path[plen++] = cur;
+                                        ++depth;
+                                        continue;
+                                    }
+                                    emitted[n_acc] = chosen;
+                                    break;
                                 }
-                                if (alt_child >= 0) {
-                                    emitted[n_acc++] = chosen;
-                                    cur = alt_child;
-                                    win_path[plen++] = cur;
-                                    ++depth;
-                                    continue;
-                                }
-                                emitted[n_acc] = chosen;
-                                break;
                             } else {
                                 emitted[n_acc] = sample_from_probs(probs, ss.rng);
                                 break;
@@ -2404,15 +2449,16 @@ public:
                 }
                 ss.dflash_pending_ingest = n_emit;
                 static const int probe_sum_limit = env_int("SPARK_HYBRID_PROBE_SUM", 2);
-                if (v11_df_router || v12_evict) {
-                    if (hybrid_dflash) {
-                        // Keep EAGLE-3 verify hidden/taps & sync_toks warm for instant demotion or B>=2 transition!
+                if (v11_df_router || v12_evict || v12_multistem) {
+                    if (hybrid_dflash || (v12_multistem && ss.use_mtp && eng_.options().load_mtp)) {
+                        // Keep EAGLE-3 verify hidden/taps & sync_toks warm for instant demotion or EAGLE-3 d0 alt-arm!
                         ss.n_sync = n_emit;
                         for (int j = 0; j < n_emit; ++j) ss.sync_toks[j] = emitted[j];
                     }
                     ss.sync_to_hybrid_ctrl();
                     ss.hybrid_ctrl.df_B_cfg = df_B_cfg;
                     ss.hybrid_ctrl.evict_cfg.max_b = df_B_cfg;
+                    ss.hybrid_ctrl.multistem_tree_enabled = v12_multistem;
                     ss.hybrid_ctrl.fixed_block = df_fixed_block;
                     ss.hybrid_ctrl.hybrid_dflash = hybrid_dflash;
                     ss.hybrid_ctrl.probe_sum_limit = probe_sum_limit;
@@ -2429,7 +2475,7 @@ public:
                         if (used_eagle_alt_now) {
                             ss.n_sync = n_emit;
                             for (int j = 0; j < n_emit; ++j) ss.sync_toks[j] = emitted[j];
-                        } else {
+                        } else if (!v12_multistem) {
                             ss.use_mtp = false;
                         }
                     }

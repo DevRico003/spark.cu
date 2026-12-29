@@ -275,6 +275,57 @@ int main() {
         unsetenv("SPARK_V12_EVICT_DFLASH");
     }
 
+    // 6. HybridDrafterController: Unified Multi-Stem Beam-3 mode (`SPARK_V12_MULTISTEM_TREE=1`)
+    {
+        setenv("SPARK_V12_MULTISTEM_TREE", "1", 1);
+        HybridDrafterController ms_ctrl;
+        ms_ctrl.configure_from_env(16);
+        assert(ms_ctrl.multistem_tree_enabled);
+        ms_ctrl.reset(/*start_dflash=*/false, 16);
+        assert(ms_ctrl.state.prefer_dflash);
+        assert(ms_ctrl.state.dflash_cur_block == 8);
+        assert(ms_ctrl.select_block(nullptr, 100, 1024) == 8);
+
+        // Prose (ema < 4.5): stays active in Multi-Stem DFlash2 at B=8
+        assert(!ms_ctrl.on_dflash_round(/*n_acc=*/3, /*df_B=*/8, 3.0f, 0.12f, 3.2f));
+        assert(ms_ctrl.state.prefer_dflash);
+        assert(ms_ctrl.state.dflash_cur_block == 8);
+
+        // Code (4.5 <= ema < 7.5): scales up to B=12
+        assert(!ms_ctrl.on_dflash_round(/*n_acc=*/7, /*df_B=*/8, 6.2f, 0.25f, 6.8f));
+        assert(ms_ctrl.state.dflash_ema_acc >= 4.5f && ms_ctrl.state.dflash_ema_acc < 7.5f);
+        assert(ms_ctrl.state.dflash_cur_block == 12);
+        assert(ms_ctrl.select_block(nullptr, 100, 1024) == 12);
+
+        // Struct (ema >= 7.5): scales up to B=16
+        assert(!ms_ctrl.on_dflash_round(/*n_acc=*/11, /*df_B=*/12, 12.0f, 0.55f, 12.0f));
+        assert(ms_ctrl.state.dflash_ema_acc >= 7.5f);
+        assert(ms_ctrl.state.dflash_cur_block == 16);
+        assert(ms_ctrl.select_block(nullptr, 100, 1024) == 16);
+
+        // json_burst forces B=16 even if ema < 7.5
+        ms_ctrl.state.dflash_ema_acc = 3.0f;
+        ms_ctrl.state.dflash_json_burst = true;
+        assert(!ms_ctrl.on_dflash_round(/*n_acc=*/3, /*df_B=*/16, 3.0f, 0.1f, 3.0f));
+        assert(ms_ctrl.state.dflash_cur_block == 16);
+
+        // Sustained n_acc==0 collapse -> demotes with cooldown=4, then quickly re-promotes at B=8
+        ms_ctrl.state.dflash_json_burst = false;
+        ms_ctrl.state.dflash_ema_acc = 0.8f;
+        assert(!ms_ctrl.on_dflash_round(0, 8, 0.1f, 0.0f, 0.1f));
+        assert(!ms_ctrl.on_dflash_round(0, 8, 0.1f, 0.0f, 0.1f));
+        assert(ms_ctrl.on_dflash_round(0, 8, 0.1f, 0.0f, 0.1f));
+        assert(!ms_ctrl.state.prefer_dflash && ms_ctrl.state.dflash_cooldown == 4);
+        for (int c = 0; c < 4; ++c) assert(!ms_ctrl.on_eagle_round(2, false));
+        assert(ms_ctrl.on_eagle_round(2, false));
+        assert(ms_ctrl.state.prefer_dflash && ms_ctrl.state.dflash_cur_block == 8);
+
+        setenv("SPARK_V12_MULTISTEM_TREE", "0", 1);
+        ms_ctrl.configure_from_env(16);
+        assert(!ms_ctrl.multistem_tree_enabled);
+        unsetenv("SPARK_V12_MULTISTEM_TREE");
+    }
+
     std::puts("test_v12_evict: ALL PASSED");
     return 0;
 }

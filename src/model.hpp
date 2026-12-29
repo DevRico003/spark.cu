@@ -2130,6 +2130,13 @@ private:
     uint16_t* d_dflash_tree_anc_masks_16_ = nullptr;     // [16]
     int8_t*   d_dflash_tree_node_parents_ = nullptr;     // [16]
     int32_t*  d_dflash_tree_eagle_d0_ = nullptr;         // [1]
+    // V12 Unified 3-Stem DFlash2 Beam-3 + TreeWY-GDP scratch buffers (~450 B total)
+    int32_t*  d_dflash_beam_toks_ = nullptr;             // [3 * 15]
+    float*    d_dflash_beam_surv_ = nullptr;             // [3 * 15]
+    int32_t*  d_dflash_beam_fork_pos_ = nullptr;         // [3]
+    int8_t*   d_dflash_multistem_parents_ = nullptr;     // [24]
+    void*     d_dflash_multistem_meta_ = nullptr;        // [1] DFlash3MultiStemMeta
+    float*    d_dflash_eagle_p0_ = nullptr;              // [1]
     cudaGraphExec_t g_dflash_tree_fused_[17][2] = {};    // [B=2..16][has_eagle_alt=0..1]
     int g_dflash_tree_fused_key_[17][2] = {};
     void* d_draft_conf_ = nullptr;             // opaque kernels::DraftConfOut* [1] on device

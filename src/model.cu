@@ -9575,6 +9575,10 @@ void NemoChonkEngine::run_dsa_tree16_devmask(
     if (opts_.dosa_v10 && st.dosa_page_minmax != nullptr) {
         dosa_update_page_bounds_dpos_v10_kernel<<<2, 128, 0, stream_>>>(
             st.idx_k_fp8, st.idx_k_scale, st.dosa_page_minmax, d_kv_pos_ptr, T, pt_gpu);
+        if (st.dosa_page_ball != nullptr) {
+            launch_dosa_update_page_ball_bounds_dpos_v12(
+                st.idx_k_fp8, st.idx_k_scale, st.dosa_page_ball, d_kv_pos_ptr, T, pt_gpu, stream_);
+        }
         if (dosa_superbox_v11_ && st.dosa_slot_superbox(seq_slot) != nullptr) {
             launch_dosa_update_superbox_bounds_dpos_v11(
                 st.dosa_page_minmax, st.dosa_slot_superbox(seq_slot),
@@ -9584,7 +9588,7 @@ void NemoChonkEngine::run_dsa_tree16_devmask(
     }
 
     const bool use_splitk_mqa = opts_.use_dsa_v8 && st.fp8_kv && T <= 64;
-    if (opts_.dosa_v10 && dosa_dpos_v11_ && st.dosa_page_minmax != nullptr &&
+    if (opts_.dosa_v10 && dosa_dpos_v11_ && dosa_long_ctx_active_ && st.dosa_page_minmax != nullptr &&
         d_dosa_page_ub_ != nullptr && T <= 16) {
         if (dosa_superbox_v11_ && st.dosa_slot_superbox(seq_slot) != nullptr) {
             launch_dosa_superbox_topk2048_48sm_v11(
@@ -17604,6 +17608,19 @@ void NemoChonkEngine::step_dflash_fused_c1(
     if (slot == 0) seq_len_ = slot_seq_len_[0];
 }
 
+static inline bool v12_multistem_tree_enabled() {
+    static const bool v = env_truthy("SPARK_V12_MULTISTEM_TREE");
+    return v;
+}
+
+static inline bool v12_multistem_eagle_alt_enabled() {
+    static const bool v = []() {
+        const char* e = std::getenv("SPARK_V12_MULTISTEM_EAGLE_ALT");
+        return (e != nullptr && e[0] != '\0') ? (std::atoi(e) != 0) : true;
+    }();
+    return v;
+}
+
 void NemoChonkEngine::step_dflash_tree_fused_c1(
     int slot,
     int32_t anchor_tok,
@@ -17638,14 +17655,29 @@ void NemoChonkEngine::step_dflash_tree_fused_c1(
     const int I = dflash_w_.inter_dim;
     const int V = cfg_.vocab_size;
     const int rms_tpb = (dflash_fast_enabled_ && (D & 7) == 0 && (D >> 3) >= 384) ? 384 : 256;
+    const bool use_multistem = v12_multistem_tree_enabled();
 
     const int ingest_pos = kv_pos - T_sync;
-    if (!dflash_w_.loaded || slot < 0 || slot >= 4 || dflash_cache_slot_ != slot ||
+    if (!dflash_w_.loaded || slot < 0 || slot >= 4 || (B > 12 && slot >= 4) ||
+        B > gdp_rollback_capacity(slot) ||
+        dflash_cache_slot_ != slot ||
         dflash_cache_ctx_len_ != ingest_pos || kv_pos >= dflash_max_ctx_) {
         throw std::runtime_error("step_dflash_tree_fused_c1 called when DFlash2 slot cache is not aligned");
     }
 
-    const bool run_eagle = use_eagle_alt && mtp_w_.loaded && eagle_sync_toks_opt != nullptr &&
+    if (use_multistem && d_dflash_beam_toks_ == nullptr) {
+        d_dflash_beam_toks_         = static_cast<int32_t*>(gpu_alloc(3ULL * 15ULL * sizeof(int32_t)));
+        d_dflash_beam_surv_         = static_cast<float*>(gpu_alloc(3ULL * 15ULL * sizeof(float)));
+        d_dflash_beam_fork_pos_     = static_cast<int32_t*>(gpu_alloc(3ULL * sizeof(int32_t)));
+        d_dflash_multistem_parents_ = static_cast<int8_t*>(gpu_alloc(24ULL * sizeof(int8_t)));
+        CHONK_CUDA_CHECK(cudaMalloc(&d_dflash_multistem_meta_, sizeof(DFlash3MultiStemMeta)));
+        d_dflash_eagle_p0_          = static_cast<float*>(gpu_alloc(sizeof(float)));
+    }
+
+    const bool eagle_allowed = use_multistem
+        ? (use_eagle_alt && v12_multistem_eagle_alt_enabled())
+        : use_eagle_alt;
+    const bool run_eagle = eagle_allowed && mtp_w_.loaded && eagle_sync_toks_opt != nullptr &&
                            eagle_n_sync >= 1 && eagle_n_sync <= kMaxVerifySlots &&
                            eagle_mtp_pos >= 0 && (eagle_mtp_pos + eagle_n_sync < opts_.max_seq_len);
 
@@ -17662,7 +17694,7 @@ void NemoChonkEngine::step_dflash_tree_fused_c1(
         dflash_ingest_last_taps_graphed(T_sync, ingest_pos);
     }
 
-    // 1b. Optional Parallel EAGLE-3 d0 Alt-Arm (runs async on stream_ right before captured graph!)
+    // 1b. Optional EAGLE-3 d0 (+ calibrated p0 for Multi-Stem Beam-3!) async on stream_ before captured graph
     if (run_eagle) {
         const int v_mtp_scan = mtp_w2_scan_rows(allow_shortlist, slot);
         sync_slot_oov_to_device(slot, v_mtp_scan);
@@ -17675,9 +17707,18 @@ void NemoChonkEngine::step_dflash_tree_fused_c1(
             d_slot_verify_hidden_ + static_cast<size_t>(slot) * kMaxVerifySlots * D,
             eagle_n_sync, 0, slot, d_mtp_pos_, nullptr, mtp_w_.has_3tap,
             mtp_w_.has_3tap ? (d_slot_verify_taps_ + static_cast<size_t>(slot) * kMaxVerifySlots * 3 * D) : nullptr);
-        emit_draft_head_argmax_on_stream(
-            d_mtp_h_out_ + static_cast<size_t>(eagle_n_sync - 1) * D, false, allow_shortlist, slot);
-        unpack_best_to_tok_kernel<<<1, 1, 0, stream_>>>(d_cs_best_, d_dflash_tree_eagle_d0_, V);
+        if (use_multistem && d_draft_conf_ != nullptr && d_dflash_eagle_p0_ != nullptr) {
+            emit_draft_head_conf_on_stream(
+                d_mtp_h_out_ + static_cast<size_t>(eagle_n_sync - 1) * D,
+                allow_shortlist, d_dflash_tree_eagle_d0_, d_draft_conf_, slot);
+            const auto* d_conf_ptr = static_cast<const DraftConfOut*>(d_draft_conf_);
+            CHONK_CUDA_CHECK(cudaMemcpyAsync(
+                d_dflash_eagle_p0_, &d_conf_ptr->prob, sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+        } else {
+            emit_draft_head_argmax_on_stream(
+                d_mtp_h_out_ + static_cast<size_t>(eagle_n_sync - 1) * D, false, allow_shortlist, slot);
+            unpack_best_to_tok_kernel<<<1, 1, 0, stream_>>>(d_cs_best_, d_dflash_tree_eagle_d0_, V);
+        }
     }
 
     CHONK_CUDA_CHECK(cudaMemcpyAsync(d_dflash_anchor_tok_, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
@@ -17694,7 +17735,7 @@ void NemoChonkEngine::step_dflash_tree_fused_c1(
     const bool b1_tier  = (allow_shortlist && slot_use_band1_tier_[slot]);
     const int eff_forks = std::max(0, std::min(4, max_forks));
     const bool use_dosa_long = dosa_dpos_v11_ && ((kv_pos + B) >= dosa_min_seq_v11_);
-    const int key = (slot << 10) | (eff_forks << 7) | (use_dosa_long ? 64 : 0) |
+    const int key = (slot << 11) | (use_multistem ? (1 << 10) : 0) | (eff_forks << 7) | (use_dosa_long ? 64 : 0) |
                     (allow_shortlist ? 1 : 0) | (use_shortlist_lm ? 2 : 0) |
                     (fast_lm ? 4 : 0) | (lat_tier ? 8 : 0) | (b1_tier ? 16 : 0) | (need_sample ? 32 : 0);
 
@@ -17772,7 +17813,7 @@ void NemoChonkEngine::step_dflash_tree_fused_c1(
                 B, D, dflash_w_.conv_kernel, dflash_w_.conv_group, 1, stream_);
         }
 
-        // 4. Draft LM head + CandidateSelector exporting Top-1/Top-2/Margin for slots 0..2!
+        // 4. Draft LM head + CandidateSelector (V12 3-Stem Beam-3 or V11 Single-Alt Tree)
         const __nv_bfloat16* h_draft = d_dflash_h_ + D;
         dflash_rmsnorm_bf16_kernel<<<M, rms_tpb, 0, stream_>>>(
             h_draft, dflash_w_.norm, d_dflash_xn_, M, D, dflash_w_.rms_eps);
@@ -17798,39 +17839,77 @@ void NemoChonkEngine::step_dflash_tree_fused_c1(
             dflash_topk32_pass2_kernel<<<M, 256, 0, stream_>>>(
                 d_dflash_part_v_, d_dflash_part_i_, nullptr, d_dflash_top_v_, d_dflash_top_i_, M);
         }
-        run_linear(dflash_w_.sel_hidden_proj, d_dflash_xn_, d_dflash_hsel_, M, false);
-        launch_dflash_candidate_selector_params(
-            d_dflash_top_v_, d_dflash_top_i_, d_dflash_hsel_,
-            dflash_w_.sel_pred_cb, dflash_w_.sel_succ_cb,
-            0, d_dflash_block_ids_,
-            d_dflash_out_toks_, d_dflash_probs_,
-            M, dflash_w_.selector_rank,
-            static_cast<const DFlashSampleParamsGpu*>(d_dflash_sample_params_),
-            nullptr, stream_,
-            d_dflash_conf_,
-            static_cast<DFlashTreeSlotMeta*>(d_dflash_tree_slot_meta_));
+        if (dflash_w_.sel_pred_cb != nullptr && dflash_w_.sel_succ_cb != nullptr) {
+            run_linear(dflash_w_.sel_hidden_proj, d_dflash_xn_, d_dflash_hsel_, M, false);
+        }
 
-        // 4b. Build 16-Node Verification Tree on GPU -> d_token_ids_[0..B-1], packed_parents, anc_masks_16!
-        launch_dflash_build_tree_v11(
-            d_dflash_anchor_tok_,
-            d_dflash_out_toks_,
-            static_cast<const DFlashTreeSlotMeta*>(d_dflash_tree_slot_meta_),
-            run_eagle ? d_dflash_tree_eagle_d0_ : nullptr,
-            d_token_ids_,
-            d_dflash_tree_packed_parents_,
-            d_dflash_tree_anc_masks_16_,
-            d_dflash_tree_node_parents_,
-            static_cast<DFlashTreeBuildMeta*>(d_dflash_tree_build_meta_),
-            B, margin_thresh, prob_thresh, eff_forks, stream_);
+        if (use_multistem) {
+            // 4a. V12 1-CTA 3-Stem CandidateSelector Beam-3 (~0.015 ms, 0 extra DFlash2 forward passes!)
+            launch_dflash_candidate_selector_beam3_v12_params(
+                d_dflash_top_v_, d_dflash_top_i_,
+                (dflash_w_.sel_pred_cb != nullptr) ? d_dflash_hsel_ : nullptr,
+                dflash_w_.sel_pred_cb, dflash_w_.sel_succ_cb,
+                0, d_dflash_block_ids_,
+                run_eagle ? d_dflash_tree_eagle_d0_ : nullptr,
+                run_eagle ? d_dflash_eagle_p0_ : nullptr,
+                d_dflash_beam_toks_, d_dflash_beam_surv_, d_dflash_beam_fork_pos_,
+                M, dflash_w_.selector_rank,
+                static_cast<const DFlashSampleParamsGpu*>(d_dflash_sample_params_),
+                d_dflash_out_toks_, d_dflash_probs_, d_dflash_conf_, stream_);
+
+            // 4b. Build Optimal EVICT Multi-Stem Tree (M = B in {8, 12, 16}, auto-collapses to chain on JSON!)
+            launch_dflash3_build_multistem_tree_v12(
+                d_dflash_anchor_tok_,
+                d_dflash_beam_toks_,
+                d_dflash_beam_surv_,
+                d_dflash_beam_fork_pos_,
+                nullptr,
+                d_token_ids_,
+                d_dflash_tree_packed_parents_,
+                nullptr,
+                nullptr,
+                d_dflash_tree_anc_masks_16_,
+                d_dflash_multistem_parents_,
+                nullptr,
+                static_cast<DFlash3MultiStemMeta*>(d_dflash_multistem_meta_),
+                /*W=*/3, /*L_beam=*/M, /*M_imm=*/B,
+                /*d_M_opt=*/nullptr, /*min_main_len=*/2, /*min_branch_gain=*/0.08f,
+                stream_);
+        } else {
+            launch_dflash_candidate_selector_params(
+                d_dflash_top_v_, d_dflash_top_i_, d_dflash_hsel_,
+                dflash_w_.sel_pred_cb, dflash_w_.sel_succ_cb,
+                0, d_dflash_block_ids_,
+                d_dflash_out_toks_, d_dflash_probs_,
+                M, dflash_w_.selector_rank,
+                static_cast<const DFlashSampleParamsGpu*>(d_dflash_sample_params_),
+                nullptr, stream_,
+                d_dflash_conf_,
+                static_cast<DFlashTreeSlotMeta*>(d_dflash_tree_slot_meta_));
+
+            // 4b. Build 16-Node Verification Tree on GPU -> d_token_ids_[0..B-1], packed_parents, anc_masks_16!
+            launch_dflash_build_tree_v11(
+                d_dflash_anchor_tok_,
+                d_dflash_out_toks_,
+                static_cast<const DFlashTreeSlotMeta*>(d_dflash_tree_slot_meta_),
+                run_eagle ? d_dflash_tree_eagle_d0_ : nullptr,
+                d_token_ids_,
+                d_dflash_tree_packed_parents_,
+                d_dflash_tree_anc_masks_16_,
+                d_dflash_tree_node_parents_,
+                static_cast<DFlashTreeBuildMeta*>(d_dflash_tree_build_meta_),
+                B, margin_thresh, prob_thresh, eff_forks, stream_);
+        }
 
         // 5. Full 40-Block Trunk 16-Node Tree Verify (captures new DFlash2 taps for all B nodes!)
+        //    V12 Multi-Stem passes max_branches=16 -> unconditionally dispatches FP16 TreeWY-GDP!
         dflash_capture_taps_ = true;
         dosa_long_ctx_active_ = use_dosa_long;
         run_trunk_tree16_devmask_on_stream(
             slot, d_kv_pos_, B,
             d_dflash_tree_packed_parents_,
             d_dflash_tree_anc_masks_16_,
-            /*max_branches=*/3);
+            /*max_branches=*/use_multistem ? 16 : 3);
         dosa_long_ctx_active_ = true;
         dflash_capture_taps_ = false;
 
@@ -17846,7 +17925,7 @@ void NemoChonkEngine::step_dflash_tree_fused_c1(
 
         // 6. Exact 262K Trunk LM Head (greedy or Top-512)
         // V11 Surgeon H: Seed AffQ4Cert Stage-0 with DFlash2 top-4 draft runner-ups!
-        // NOTE: Tree verify MUST keep early_reject_chain=false so alt-fork nodes remain 0-ULP exact!
+        // NOTE: Tree verify MUST keep early_reject_chain=false so ALL stems remain 0-ULP exact!
         if (fast_lm && !need_sample) {
             if (v11_affq4_df_seed_enabled() && affq4_cert_ready_ && spark_v11_cert_lm_head_enabled(opts_.cert_lm_head) &&
                 d_affq4_seed_cands_ != nullptr) {
@@ -17855,7 +17934,9 @@ void NemoChonkEngine::step_dflash_tree_fused_c1(
                     d_final_hidden_, B, allow_shortlist, nullptr, nullptr, 0, 1,
                     d_token_ids_, d_affq4_seed_cands_, /*early_reject_chain=*/false);
             } else {
-                emit_fast_trunk_lm_head_on_stream(d_final_hidden_, B, allow_shortlist);
+                emit_fast_trunk_lm_head_on_stream(
+                    d_final_hidden_, B, allow_shortlist, nullptr, nullptr, 0, 1,
+                    nullptr, nullptr, /*early_reject_chain=*/false);
             }
             unpack_best_mn_to_toks_kernel<<<1, 32, 0, stream_>>>(d_cs_best_, d_target_toks_, V, B);
         } else if (fast_lm) {
@@ -17918,11 +17999,19 @@ void NemoChonkEngine::step_dflash_tree_fused_c1(
     }
 
     DFlashTreeBuildMeta h_bmeta{};
+    DFlash3MultiStemMeta h_msmeta{};
     CHONK_CUDA_CHECK(cudaMemcpyAsync(out_verify_toks, d_token_ids_, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
     CHONK_CUDA_CHECK(cudaMemcpyAsync(out_target_toks, d_target_toks_, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
-    CHONK_CUDA_CHECK(cudaMemcpyAsync(out_node_parents, d_dflash_tree_node_parents_, static_cast<size_t>(B) * sizeof(int8_t), cudaMemcpyDeviceToHost, stream_));
+    CHONK_CUDA_CHECK(cudaMemcpyAsync(
+        out_node_parents,
+        use_multistem ? d_dflash_multistem_parents_ : d_dflash_tree_node_parents_,
+        static_cast<size_t>(B) * sizeof(int8_t), cudaMemcpyDeviceToHost, stream_));
     if (out_b_main_opt != nullptr || out_n_forks_opt != nullptr) {
-        CHONK_CUDA_CHECK(cudaMemcpyAsync(&h_bmeta, d_dflash_tree_build_meta_, sizeof(DFlashTreeBuildMeta), cudaMemcpyDeviceToHost, stream_));
+        if (use_multistem) {
+            CHONK_CUDA_CHECK(cudaMemcpyAsync(&h_msmeta, d_dflash_multistem_meta_, sizeof(DFlash3MultiStemMeta), cudaMemcpyDeviceToHost, stream_));
+        } else {
+            CHONK_CUDA_CHECK(cudaMemcpyAsync(&h_bmeta, d_dflash_tree_build_meta_, sizeof(DFlashTreeBuildMeta), cudaMemcpyDeviceToHost, stream_));
+        }
     }
     if (out_conf_opt != nullptr && d_dflash_conf_ != nullptr) {
         CHONK_CUDA_CHECK(cudaMemcpyAsync(out_conf_opt, d_dflash_conf_, sizeof(DFlashConfOut), cudaMemcpyDeviceToHost, stream_));
@@ -17936,8 +18025,14 @@ void NemoChonkEngine::step_dflash_tree_fused_c1(
         CHONK_CUDA_CHECK(cudaMemcpyAsync(out_t_cand_vals_opt, d_sample_vals_, static_cast<size_t>(B) * 512 * sizeof(float), cudaMemcpyDeviceToHost, stream_));
     }
     CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
-    if (out_b_main_opt != nullptr) *out_b_main_opt = h_bmeta.B_main;
-    if (out_n_forks_opt != nullptr) *out_n_forks_opt = h_bmeta.n_forks;
+    if (use_multistem) {
+        const int b_main_ms = 1 + h_msmeta.stem_lens[0];
+        if (out_b_main_opt != nullptr) *out_b_main_opt = b_main_ms;
+        if (out_n_forks_opt != nullptr) *out_n_forks_opt = std::max(0, h_msmeta.total_nodes - b_main_ms);
+    } else {
+        if (out_b_main_opt != nullptr) *out_b_main_opt = h_bmeta.B_main;
+        if (out_n_forks_opt != nullptr) *out_n_forks_opt = h_bmeta.n_forks;
+    }
     dflash_cache_ctx_len_ = kv_pos;
     slot_seq_len_[slot] = kv_pos + B;
     if (run_eagle) slot_mtp_pos_[slot] = eagle_mtp_pos + eagle_n_sync;
@@ -22857,6 +22952,7 @@ void NemoChonkEngine::prewarm_batch_graphs(int max_b) {
         int32_t df_dv[16] = {}, df_dt[16] = {};
         DFlashConfOut df_conf{};
         const bool evict_df = v12_evict_dflash_enabled();
+        const bool multistem_df = v12_multistem_tree_enabled();
         const int df_buckets_v12[] = {4, 6, 8, 12, 16};
         const int df_buckets_v11[] = {8, 12, 16};
         const int* df_buckets = evict_df ? df_buckets_v12 : df_buckets_v11;
@@ -22869,6 +22965,36 @@ void NemoChonkEngine::prewarm_batch_graphs(int max_b) {
             step_dflash_fused_c1(0, 1, 1, 0, df_B, 0.0f, 0ULL, true,
                                  df_dv, df_dt, nullptr, nullptr, nullptr, nullptr, &df_conf);
             ++warmed_df;
+        }
+        if (multistem_df) {
+            int8_t df_par[16] = {};
+            const int ms_buckets[] = {8, 12, 16};
+            const bool ms_eagle = mtp_w_.loaded && v12_multistem_eagle_alt_enabled();
+            int32_t dsync_e[1] = {1};
+            for (int bi = 0; bi < 3; ++bi) {
+                const int df_B = ms_buckets[bi];
+                if (df_B > df_max_b || 1 + df_B > opts_.max_seq_len) continue;
+                dflash_cache_slot_ = 0;
+                dflash_cache_ctx_len_ = 1;
+                step_dflash_tree_fused_c1(
+                    0, 1, 1, 0, df_B, 0.0f, 0ULL, true,
+                    1.5f, 0.55f, 3,
+                    false, nullptr, 0, 0,
+                    df_dv, df_dt, df_par, nullptr, nullptr,
+                    nullptr, nullptr, nullptr, nullptr, &df_conf);
+                ++warmed_df;
+                if (ms_eagle) {
+                    dflash_cache_slot_ = 0;
+                    dflash_cache_ctx_len_ = 1;
+                    step_dflash_tree_fused_c1(
+                        0, 1, 1, 0, df_B, 0.0f, 0ULL, true,
+                        1.5f, 0.55f, 3,
+                        true, dsync_e, 1, 1,
+                        df_dv, df_dt, df_par, nullptr, nullptr,
+                        nullptr, nullptr, nullptr, nullptr, &df_conf);
+                    ++warmed_df;
+                }
+            }
         }
         reset_slot(0, false);
         dflash_cache_slot_ = -1;
