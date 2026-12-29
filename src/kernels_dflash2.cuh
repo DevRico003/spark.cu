@@ -1131,10 +1131,10 @@ __device__ __forceinline__ void dflash_fp8x4_to_f32x4(
 //       tokens AND Q_GRP Q-heads (64x less KV BW on q=16,kv=2; 16x less on q=24,kv=8!).
 //     - Splits context KV across num_splits CTAs (fixed grid -> 100% CUDA-Graph safe, 48 CTAs on GB10!).
 //     - Exact per-token sliding window (kv_start(b)) & causal/non-causal noise mask!
-//     - Env toggle: SPARK_V11_DFLASH_SHARED_KV=1 (default 1; 0 reverts to per-token kernel).
+//     - Env toggle: SPARK_V11_DFLASH_SHARED_KV=1 (default 0; 1 enables shared-KV kernel).
 // ---------------------------------------------------------------------------
 inline bool dflash_shared_kv_enabled() {
-    static const bool en = env_bool("SPARK_V11_DFLASH_SHARED_KV", true);
+    static const bool en = env_bool("SPARK_V11_DFLASH_SHARED_KV", false);
     return en;
 }
 

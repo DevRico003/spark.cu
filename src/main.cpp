@@ -3954,7 +3954,6 @@ int main(int argc, char** argv) {
         }
         if (last_preset > 0) {
             std::vector<std::string> reordered;
-            std::vector<char*> reordered_argv;
             reordered.reserve(static_cast<size_t>(argc) + 1);
             reordered.emplace_back(argv[0]);
             reordered.emplace_back("--preset");
@@ -3964,13 +3963,13 @@ int main(int argc, char** argv) {
                 if (std::string_view(argv[i]) == "--preset" && i + 1 < argc) { ++i; continue; }
                 reordered.emplace_back(argv[i]);
             }
-            reordered_argv.reserve(reordered.size() + 1);
-            for (auto& arg : reordered) reordered_argv.push_back(arg.data());
-            reordered_argv.push_back(nullptr);
-            argc = static_cast<int>(reordered.size());
-            argv = reordered_argv.data();
             reordered_args_storage = std::move(reordered);
-            reordered_argv_storage = std::move(reordered_argv);
+            reordered_argv_storage.clear();
+            reordered_argv_storage.reserve(reordered_args_storage.size() + 1);
+            for (auto& arg : reordered_args_storage) reordered_argv_storage.push_back(arg.data());
+            reordered_argv_storage.push_back(nullptr);
+            argc = static_cast<int>(reordered_args_storage.size());
+            argv = reordered_argv_storage.data();
         }
     }
     for (int i = 1; i < argc; ++i) {

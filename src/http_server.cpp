@@ -367,14 +367,7 @@ bool chunked_body_complete(std::string_view raw) {
 
 bool send_100_continue(int fd) {
     static constexpr std::string_view msg = "HTTP/1.1 100 Continue\r\n\r\n";
-    size_t sent = 0;
-    while (sent < msg.size()) {
-        ssize_t n = ::send(fd, msg.data() + sent, msg.size() - sent, 0);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
-        sent += static_cast<size_t>(n);
-    }
-    return true;
+    return send_all(fd, msg);
 }
 
 // Returns >0 bytes read, 0 on clean EOF, -1 on error, -2 on timeout.
@@ -861,6 +854,7 @@ void HttpServer::dispatch_generation(int fd,
     };
     if (!is_alive()) {
         stats.finish_reason = "stop";
+        stats.cancelled = true;
         stats.e2e_ms = 0.0;
         return;
     }
@@ -1827,7 +1821,12 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
             if (!tail.empty()) emit_text(tail);
         }
     }
-    if (seq_stopped) stats.finish_reason = "stop";
+    if (seq_stopped) {
+        stats.finish_reason = "stop";
+        stats.cancelled = false;
+    } else if (!client_ok && stats.error.empty()) {
+        stats.cancelled = true;
+    }
     record_metrics(stats, req.request_id);
 
     if (!stats.error.empty()) {
@@ -2219,7 +2218,12 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         stop_matcher.flush(tail);
         if (!tail.empty()) emit_content(tail);
     }
-    if (seq_stopped) stats.finish_reason = "stop";
+    if (seq_stopped) {
+        stats.finish_reason = "stop";
+        stats.cancelled = false;
+    } else if (!client_ok && stats.error.empty()) {
+        stats.cancelled = true;
+    }
     record_metrics(stats, req.request_id);
 
     if (!stats.error.empty()) {
@@ -2653,7 +2657,12 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         stop_matcher.flush(tail);
         if (!tail.empty()) emit_content(tail);
     }
-    if (seq_stopped) stats.finish_reason = "stop";
+    if (seq_stopped) {
+        stats.finish_reason = "stop";
+        stats.cancelled = false;
+    } else if (!client_ok && stats.error.empty()) {
+        stats.cancelled = true;
+    }
     record_metrics(stats, req.request_id);
 
     if (!stats.error.empty()) {

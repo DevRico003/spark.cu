@@ -484,6 +484,7 @@ void ContinuousBatchScheduler::cancel_prefilling_slot(
         st->stats.cached_prefix_tokens = std::max<int32_t>(0, ps.cached_prefix_tokens);
         st->stats.prefill_ms = ps.accum_prefill_ms;
         st->stats.finish_reason = err.empty() ? reason : "error";
+        st->stats.cancelled = err.empty() && cancelled;
         st->finished.store(true, std::memory_order_release);
     }
     st->cv.notify_all();
@@ -1120,6 +1121,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
                     {
                         std::lock_guard<std::mutex> lk(next_st->mu);
                         next_st->stats.finish_reason = "stop";
+                        next_st->stats.cancelled = true;
                         next_st->finished.store(true, std::memory_order_release);
                     }
                     next_st->cv.notify_all();

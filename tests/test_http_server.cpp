@@ -1109,6 +1109,13 @@ int main(int argc, char** argv) {
         CHECK(r.find("spark.cu!") == std::string::npos);
         CHECK(r.find("\"stop_reason\":\"stop_sequence\"") != std::string::npos);
         CHECK(r.find("\"stop_sequence\":\"spark\"") != std::string::npos);
+
+        // Stop-sequence completions must count as successful "stop" (never "cancelled").
+        r = raw_http_call(stop_port, "GET /metrics?format=json HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(r.find("200 OK") != std::string::npos);
+        j = json::parse(http_body(r));
+        CHECK(j.at("total_requests").as_int() == 5);
+        CHECK(j.at("request_success_total").as_int() == 5);
         srv_stop.stop();
         std::printf("[PASS] stop sequences (chat/completions/Anthropic, streaming + non-streaming)\n");
     }

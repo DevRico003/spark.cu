@@ -128,7 +128,7 @@ $(BUILD_DIR)/test_http_server: $(TEST_DIR)/test_http_server.cpp $(SRC_DIR)/http_
 $(BUILD_DIR)/test_prefix_plan: $(TEST_DIR)/test_prefix_plan.cpp $(SRC_DIR)/prefix_plan.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_prefix_plan.cpp $(LDFLAGS) -o $@
 
-$(BUILD_DIR)/test_scheduler: $(TEST_DIR)/test_scheduler.cpp $(SRC_DIR)/scheduler.cpp $(SRC_DIR)/scheduler.hpp $(SRC_DIR)/think_guard.hpp $(SRC_DIR)/http_server.cpp $(SRC_DIR)/http_server.hpp $(SRC_DIR)/tekken.cpp $(SRC_DIR)/tekken.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/test_scheduler: $(TEST_DIR)/test_scheduler.cpp $(SRC_DIR)/scheduler.cpp $(SRC_DIR)/scheduler.hpp $(SRC_DIR)/prefill_chunk.hpp $(SRC_DIR)/think_guard.hpp $(SRC_DIR)/http_server.cpp $(SRC_DIR)/http_server.hpp $(SRC_DIR)/stop_sequences.hpp $(SRC_DIR)/tekken.cpp $(SRC_DIR)/tekken.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_scheduler.cpp $(SRC_DIR)/scheduler.cpp $(SRC_DIR)/http_server.cpp $(SRC_DIR)/tekken.cpp $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/test_kv_headroom: $(TEST_DIR)/test_kv_headroom.cpp $(SRC_DIR)/kv_budget.hpp | $(BUILD_DIR)
