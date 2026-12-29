@@ -763,6 +763,205 @@ int main(int argc, char** argv) {
         srv8.stop();
         std::printf("[PASS] vllm namespace suppresses duplicate vllm:* aliases\n");
     }
+    // 18. Non-streaming TCP disconnect cancels generation & frees scheduler slot within <1.0s
+    //     (prevents orphaned stream:false requests from burning GPU up to max_tokens:10000).
+    {
+        struct SlowCancelScheduler : IRequestScheduler {
+            std::atomic<uint64_t> active{0};
+            std::atomic<uint64_t> cancelled{0};
+            std::atomic<int> tokens_emitted{0};
+            void submit_and_stream_request(const GenerationRequest& req,
+                                           const TokenEmitFn& emit_token,
+                                           GenerationStats& stats_out) override {
+                submit_and_stream_request(req, emit_token, stats_out, nullptr);
+            }
+            void submit_and_stream_request(const GenerationRequest& req,
+                                           const TokenEmitFn& emit_token,
+                                           GenerationStats& stats_out,
+                                           const ClientAliveFn& is_client_alive) override {
+                active.fetch_add(1, std::memory_order_relaxed);
+                stats_out.prompt_tokens = static_cast<int32_t>(req.prompt_ids.size());
+                stats_out.finish_reason = "stop";
+                bool was_cancelled = false;
+                for (int i = 0; i < req.sampling.max_tokens; ++i) {
+                    if (is_client_alive && !is_client_alive()) {
+                        was_cancelled = true;
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    tokens_emitted.fetch_add(1, std::memory_order_relaxed);
+                    stats_out.completion_tokens += 1;
+                    if (!emit_token(1000 + (i % 100))) {
+                        was_cancelled = true;
+                        break;
+                    }
+                }
+                if (was_cancelled) {
+                    cancelled.fetch_add(1, std::memory_order_relaxed);
+                }
+                active.fetch_sub(1, std::memory_order_relaxed);
+            }
+            uint64_t waiting_count() const override { return 0; }
+            SchedulerTelemetry telemetry() const override {
+                SchedulerTelemetry t;
+                t.active_slots = active.load(std::memory_order_relaxed);
+                t.total_cancelled = cancelled.load(std::memory_order_relaxed);
+                return t;
+            }
+        };
+
+        SlowCancelScheduler sched;
+        HttpServerConfig dcfg;
+        dcfg.host = "127.0.0.1";
+        dcfg.port = 0;
+        HttpServer srv9(dcfg, tok, sched);
+        int port9 = srv9.start(&err);
+        CHECK(port9 > 0);
+
+        int cfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(cfd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(port9));
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        CHECK(::connect(cfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+
+        const std::string body =
+            "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"stream\":false,\"max_tokens\":10000,"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Write a huge essay\"}]}";
+        std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                          "Content-Type: application/json\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n\r\n" + body;
+        size_t sent = 0;
+        while (sent < req.size()) {
+            ssize_t n = ::send(cfd, req.data() + sent, req.size() - sent, 0);
+            CHECK(n > 0);
+            sent += static_cast<size_t>(n);
+        }
+
+        // Let generation start, then abruptly close TCP socket after 50 ms
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const auto t_close = std::chrono::steady_clock::now();
+        ::close(cfd);
+
+        bool freed = false;
+        while (std::chrono::steady_clock::now() - t_close < std::chrono::milliseconds(1000)) {
+            auto r_json = raw_http_call(port9, "GET /metrics?format=json HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            if (r_json.find("200 OK") != std::string::npos) {
+                auto j = json::parse(http_body(r_json));
+                if (j.at("active_requests").as_int() == 0 &&
+                    j.at("scheduler_active_slots").as_int() == 0 &&
+                    j.at("scheduler_total_cancelled").as_int() >= 1) {
+                    freed = true;
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        CHECK(freed);
+        CHECK(sched.tokens_emitted.load() < 500);
+        srv9.stop();
+        std::printf("[PASS] Non-streaming TCP disconnect cancels generation & frees slot (<1s, emitted=%d/10000)\n",
+                    sched.tokens_emitted.load());
+    }
+
+    // 19. Streaming TCP disconnect during stalled prefill cancels immediately via is_client_alive
+    {
+        struct StalledPrefillScheduler : IRequestScheduler {
+            std::atomic<uint64_t> prefilling{0};
+            std::atomic<uint64_t> cancelled{0};
+            std::atomic<bool> saw_disconnect{false};
+            void submit_and_stream_request(const GenerationRequest& req,
+                                           const TokenEmitFn& emit_token,
+                                           GenerationStats& stats_out) override {
+                submit_and_stream_request(req, emit_token, stats_out, nullptr);
+            }
+            void submit_and_stream_request(const GenerationRequest& req,
+                                           const TokenEmitFn& /*emit_token*/,
+                                           GenerationStats& stats_out,
+                                           const ClientAliveFn& is_client_alive) override {
+                prefilling.fetch_add(1, std::memory_order_relaxed);
+                stats_out.prompt_tokens = static_cast<int32_t>(req.prompt_ids.size());
+                stats_out.finish_reason = "stop";
+                // Simulate a 2.0s prefill stall while polling is_client_alive (as RequestHandle::stream does)
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+                while (std::chrono::steady_clock::now() < deadline) {
+                    if (is_client_alive && !is_client_alive()) {
+                        saw_disconnect.store(true, std::memory_order_release);
+                        cancelled.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                prefilling.fetch_sub(1, std::memory_order_relaxed);
+            }
+            uint64_t waiting_count() const override { return 0; }
+            SchedulerTelemetry telemetry() const override {
+                SchedulerTelemetry t;
+                t.prefilling_slots = prefilling.load(std::memory_order_relaxed);
+                t.total_cancelled = cancelled.load(std::memory_order_relaxed);
+                return t;
+            }
+        };
+
+        StalledPrefillScheduler sched;
+        HttpServerConfig pcfg;
+        pcfg.host = "127.0.0.1";
+        pcfg.port = 0;
+        HttpServer srv10(pcfg, tok, sched);
+        int port10 = srv10.start(&err);
+        CHECK(port10 > 0);
+
+        int cfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(cfd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(port10));
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        CHECK(::connect(cfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+
+        const std::string body =
+            "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"stream\":true,\"max_tokens\":1000,"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Long prefill stall test\"}]}";
+        std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                          "Content-Type: application/json\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n\r\n" + body;
+        size_t sent = 0;
+        while (sent < req.size()) {
+            ssize_t n = ::send(cfd, req.data() + sent, req.size() - sent, 0);
+            CHECK(n > 0);
+            sent += static_cast<size_t>(n);
+        }
+
+        // Wait 50 ms so server enters stalled prefill, then close client TCP socket
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const auto t_close = std::chrono::steady_clock::now();
+        ::close(cfd);
+
+        bool freed = false;
+        while (std::chrono::steady_clock::now() - t_close < std::chrono::milliseconds(1000)) {
+            auto r_json = raw_http_call(port10, "GET /metrics?format=json HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            if (r_json.find("200 OK") != std::string::npos) {
+                auto j = json::parse(http_body(r_json));
+                if (j.at("active_requests").as_int() == 0 &&
+                    j.at("scheduler_prefilling_slots").as_int() == 0 &&
+                    j.at("scheduler_total_cancelled").as_int() >= 1) {
+                    freed = true;
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t_close).count();
+        CHECK(freed);
+        CHECK(sched.saw_disconnect.load(std::memory_order_acquire));
+        CHECK(elapsed_ms < 1000);
+        srv10.stop();
+        std::printf("[PASS] Streaming TCP disconnect during stalled prefill cancelled via is_client_alive (%lld ms)\n",
+                    static_cast<long long>(elapsed_ms));
+    }
+
     std::printf("ALL HTTP/SSE SERVER TESTS PASSED!\n");
     return 0;
 }

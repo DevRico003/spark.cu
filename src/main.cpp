@@ -4026,6 +4026,7 @@ int main(int argc, char** argv) {
     int max_tokens = 64;
     int mtp_depth = 0;
     bool set_mtp = false;
+    bool set_max_seq = false;
     int max_batch = 4;
     float temperature = 0.0f;
     bool serve_mode = false;
@@ -4157,7 +4158,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--max-batch" && i + 1 < argc) max_batch = std::stoi(argv[++i]);
         else if (a == "--temp" && i + 1 < argc) temperature = std::stof(argv[++i]);
-        else if (a == "--max-seq" && i + 1 < argc) opts.max_seq_len = std::stoi(argv[++i]);
+        else if (a == "--max-seq" && i + 1 < argc) { opts.max_seq_len = std::stoi(argv[++i]); set_max_seq = true; }
         else if (a == "--kv-tokens" && i + 1 < argc) opts.kv_pool_tokens = std::stoi(argv[++i]);
         else if (a == "--draft-vocab" && i + 1 < argc) { opts.draft_vocab_size = std::stoi(argv[++i]); set_draft_vocab = true; val_draft_vocab = opts.draft_vocab_size; }
         else if (a == "--preset" && i + 1 < argc) {
@@ -4175,7 +4176,7 @@ int main(int argc, char** argv) {
                 // keep --bushy-tree5 opt-in for high-entropy T>=1.0 top_p=1.0!
                 opts.bushy_tree5 = false;
             }
-            if (saved_max_seq != 8192) opts.max_seq_len = saved_max_seq;
+            if (set_max_seq) opts.max_seq_len = saved_max_seq;
             if (saved_kv != 0) opts.kv_pool_tokens = saved_kv;
             if (set_draft_vocab) opts.draft_vocab_size = val_draft_vocab;
             if (saved_bmtp != 2) opts.batch_mtp_depth = saved_bmtp;
@@ -4457,8 +4458,9 @@ int main(int argc, char** argv) {
                 "       [--w1-spectral-c <f>] [--w1-spectral-tau <f>] [--w1-spectral-r1] [--w1-spectral-hfile <path>] [--v9-kl-arbitrage|--no-v9-kl-arbitrage] [--v9-wo-topk 5|8] [--v9-shared-w2-fp8|--no-v9-shared-w2-fp8]\n"
                 "       [--gdp-state-fp8|--gdp-state-fp32] [--fuse-onorm-gated|--no-fuse-onorm-gated] [--w2-cluster4] [--w2-mlp768] [--mtp-morph|--no-mtp-morph] [--mtp-morph-tau <f>] [--mtp-while] [--peagle3 <path.safetensors>]\n"
                 "       [--moe-adaptive-ratio <f>] [--moe-layer-schedule 0..6] [--moe-adaptive-mass 0..1]\n"
-                "       [--max-batch 1..64] [--kv-tokens N] [--draft-vocab N] [--no-vision] [--vision-fp8|--no-vision-fp8] [--no-think-guard]\n"
-                "       [--metrics-namespace <name>]\n"
+                "       [--max-batch 1..64] [--max-seq N (runtime up to 1048576, no rebuild; default 131072 --serve / 8192 CLI)] [--kv-tokens N (runtime FP8 KV pool, e.g. 2097152)]\n"
+                "       [--draft-vocab N] [--no-vision] [--vision-fp8|--no-vision-fp8] [--no-think-guard (default budgets: low=1536, med=3072, high=8192, xhigh=16384, max=32768)]\n"
+                "       [--metrics-namespace <name> (default spark_cu)]\n"
                 "       [--sparse-w2|--no-sparse-w2] [--relu2-tau <f>] [--gdp-v8|--no-gdp-v8] [--pdl|--no-pdl]\n"
                 "       [--prefill-v8|--no-prefill-v8] [--dsa-v8|--no-dsa-v8] [--vmm-kv|--no-vmm-kv]\n"
                 "       [--keep-gdp-wo-fp8|--no-keep-gdp-wo-fp8] [--keep-last-dense-fp8|--no-keep-last-dense-fp8]\n"
@@ -4473,7 +4475,7 @@ int main(int argc, char** argv) {
                 "       [--dflash <dir>] [--dflash-block 4..16 (default 8; 16 on v11-*)] [--quant-dflash bf16|fp8|int4|q3nl]\n"
                 "       [--canonical-tools|--no-canonical-tools]\n"
                 "       [--verify-golden <dir>] [--verify-vision <png> <bin>] [--profile] [--profile-prefill]\n"
-                "       [--mtp 0|3|4|5|6] [--max-seq 16384..1048576] [--prompt \"Hello\"] [--max-tokens 64]\n", argv[0]);
+                "       [--mtp 0|3|4|5|6] [--prompt \"Hello\"] [--max-tokens 64]\n", argv[0]);
             return is_help ? 0 : 1;
         }
     }
@@ -4561,6 +4563,12 @@ int main(int argc, char** argv) {
             opts.enable_prefix_cache = false;
             opts.draft_head = chonk::DraftHeadMode::None;
             opts.fast_lm_head = false;
+        }
+
+        // In --serve mode, default max_seq_len to 131072 (128K; raise up to 1048576 at runtime
+        // with --max-seq N --kv-tokens M, no rebuild needed) while keeping CLI mode at 8192.
+        if (serve_mode && !set_max_seq) {
+            opts.max_seq_len = 131072;
         }
 
         chonk::NemoChonkEngine eng;
@@ -4706,7 +4714,7 @@ int main(int argc, char** argv) {
             std::string serr;
             int bound = server.start(&serr);
             if (bound <= 0) { sched.stop(); throw std::runtime_error("HttpServer start failed: " + serr); }
-            std::printf("[spark.cu v10] Serving %s on http://%s:%d\n"
+            std::printf("[spark.cu v11.0.3] Serving %s on http://%s:%d\n"
                         "  Engine  : B=1..%d continuous batch | MTP=%d (eagle3_3tap=%d, dyn_morph=%d, morph=%d(tau=%.2f), while=%d, spec_tree=%d, dyn_max=%d, conf=%.2f, sam=K31:%d, bmtp_max=%d) | PEagle3=%d(B=%d,ar=%d) | DFlash2=%d(B=%d,%s) | DFlashV10=%d | max_seq=%d | kv_pool=%d tok | prefix_slots=%d\n"
                         "  Weights : gdp=%s(wo_fp8=%d,kl_arb=%d) dsa=%s sh=%s dn=%s lat=%s lm=%s(fast=%d) router=%s sym_int4=%d mtp=%s(moe=%s,k=%d,fp8kv=%d) moe=%s(k_min=%d,sched=%d,mass=%.3f,ratio=%.3f,dual=%d,mxfp4_s2=%d,keep_pf=%d) | draft=%d(vocab=%d)\n"
                         "  V9/V10  : fitq=%d(nm=%d,w1=%d,w2=%d,c=%.2f,maxM=%d) qtip_w1=%d(c=%.2f) w1_bp_c=%.2f(cs=%.2f,inp=%d) gdp_fp16=%d sh_w2_v10=%d w2_det=%d bushy5=%d dosa10=%d sp24=%d | w1_spec_c=%.2f(tau=%.2f,r1=%d) wo_topk=%d gdp_fp8s=%d(fuse_on=%d) w2_c4=%d w2_mlp768=%d | sparse_w2=%d(tau=%.3f) gdp_v8=%d pdl=%d prefill_v8=%d dsa_v8=%d vmm_kv=%d mtp_kv_ref=%d gpu_lev=%d | fp8_pf=%d nvfp4_pf=%d w4a4_pf=%d\n"
@@ -4734,7 +4742,7 @@ int main(int argc, char** argv) {
             while (!g_stop_requested.load(std::memory_order_relaxed) && server.is_running()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
-            std::printf("[spark.cu v2] Shutdown requested, stopping HTTP server & scheduler cleanly...\n");
+            std::printf("[spark.cu] Shutdown requested, stopping HTTP server & scheduler cleanly...\n");
             std::fflush(stdout);
             server.stop();
             chonk::set_prefix_match_probe_fn(nullptr);

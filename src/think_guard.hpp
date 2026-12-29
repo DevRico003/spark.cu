@@ -26,11 +26,11 @@ inline int32_t effort_to_thinking_budget(std::string_view effort) {
     if (lower == "minimal") return 768;
     if (lower == "low")     return 1536;
     if (lower == "medium")  return 3072;
-    if (lower == "high")    return 6144;
-    if (lower == "xhigh")   return 6144;
-    if (lower == "max")     return 8192;
+    if (lower == "high")    return 8192;
+    if (lower == "xhigh")   return 16384;
+    if (lower == "max")     return 32768;
     // Default when unspecified: match Mistral v15 high reasoning effort
-    return 6144;
+    return 8192;
 }
 
 // Compute effective thinking token budget:
@@ -81,7 +81,7 @@ struct ThinkGuardConfig {
     //   > 0 : enforce soft-landing + hard close at `thinking_budget`
     //   == 0: if `enforce_zero_budget` is true, immediately close [THINK]; else budget disabled
     //   < 0 : budget disabled (repetition guards still active)
-    int32_t thinking_budget = 6144;
+    int32_t thinking_budget = 8192;
     bool start_in_thinking = false;
     bool enforce_zero_budget = false;
 

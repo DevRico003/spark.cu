@@ -567,10 +567,10 @@ static bool verify_tau_nz_mask_e2e_case(int M, float relu2_tau, bool test_adapti
     constexpr int E_LOGICAL = 64;
     constexpr int E_PHYS    = 16;
     constexpr int N_MID     = 4096;
-    constexpr int K_LAT     = 768;
+    constexpr int K_lat     = 768;
     constexpr int TOP_K     = 10;
     constexpr int KG        = N_MID / 32;
-    constexpr int K_BLOCKS  = K_LAT / 32;
+    constexpr int K_BLOCKS  = K_lat / 32;
     constexpr float ACT_SCALE = 4.0f;
     const int MAX_CNT_STRIDE  = (M <= 16) ? 16 : 64;
     const float tau_eff       = relu2_tau / ACT_SCALE;
@@ -580,18 +580,18 @@ static bool verify_tau_nz_mask_e2e_case(int M, float relu2_tau, bool test_adapti
     std::normal_distribution<float> x_dist(0.0f, 0.35f);
     std::uniform_real_distribution<float> rw_dist(0.05f, 0.25f);
 
-    std::vector<uint8_t> h_w1(static_cast<size_t>(E_PHYS) * N_MID * (K_LAT / 2));
+    std::vector<uint8_t> h_w1(static_cast<size_t>(E_PHYS) * N_MID * (K_lat / 2));
     std::vector<uint8_t> h_s1(static_cast<size_t>(E_PHYS) * N_MID * K_BLOCKS);
     for (auto& b : h_w1) b = static_cast<uint8_t>(byte_dist(rng));
     for (auto& s : h_s1) s = static_cast<uint8_t>(118 + (rng() % 5u));
 
-    std::vector<uint8_t> h_w2_row(static_cast<size_t>(E_LOGICAL) * K_LAT * (N_MID / 2));
-    std::vector<uint8_t> h_s2_row(static_cast<size_t>(E_LOGICAL) * K_LAT * KG);
+    std::vector<uint8_t> h_w2_row(static_cast<size_t>(E_LOGICAL) * K_lat * (N_MID / 2));
+    std::vector<uint8_t> h_s2_row(static_cast<size_t>(E_LOGICAL) * K_lat * KG);
     for (auto& b : h_w2_row) b = static_cast<uint8_t>(byte_dist(rng));
     for (int e = 0; e < E_LOGICAL; ++e) {
-        for (int d = 0; d < K_LAT; ++d) {
-            uint8_t* row = &h_s2_row[(static_cast<size_t>(e) * K_LAT + d) * KG];
-            const bool make_outlier = ((e * K_LAT + d) % 47 == 0);
+        for (int d = 0; d < K_lat; ++d) {
+            uint8_t* row = &h_s2_row[(static_cast<size_t>(e) * K_lat + d) * KG];
+            const bool make_outlier = ((e * K_lat + d) % 47 == 0);
             const uint8_t base_e = static_cast<uint8_t>(116 + ((e + d) % 4));
             for (int kg = 0; kg < KG; ++kg) {
                 row[kg] = static_cast<uint8_t>(base_e + (make_outlier ? (kg % 7) : (kg % 4)));
@@ -599,7 +599,7 @@ static bool verify_tau_nz_mask_e2e_case(int M, float relu2_tau, bool test_adapti
         }
     }
 
-    std::vector<__half> h_x(static_cast<size_t>(M) * K_LAT);
+    std::vector<__half> h_x(static_cast<size_t>(M) * K_lat);
     for (auto& x : h_x) x = __float2half_rn(x_dist(rng));
 
     // Build descending-sorted routing weights per token (with mix of cnt=1..4 & cnt=5..12 experts!)
@@ -649,10 +649,10 @@ static bool verify_tau_nz_mask_e2e_case(int M, float relu2_tau, bool test_adapti
     CUDA_CHECK(cudaMalloc(&d_u_toks,   512 * MAX_CNT_STRIDE * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_u_slots,  512 * MAX_CNT_STRIDE * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_u_rws,    512 * MAX_CNT_STRIDE * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_partials, moe_w2_mlp768_det_v10_workspace_bytes(M, TOP_K, K_LAT)));
-    CUDA_CHECK(cudaMalloc(&d_out_ref,  static_cast<size_t>(M) * K_LAT * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_out_det,  static_cast<size_t>(M) * K_LAT * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_out_m412, static_cast<size_t>(M) * K_LAT * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_partials, moe_w2_mlp768_det_v10_workspace_bytes(M, TOP_K, K_lat)));
+    CUDA_CHECK(cudaMalloc(&d_out_ref,  static_cast<size_t>(M) * K_lat * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_out_det,  static_cast<size_t>(M) * K_lat * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_out_m412, static_cast<size_t>(M) * K_lat * sizeof(float)));
 
     CUDA_CHECK(cudaMemcpy(d_w1_slab, h_w1.data(), h_w1.size(), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_s1_slab, h_s1.data(), h_s1.size(), cudaMemcpyHostToDevice));
@@ -665,7 +665,7 @@ static bool verify_tau_nz_mask_e2e_case(int M, float relu2_tau, bool test_adapti
     std::vector<const uint8_t*> h_w1_ptrs(E_LOGICAL), h_s1_ptrs(E_LOGICAL);
     for (int e = 0; e < E_LOGICAL; ++e) {
         const int pe = e % E_PHYS;
-        h_w1_ptrs[e] = d_w1_slab + static_cast<size_t>(pe) * N_MID * (K_LAT / 2);
+        h_w1_ptrs[e] = d_w1_slab + static_cast<size_t>(pe) * N_MID * (K_lat / 2);
         h_s1_ptrs[e] = d_s1_slab + static_cast<size_t>(pe) * N_MID * K_BLOCKS;
     }
     CUDA_CHECK(cudaMemcpy(d_w1_ptrs, h_w1_ptrs.data(), E_LOGICAL * sizeof(const uint8_t*), cudaMemcpyHostToDevice));
@@ -673,7 +673,7 @@ static bool verify_tau_nz_mask_e2e_case(int M, float relu2_tau, bool test_adapti
 
     S2ColS2Table s2_tbl{};
     CUDA_CHECK(prepare_moe_w2_col_and_s2_col_s2_inplace(
-        d_w2_slab, d_s2_raw, E_LOGICAL, K_LAT, N_MID, s2_tbl, 4, nullptr, nullptr));
+        d_w2_slab, d_s2_raw, E_LOGICAL, K_lat, N_MID, s2_tbl, 4, nullptr, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaFree(d_s2_raw));
 
@@ -695,11 +695,11 @@ static bool verify_tau_nz_mask_e2e_case(int M, float relu2_tau, bool test_adapti
 
     CUDA_CHECK(launch_moe_w1_mxfp4_v10_m9_16_list(
         d_w1_ptrs, d_s1_ptrs, d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots,
-        d_x, d_h_unfilt, N_MID, K_LAT, nullptr, MAX_CNT_STRIDE, nullptr,
+        d_x, d_h_unfilt, N_MID, K_lat, nullptr, MAX_CNT_STRIDE, nullptr,
         nullptr, 16.0f, /*enable_pdl=*/true, 0, /*tau_eff=*/0.0f));
     CUDA_CHECK(launch_moe_w1_mxfp4_v10_m9_16_list(
         d_w1_ptrs, d_s1_ptrs, d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots,
-        d_x, d_h_filt, N_MID, K_LAT, nullptr, MAX_CNT_STRIDE, nullptr,
+        d_x, d_h_filt, N_MID, K_lat, nullptr, MAX_CNT_STRIDE, nullptr,
         d_nz_filt, 16.0f, /*enable_pdl=*/true, 0, tau_eff));
     CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -733,19 +733,19 @@ static bool verify_tau_nz_mask_e2e_case(int M, float relu2_tau, bool test_adapti
     }
 
     // Exact FP64 W2 reference on UNFILTERED H_mid with relu2_tau!
-    ref_moe_w2_col_f64_v12_kernel<<<dim3((K_LAT + 255) / 256, M), 256>>>(
+    ref_moe_w2_col_f64_v12_kernel<<<dim3((K_lat + 255) / 256, M), 256>>>(
         d_w2_slab, make_s2_col_s2_view(s2_tbl),
         d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
-        d_h_unfilt, d_out_ref, M, MAX_CNT_STRIDE, K_LAT, N_MID, relu2_tau, ACT_SCALE);
+        d_h_unfilt, d_out_ref, M, MAX_CNT_STRIDE, K_lat, N_MID, relu2_tau, ACT_SCALE);
 
     // Poison slot_partials with NaN (0x7FC00000) to PROVE zero-memset adaptive W2 det never touches pruned slots!
-    const size_t part_elems = static_cast<size_t>(M) * TOP_K * K_LAT;
+    const size_t part_elems = static_cast<size_t>(M) * TOP_K * K_lat;
     fill_f32_pattern_kernel<<<(part_elems + 255) / 256, 256>>>(d_partials, part_elems, 0x7FC00000u);
 
     // Candidate 1: W2 mlp768_det_v10 with tau_eff-filtered d_h_nz_mask AND d_topk_ids (0 memset!)
     CUDA_CHECK(launch_moe_w2_mlp768_det_v10<__half>(
         d_w2_slab, s2_tbl, d_num_u, d_u_exp, d_u_cnt, d_u_slots, d_u_rws,
-        d_h_filt, d_partials, d_out_det, M, MAX_CNT_STRIDE, K_LAT, N_MID,
+        d_h_filt, d_partials, d_out_det, M, MAX_CNT_STRIDE, K_lat, N_MID,
         TOP_K, relu2_tau, ACT_SCALE, /*zero_out=*/true, d_topk_ids, /*enable_pdl=*/true, 0,
         d_nz_filt, /*nz_mask_tau_filtered=*/true));
 
@@ -754,15 +754,15 @@ static bool verify_tau_nz_mask_e2e_case(int M, float relu2_tau, bool test_adapti
     if (M <= 16) {
         CUDA_CHECK(launch_moe_w2_sparse_v10_m4_12_list<__half>(
             d_w2_slab, s2_tbl, d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
-            d_h_filt, d_out_m412, M, MAX_CNT_STRIDE, K_LAT, N_MID,
+            d_h_filt, d_out_m412, M, MAX_CNT_STRIDE, K_lat, N_MID,
             relu2_tau, ACT_SCALE, /*zero_out=*/true, 0, /*force_sk=*/0,
             d_nz_filt, /*enable_pdl=*/true, /*use_hfma2=*/false, /*nz_mask_tau_filtered=*/true));
     }
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    const ErrStats e_det = compare_gpu_f32(d_out_det, d_out_ref, static_cast<size_t>(M) * K_LAT);
+    const ErrStats e_det = compare_gpu_f32(d_out_det, d_out_ref, static_cast<size_t>(M) * K_lat);
     if (M <= 16) {
-        e_m412 = compare_gpu_f32(d_out_m412, d_out_ref, static_cast<size_t>(M) * K_LAT);
+        e_m412 = compare_gpu_f32(d_out_m412, d_out_ref, static_cast<size_t>(M) * K_lat);
     }
 
     const bool ok = (h_tau_err == 0) && (nz_tau_err == 0) &&
@@ -857,8 +857,8 @@ static void run_gb10_timing_bench() {
     CUDA_CHECK(cudaMalloc(&d_s1_slab,  static_cast<size_t>(E_POOL) * N_MID * K_BLOCKS));
     CUDA_CHECK(cudaMalloc(&d_w1_ptrs,  512 * sizeof(const uint8_t*)));
     CUDA_CHECK(cudaMalloc(&d_s1_ptrs,  512 * sizeof(const uint8_t*)));
-    CUDA_CHECK(cudaMalloc(&d_w2_slab,  static_cast<size_t>(E_POOL) * K_LAT * (N_MID / 2)));
-    CUDA_CHECK(cudaMalloc(&d_s2_raw,   static_cast<size_t>(E_POOL) * K_LAT * KG));
+    CUDA_CHECK(cudaMalloc(&d_w2_slab,  static_cast<size_t>(E_POOL) * K_lat * (N_MID / 2)));
+    CUDA_CHECK(cudaMalloc(&d_s2_raw,   static_cast<size_t>(E_POOL) * K_lat * KG));
     CUDA_CHECK(cudaMalloc(&d_h_mid,    32ULL * TOP_K * N_MID * sizeof(__half)));
     CUDA_CHECK(cudaMalloc(&d_nz_mask,  32ULL * TOP_K * KG * sizeof(uint32_t)));
     CUDA_CHECK(cudaMalloc(&d_partials, moe_w2_mlp768_det_v10_workspace_bytes(32, TOP_K, K_lat)));
@@ -886,8 +886,8 @@ static void run_gb10_timing_bench() {
         for (auto& b : h1) b = static_cast<uint8_t>(byte_dist(rng));
         CUDA_CHECK(cudaMemcpy(d_w1_slab, h1.data(), h1.size(), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemset(d_s1_slab, 120, static_cast<size_t>(E_POOL) * N_MID * K_BLOCKS));
-        CUDA_CHECK(cudaMemset(d_w2_slab, 0x22, static_cast<size_t>(E_POOL) * K_LAT * (N_MID / 2)));
-        CUDA_CHECK(cudaMemset(d_s2_raw,  120,  static_cast<size_t>(E_POOL) * K_LAT * KG));
+        CUDA_CHECK(cudaMemset(d_w2_slab, 0x22, static_cast<size_t>(E_POOL) * K_lat * (N_MID / 2)));
+        CUDA_CHECK(cudaMemset(d_s2_raw,  120,  static_cast<size_t>(E_POOL) * K_lat * KG));
         std::vector<const uint8_t*> wp1(512), sp1(512);
         for (int e = 0; e < 512; ++e) {
             const int pe = e % E_POOL;
@@ -900,7 +900,7 @@ static void run_gb10_timing_bench() {
 
     S2ColS2Table s2_tbl{};
     CUDA_CHECK(prepare_moe_w2_col_and_s2_col_s2_inplace(
-        d_w2_slab, d_s2_raw, E_POOL, K_LAT, N_MID, s2_tbl, 4, nullptr, nullptr));
+        d_w2_slab, d_s2_raw, E_POOL, K_lat, N_MID, s2_tbl, 4, nullptr, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaFree(d_s2_raw));
 

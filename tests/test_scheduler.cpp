@@ -1037,6 +1037,211 @@ int main(int argc, char** argv) {
                     st.queue_ms, st.prefill_ms);
     }
 
+    // 11. RequestHandle::stream() with is_client_alive returning false during wait/prefill
+    //     immediately cancels, aborts remaining prefill chunks, frees slot, and leaves 0 active/prefilling.
+    {
+        class StallingChunkedBackend : public IBatchBackend {
+        public:
+            int32_t max_batch_size() const override { return 2; }
+            bool supports_chunked_prefill() const override { return true; }
+            PrefillResult prefill_slot(int32_t slot_id,
+                                       const std::vector<int32_t>& prompt_ids,
+                                       const SamplingParams&,
+                                       const std::vector<ImageAttachment>&) override {
+                std::lock_guard<std::mutex> lk(mu_);
+                in_use_[slot_id] = true;
+                PrefillResult pr;
+                pr.first_token = 5000;
+                pr.prompt_tokens = static_cast<int32_t>(prompt_ids.size());
+                pr.ok = true;
+                return pr;
+            }
+            PrefillResult prefill_slot_chunk(int32_t slot_id,
+                                             const std::vector<int32_t>& prompt_ids,
+                                             int32_t chunk_offset,
+                                             int32_t chunk_len,
+                                             bool is_final_chunk,
+                                             const SamplingParams&,
+                                             const std::vector<ImageAttachment>&) override {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    in_use_[slot_id] = true;
+                }
+                chunks_run_.fetch_add(1, std::memory_order_relaxed);
+                std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                PrefillResult pr;
+                pr.ok = true;
+                pr.prompt_tokens = static_cast<int32_t>(prompt_ids.size());
+                pr.next_chunk_offset = std::min<int32_t>(pr.prompt_tokens, chunk_offset + chunk_len);
+                pr.prefill_ms = 80.0;
+                if (is_final_chunk || pr.next_chunk_offset >= pr.prompt_tokens) {
+                    pr.first_token = 5000;
+                }
+                return pr;
+            }
+            std::vector<BatchStepOutput> step_batch(const std::vector<SlotDescriptor>& active_slots) override {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                std::vector<BatchStepOutput> outs;
+                for (const auto& d : active_slots) {
+                    BatchStepOutput o;
+                    o.slot_id = d.slot_id;
+                    o.token_id = 5001;
+                    outs.push_back(o);
+                }
+                return outs;
+            }
+            void free_slot(int32_t slot_id) override {
+                std::lock_guard<std::mutex> lk(mu_);
+                in_use_[slot_id] = false;
+                free_calls_.fetch_add(1, std::memory_order_relaxed);
+            }
+            int active_in_backend() const {
+                std::lock_guard<std::mutex> lk(mu_);
+                int n = 0;
+                for (bool u : in_use_) if (u) ++n;
+                return n;
+            }
+            int chunks_run() const { return chunks_run_.load(std::memory_order_relaxed); }
+            int free_calls() const { return free_calls_.load(std::memory_order_relaxed); }
+
+        private:
+            mutable std::mutex mu_;
+            bool in_use_[2] = {false, false};
+            std::atomic<int> chunks_run_{0};
+            std::atomic<int> free_calls_{0};
+        };
+
+        StallingChunkedBackend backend;
+        SchedulerConfig cfg;
+        cfg.max_batch = 2;
+        cfg.prefill_chunk_tokens = 256;
+        cfg.prefill_token_budget_per_tick = 256;
+        ContinuousBatchScheduler sched(backend, cfg);
+        sched.start();
+
+        // Prompt of 327680 tokens -> 10 solo chunks of 32768 (800 ms total if uncancelled).
+        ScheduledRequest req;
+        req.request_id = "cancel-during-chunked-prefill";
+        req.prompt_ids.assign(327680, 42);
+        req.sampling.max_tokens = 1000;
+
+        std::atomic<bool> client_alive{true};
+        std::thread killer([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            client_alive.store(false, std::memory_order_release);
+        });
+
+        const auto t0 = std::chrono::steady_clock::now();
+        GenerationStats st;
+        sched.submit_and_stream(
+            std::move(req),
+            [](int32_t) { return true; },
+            st,
+            [&]() { return client_alive.load(std::memory_order_acquire); });
+        const auto stream_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        killer.join();
+
+        // Wait briefly for scheduler thread to finish the in-flight 80 ms chunk and reap slot
+        for (int w = 0; w < 100 && (backend.active_in_backend() > 0 || sched.stats().prefilling_slots > 0 || sched.stats().active_slots > 0); ++w) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+
+        auto sst = sched.stats();
+        CHECK(stream_ms < 800);
+        CHECK(sst.total_cancelled == 1);
+        CHECK(sst.active_slots == 0);
+        CHECK(sst.prefilling_slots == 0);
+        CHECK(backend.active_in_backend() == 0);
+        CHECK(backend.free_calls() == 1);
+        CHECK(backend.chunks_run() <= 3); // Aborted mid-prefill (<=3 of 10 chunks)!
+        sched.stop();
+        std::printf("[PASS] is_client_alive=false during chunked prefill cancels & frees slot (%lld ms, chunks=%d/10)\n",
+                    static_cast<long long>(stream_ms), backend.chunks_run());
+    }
+
+    // 12. End-to-end HttpServer + ContinuousBatchScheduler real TCP disconnect cancellation
+    //     for non-streaming (stream:false, max_tokens:10000) requests -> 0 active slots & GPU idle!
+    {
+        TekkenTokenizer tok;
+        std::string err;
+        CHECK(tok.load(tekken_path, &err));
+
+        // 5 ms per decode step; 10000 tokens would take 50 seconds if not cancelled!
+        MockBatchBackend backend(4, 5000);
+        {
+            std::vector<int32_t> long_plan(10000, 1042);
+            long_plan.push_back(2);
+            backend.set_plan_for_seed(1200, std::move(long_plan));
+        }
+
+        SchedulerConfig scfg;
+        scfg.max_batch = 4;
+        ContinuousBatchScheduler sched(backend, scfg);
+        sched.start();
+
+        HttpServerConfig hcfg;
+        hcfg.host = "127.0.0.1";
+        hcfg.port = 0;
+        HttpServer srv(hcfg, tok, sched);
+        int port = srv.start(&err);
+        CHECK(port > 0);
+
+        int cfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(cfd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(port));
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        CHECK(::connect(cfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+
+        const std::string body =
+            "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"stream\":false,\"seed\":1200,"
+            "\"max_tokens\":10000,\"messages\":[{\"role\":\"user\",\"content\":\"Generate forever\"}]}";
+        std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                          "Content-Type: application/json\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n\r\n" + body;
+        size_t sent = 0;
+        while (sent < req.size()) {
+            ssize_t n = ::send(cfd, req.data() + sent, req.size() - sent, 0);
+            CHECK(n > 0);
+            sent += static_cast<size_t>(n);
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const auto t_close = std::chrono::steady_clock::now();
+        ::close(cfd);
+
+        bool idle_again = false;
+        while (std::chrono::steady_clock::now() - t_close < std::chrono::milliseconds(1000)) {
+            auto r_json = raw_http_call(port, "GET /metrics?format=json HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            size_t p = r_json.find("\r\n\r\n");
+            if (r_json.find("200 OK") != std::string::npos && p != std::string::npos) {
+                auto j = json::parse(r_json.substr(p + 4));
+                if (j.at("active_requests").as_int() == 0 &&
+                    j.at("scheduler_active_slots").as_int() == 0 &&
+                    j.at("scheduler_prefilling_slots").as_int() == 0 &&
+                    j.at("scheduler_total_cancelled").as_int() >= 1 &&
+                    backend.active_in_backend() == 0) {
+                    idle_again = true;
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t_close).count();
+        CHECK(idle_again);
+        CHECK(elapsed_ms < 1000);
+        CHECK(sched.stats().total_cancelled == 1);
+        CHECK(sched.stats().active_slots == 0);
+        CHECK(backend.active_in_backend() == 0);
+        srv.stop();
+        sched.stop();
+        std::printf("[PASS] End-to-end HttpServer + Scheduler non-streaming TCP disconnect freed GPU slot (%lld ms)\n",
+                    static_cast<long long>(elapsed_ms));
+    }
+
     std::printf("ALL CONTINUOUS BATCHING SCHEDULER TESTS PASSED!\n");
     return 0;
 }

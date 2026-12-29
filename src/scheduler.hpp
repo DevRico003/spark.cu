@@ -232,8 +232,12 @@ public:
     uint64_t seq() const { return state_->seq; }
 
     // Stream tokens on the caller's thread (e.g., HTTP handler thread) immediately as they arrive.
-    // If `emit_token(tok)` returns false, cancels the request immediately and returns.
-    void stream(const TokenEmitFn& emit_token, GenerationStats& stats_out);
+    // If `emit_token(tok)` returns false, or optional `is_client_alive()` returns false while
+    // waiting/streaming (e.g. client TCP disconnect during queue, prefill, or non-streaming),
+    // cancels the request immediately and returns.
+    void stream(const TokenEmitFn& emit_token,
+                GenerationStats& stats_out,
+                const ClientAliveFn& is_client_alive = nullptr);
 
     // Block until request completes (when using direct `ScheduledRequest::on_token` or non-streaming).
     GenerationStats wait();
@@ -268,12 +272,17 @@ public:
     // submits `req`, streams emitted tokens on caller's thread via `emit_token`, populates `stats_out`.
     void submit_and_stream(ScheduledRequest req,
                            const TokenEmitFn& emit_token,
-                           GenerationStats& stats_out);
+                           GenerationStats& stats_out,
+                           const ClientAliveFn& is_client_alive = nullptr);
 
     // IRequestScheduler overrides for seamless HttpServer concurrent integration.
     void submit_and_stream_request(const GenerationRequest& req,
                                    const TokenEmitFn& emit_token,
                                    GenerationStats& stats_out) override;
+    void submit_and_stream_request(const GenerationRequest& req,
+                                   const TokenEmitFn& emit_token,
+                                   GenerationStats& stats_out,
+                                   const ClientAliveFn& is_client_alive) override;
     void snapshot_tokens(TokenCounters& out) const override;
     uint64_t waiting_count() const override {
         return waiting_count_.load(std::memory_order_relaxed);
@@ -293,6 +302,9 @@ public:
     }
     bool compute_prompt_logprobs(const std::vector<int32_t>& prompt_ids,
                                  PromptLogprobsResult& out) override;
+    bool compute_prompt_logprobs(const std::vector<int32_t>& prompt_ids,
+                                 PromptLogprobsResult& out,
+                                 const ClientAliveFn& is_client_alive) override;
 
     SchedulerStats stats() const;
 
@@ -342,6 +354,7 @@ private:
     struct PromptLogprobsTask {
         std::vector<int32_t> prompt_ids;
         PromptLogprobsResult result;
+        std::atomic<bool> client_alive{true};
         bool done = false;
         std::mutex mu;
         std::condition_variable cv;

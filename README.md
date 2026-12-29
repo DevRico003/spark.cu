@@ -6,7 +6,7 @@
 
 No Python. No PyTorch. No Docker. No vLLM. One static CUDA 13 binary (`build/spark-cu`) written from scratch (`base_engine: null`) to saturate GB10's `273 GB/s` unified LPDDR5X bus and Blackwell `sm_121a` `W4A4` NVFP4/MXFP4 Tensor Cores.
 
-> **🏆 `spark.cu v11.0` (`v11-crown`) is `#1` Overall on SparkModelBench Ranked Protocol 5 (`SparkIndex 98.7` strict `--no-global-sam` · `144.0 tok/s` everyday C1)** for `NemoChonk-Nano-95B-A7B-Preview` on 1× DGX Spark — beating **both** `SparkChonk 0.8.0` (`98.6` Legacy / `97.0` Protocol 5) and setting **new 1× Spark board records** in **Staggered C4 (`14.46s`, `0.04s` gap)** and **Concurrency (`244.3` C4 / `362.5` C8 strict; `394.0` C8 default)**, with **`12/12` Quality**, **`24/24` Needles (`59.4s`)**, **`20/20` Fidelity (`lossy: null`)**, and **`6/6` Capabilities** — with **zero extra weight files and zero custom env vars**.
+> **🏆 `spark.cu v11.0.3` (`v11-crown`) is `#1` Overall on SparkModelBench Ranked Protocol 5 (`SparkIndex 98.7` strict `--no-global-sam` · `144.0 tok/s` everyday C1)** for `NemoChonk-Nano-95B-A7B-Preview` on 1× DGX Spark — beating **both** `SparkChonk 0.8.0` (`98.6` Legacy / `97.0` Protocol 5) and setting **new 1× Spark board records** in **Staggered C4 (`14.46s`, `0.04s` gap)** and **Concurrency (`244.3` C4 / `362.5` C8 strict; `394.0` C8 default)**, with **`12/12` Quality**, **`24/24` Needles (`59.4s`)**, **`20/20` Fidelity (`lossy: null`)**, and **`6/6` Capabilities** — with **zero extra weight files and zero custom env vars**.
 
 ---
 
@@ -78,6 +78,9 @@ hf download andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap \
 
 Out of the box (`.env.example`), `./scripts/launch.sh` launches **`v11-crown`** with **DFlash2 (`B=16`) + 3-Tap EAGLE-3**, **1M context (`--max-seq 1048576`)**, **2M paged FP8 KV pool (`11.6 GiB`)**, **`--max-batch 8 --batch-mtp 8`**, and **FP8 Pixtral Vision** on port `8080`.
 
+> **Long Context (`>64K` up to `1M`) — Runtime Flags, No Rebuild Required:**
+> Context length and KV pool capacity are **pure runtime flags** — you never need to recompile `spark-cu` for `>64K` jobs. Either set `SPARK_MAX_SEQ` / `SPARK_KV_TOKENS` in `.env` (used by `./scripts/launch.sh`, which defaults to `1048576` / `2097152`) or pass `--max-seq 1048576 --kv-tokens 2097152` directly to `./build/spark-cu --serve` (direct `--serve` defaults to `--max-seq 131072` when omitted).
+
 > **Important — Fine-tunes & Uncensored Checkpoints (e.g., `Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked`):**
 > `tlwu/NemoChonk-Nano-95B-A7B-DFlash2` was distilled on the **Stock** checkpoint's hidden states. When serving a fine-tune like `Blackfrost-Derisked`, leave `DFLASH_DIR=` empty in `.env` so `spark.cu` uses **3-Tap EAGLE-3 + SAM** (`~100–115 tok/s` thinking / `130+ tok/s` direct `:fast`, plus full `11.2K tok/s` prefill and `360+ tok/s` concurrency).
 
@@ -89,21 +92,24 @@ Copy `.env.example` to `.env` (gitignored) to customize paths or flags. Preceden
 
 | Preset | What It Runs | Extra Files | Best For |
 |---|---|---:|---|
-| **`v11-crown`** *(Default)* | Native MXFP4 + Bit-Plane W1 (`c=0.45`) + Adaptive Routing (`k_min=6`) + `relu2_tau=0.05` + Hybrid DFlash2 (`B=16`, JSON hint) / EAGLE-3 | **`0 B`** | **Recommended daily driver & `#1` Protocol 5 (`98.7` strict / `144.0 tok/s` C1)** |
+| **`v11-crown`** *(Default)* | Native MXFP4 + Bit-Plane W1 (`c=0.45`) + Adaptive Routing (`k_min=6`) + `relu2_tau=0.05` + Hybrid DFlash2 (`B=16`, JSON hint) / EAGLE-3 | **`0 B`** | **Recommended daily driver & `#1` Protocol 5 (`98.7` strict / `144.0 tok/s` C1, `12/12` Quality, `20/20` `lossy: null`)** |
 | **`v11-lossless`** | Strict exact `k=10` Native MXFP4 + 0-ULP `AffQ4Cert` LM Head + `relu2_tau=0.0` + Hybrid DFlash2/EAGLE-3 | **`0 B`** | Strict exact `k=10` routing (`12/12` Quality, `49/50` GSM8K, `352 tok/s` C8) |
-| **`v11-turbo`** | NonMoE Hessian-FITQ (`1.15 GiB`) + Native MXFP4 MoE + Adaptive Routing (`k_min=6`) + `relu2_tau=0.0` | `1.15 GiB` | Peak Math (`172.8`), Coding (`147.9`), & 128K/256K Prefill (`FITQ_EORA_FILE=...`) |
+| **`v11-turbo`** | Non-MoE Hessian-FITQ (`1.15 GiB`) + **100% Native MXFP4 MoE** + Adaptive Routing (`k_min=6`) + `relu2_tau=0.0` | `1.15 GiB` | Peak Math (`172.8`), Coding (`147.9`), & 128K/256K Prefill (`FITQ_EORA_FILE=...`) — keeps **`12/12` Quality & `20/20` `lossy: null`** (unlike legacy `v10-turbo`, MoE weights stay 100% native MXFP4) |
 | `v10-crown` / `v10-lossless` / `v10-exact` | Legacy `v10.7` presets preserved for A/B comparison & exact-math reference | `0 B` | Reference debugging / exact-math verification |
+
+> **`v11-crown` vs `v11-turbo`:** Both pass **`12/12` Quality** and **`20/20` Fidelity (`lossy: null`)** on SparkModelBench Protocol 5. Unlike legacy `v10-turbo` (which quantized MoE W1 with a 10.31 GiB QTIP file), **`v11-turbo`** applies only a `1.15 GiB` Non-MoE Hessian-FITQ patch while leaving all 512-expert MoE layers in 100% native MXFP4 — trading ~8 tok/s on mixed prose for higher peak Math/Coding/long-prefill speeds.
 
 | Key `.env` Variable | Default | Meaning |
 |---|---|---|
 | `SPARK_PROFILE` / `SPARK_PORT` / `SPARK_HOST` | `v11-crown` / `8080` / `0.0.0.0` | Preset, bind port, bind host |
 | `MODEL_DIR` / `DFLASH_DIR` / `EAGLE3_FILE` | `./models/...` | Base model, DFlash2 dir (clear for fine-tunes), EAGLE-3 file |
 | `SPARK_MAX_BATCH` / `SPARK_BATCH_MTP` | `8` / `8` | Tuned CUDA graph batch size & batched MTP |
-| `SPARK_MAX_SEQ` / `SPARK_KV_TOKENS` | `1048576` / `2097152` | 1M max sequence length, 2M FP8 KV pool (`11.6 GiB`) |
+| `SPARK_MAX_SEQ` / `SPARK_KV_TOKENS` | `1048576` / `2097152` | Runtime 1M max sequence length & 2M FP8 KV pool (`11.6 GiB`) — no rebuild required |
+| `SPARK_NO_THINK_GUARD` | `0` | Set `1` (`--no-think-guard`) to disable Think-Guard globally (see [Think-Guard & Idle-GPU Reliability](#think-guard--idle-gpu-reliability-v1103)) |
 | `SPARK_NO_GLOBAL_SAM` | `0` | Set `1` (`--no-global-sam`) for strict isolated benchmarks |
 | `SPARK_BITPLANE_INPLACE` | `0` | Set `1` for lower VRAM (`~55 GiB` instead of `~77 GiB`) |
 | `SPARK_NO_VISION` / `SPARK_EXTRA_FLAGS` | `0` / *(empty)* | Disable Pixtral Vision / pass extra CLI flags verbatim |
-| `SPARK_METRICS_NAMESPACE` | `spark_cu` | Prometheus prefix for spark-specific metrics (matches the direct binary default) — see [Observability](#observability--metrics) |
+| `SPARK_METRICS_NAMESPACE` | `spark_cu` | Prometheus prefix for spark-specific metrics (matches the direct binary default) — see [Observability — `/metrics`](#observability--metrics) |
 | `SPARK_SAM_MIN_MATCH` / `SPARK_SAM_MIN_DRAFT` | `8` / `6` | Minimum SAM match/draft lengths during EAGLE/MTP decode |
 | `SPARK_SAM_GLOBAL_MIN_MATCH` | `8` | Separate minimum match length for the global SAM |
 | `SPARK_HYBRID_START_DFLASH` | `0` | Set `1` to start hybrid DFlash2/EAGLE decode in DFlash mode instead of EAGLE-first |
@@ -129,6 +135,34 @@ The FP8 KV pool uses `~5.8 KiB/token` (`~11.6 GiB` per 2M tokens) and also holds
 | 8-way 256K | 8 / 8 | 262,144 | 3,145,728 | 12 | ~17.4 GiB |
 
 Start with the row matching your expected concurrent long-context workload; lower `SPARK_MAX_BATCH` or `SPARK_MAX_SEQ` if unified memory is tight, or set `SPARK_BITPLANE_INPLACE=1` to free VRAM.
+
+---
+
+## Think-Guard & Idle-GPU Reliability (`v11.0.3`)
+
+### Think-Guard Effort Budgets (Long-Horizon Reasoning Ready)
+
+Think-Guard applies a soft-landing `[/THINK]` logit-bias schedule (`50% -> +2.0`, `75% -> +6.0`, `92% -> +14.0`, hard close at `100%`) plus repetition-loop protection (automatically disabled inside `[TOOL_CALLS]` JSON arguments):
+
+| `reasoning_effort` | Default Thinking Budget | Notes |
+|---|---:|---|
+| `none` / `off` / `disabled` | `0` | Immediate `[THINK]` close (direct answer) |
+| `minimal` | `768` | Fast lightweight reasoning |
+| `low` | `1,536` | Short reasoning |
+| `medium` | `3,072` | Balanced reasoning |
+| `high` *(default when unspecified)* | `8,192` | Standard deep reasoning |
+| `xhigh` | `16,384` | Long multi-step coding & analysis |
+| `max` | `32,768` | Extended 20K–60K+ reasoning jobs |
+
+- **Automatic Answer Headroom:** Budgets are capped at `floor(0.75 * max_tokens)` so small `max_tokens` requests always retain at least `25%` room for the final visible answer.
+- **Per-Request Override:** Pass Anthropic `thinking: {"type": "enabled", "budget_tokens": N}` or OpenAI `thinking_budget: N` (top-level, `sampling_params`, or `extra_body`) to override the budget per request.
+- **Global Disable:** Pass `--no-think-guard` (or `SPARK_NO_THINK_GUARD=1` in `.env`) to disable Think-Guard completely.
+
+### Idle-GPU Client Disconnect Cancellation
+
+All generation endpoints (`/v1/chat/completions`, `/v1/messages`, `/v1/completions` — both `stream: true` and `stream: false`, as well as `/v1/completions` prompt logprobs) continuously monitor client TCP socket liveness (`POLLRDHUP` / `POLLHUP` / `POLLERR` + non-blocking `MSG_PEEK` EOF detection) while queued, during chunked prefill, while buffering tool calls/UTF-8, and during decode:
+
+- If a client cancels, times out, or drops its TCP connection, `RequestHandle::cancel()` triggers within `<= 100 ms`, immediately aborting remaining prefill chunks or decode steps, freeing the GPU slot (`free_slot`), and returning `ContinuousBatchScheduler` directly to idle `condition_variable::wait()` with **0% GPU utilization** and idle power draw.
 
 ---
 
