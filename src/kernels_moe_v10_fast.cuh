@@ -351,10 +351,16 @@ __global__ void __launch_bounds__(192, 4) moe_w2_sparse_v10_m4_12_kernel(
     const int d0      = warp_id * 128 + (lane << 2);   // 4 outputs/lane -> 0..764
     const uint64_t l2_pol = sw2_l2_evict_first_policy();
 
-    // Compact in-CTA LPT chunk list + exact D'Hondt per-chunk SPLIT_K schedule (supports up to 256 chunks -> M=16 x k=16!)
-    static constexpr int kMaxChunks = 256;
-    __shared__ uint8_t  s_u_cnt_tmp[kMaxChunks];
-    __shared__ uint8_t  s_ch_u[kMaxChunks];
+    // Compact in-CTA LPT chunk list + exact D'Hondt per-chunk SPLIT_K schedule
+    //   - Mask mode (M <= 8): 256 experts/chunks, uint8_t s_ch_u
+    //   - List mode (M <= 32, MAX_M > 16): 512 experts/chunks, uint16_t s_ch_u
+    //     (supports full 512-expert table, U > 256, and cnt up to 32..64/expert;
+    //      total SMEM = 14.56 KiB <= 25 KiB/CTA -> exact 4 CTAs/SM on GB10!)
+    static constexpr int kMaxExperts = (!IS_MASK && MAX_M > 16) ? 512 : 256;
+    static constexpr int kMaxChunks  = (!IS_MASK && MAX_M > 16) ? 512 : 256;
+    using ChU = std::conditional_t<(kMaxExperts > 256), uint16_t, uint8_t>;
+    __shared__ uint8_t  s_u_cnt_tmp[kMaxExperts];
+    __shared__ ChU      s_ch_u[kMaxChunks];
     __shared__ uint8_t  s_ch_off[kMaxChunks];
     __shared__ uint8_t  s_ch_cnt[kMaxChunks];
     __shared__ uint8_t  s_ch_sk[kMaxChunks];
@@ -363,7 +369,7 @@ __global__ void __launch_bounds__(192, 4) moe_w2_sparse_v10_m4_12_kernel(
     __shared__ int32_t  s_total_tiles;
 
     // SMEM per-chunk metadata + double-buffered full-kg4 compaction + double-buffered u128 weight staging
-    // Total SMEM: ~10.1 KiB (DO_HFMA2) / ~12.2 KiB (FP32) << 25 KiB/CTA -> exact 4 CTAs/SM!
+    // Total SMEM: <= 14.56 KiB (FP32, M<=32) << 25 KiB/CTA -> exact 4 CTAs/SM!
     __shared__ int32_t  s_tok[4];
     __shared__ int32_t  s_slot[4];
     __shared__ float    s_rw[4];
@@ -373,7 +379,7 @@ __global__ void __launch_bounds__(192, 4) moe_w2_sparse_v10_m4_12_kernel(
     __shared__ alignas(16) uint8_t s_w8[DO_U128 ? 2 : 1][DO_U128 ? 8 : 1][DO_U128 ? 400 : 4];
 
     // Step 0a: Parallel coalesced preload of per-expert counts into SMEM (eliminates 4*U serialized tid==0 loads!)
-    const int u_lim = (U < kMaxChunks) ? U : kMaxChunks;
+    const int u_lim = (U < kMaxExperts) ? U : kMaxExperts;
     for (int u = tid; u < u_lim; u += 192) {
         const int c_raw = IS_MASK
             ? __popc(static_cast<uint32_t>(ld_coh_u8_v10f(d_u_mask + u)))
@@ -399,7 +405,7 @@ __global__ void __launch_bounds__(192, 4) moe_w2_sparse_v10_m4_12_kernel(
                 for (int c_off = 0; c_off < cnt_tot && n < kMaxChunks; c_off += 4) {
                     const int cnt = (cnt_tot - c_off < 4) ? (cnt_tot - c_off) : 4;
                     if (cnt == target) {
-                        s_ch_u[n]   = static_cast<uint8_t>(u);
+                        s_ch_u[n]   = static_cast<ChU>(u);
                         s_ch_off[n] = static_cast<uint8_t>(c_off);
                         s_ch_cnt[n] = static_cast<uint8_t>(cnt);
                         w_tot += kSpW[gi];
@@ -422,8 +428,8 @@ __global__ void __launch_bounds__(192, 4) moe_w2_sparse_v10_m4_12_kernel(
                     s_ch_t_end[i] = static_cast<uint16_t>(tot_t);
                 }
             } else {
-                // Target exact 192 CTAs (1.00 wave) for ALL M=4..16 (n <= 160 -> zero Wave-2 & 2x fewer atomics!)
-                const int target_tiles = (n <= 160) ? 192 : 384;
+                // Target exact 192-CTA wave multiples: 1.00 wave (n<=160), 2.00 waves (n<=320), 3.00 waves (n>320)
+                const int target_tiles = (n <= 160) ? 192 : ((n <= 320) ? 384 : 576);
                 int sum_sk = 0;
                 for (int i = 0; i < n; ++i) {
                     const int w_i = kSpW[static_cast<int>(s_ch_cnt[i]) - 1];
@@ -3778,9 +3784,11 @@ __global__ void __launch_bounds__(128, 4) moe_w2_sparse_v11_t128_kernel(
     const int d_loc  = lane << 3;                     // 0, 8, ..., 248 (8 outputs/lane for cnt=1..4)
     const uint64_t l2_pol = sw2_l2_evict_first_policy();
 
-    static constexpr int kMaxChunks = 192;
-    __shared__ uint8_t  s_u_cnt_tmp[kMaxChunks];
-    __shared__ uint8_t  s_ch_u[kMaxChunks];
+    static constexpr int kMaxExperts = (DEDUP_MODE == 2 && MAX_M > 16) ? 512 : 192;
+    static constexpr int kMaxChunks  = (DEDUP_MODE == 2 && MAX_M > 16) ? 512 : 192;
+    using ChU = std::conditional_t<(kMaxExperts > 256), uint16_t, uint8_t>;
+    __shared__ uint8_t  s_u_cnt_tmp[kMaxExperts];
+    __shared__ ChU      s_ch_u[kMaxChunks];
     __shared__ uint8_t  s_ch_off[kMaxChunks];
     __shared__ uint8_t  s_ch_cnt[kMaxChunks];
     __shared__ uint8_t  s_ch_sk[kMaxChunks];
@@ -3803,7 +3811,7 @@ __global__ void __launch_bounds__(128, 4) moe_w2_sparse_v11_t128_kernel(
     } sm;
 
     // Step 0a: Parallel coalesced preload of per-expert counts
-    const int u_lim = (U < kMaxChunks) ? U : kMaxChunks;
+    const int u_lim = (U < kMaxExperts) ? U : kMaxExperts;
     for (int u = tid; u < u_lim; u += 128) {
         int c_raw = 0;
         if constexpr (DEDUP_MODE == 0) {
@@ -3832,7 +3840,7 @@ __global__ void __launch_bounds__(128, 4) moe_w2_sparse_v11_t128_kernel(
                 for (int c_off = 0; c_off < cnt_tot && n < kMaxChunks; c_off += 16) {
                     const int cnt = (cnt_tot - c_off < 16) ? (cnt_tot - c_off) : 16;
                     if (cnt == target) {
-                        s_ch_u[n]   = static_cast<uint8_t>(u);
+                        s_ch_u[n]   = static_cast<ChU>(u);
                         s_ch_off[n] = static_cast<uint8_t>(c_off);
                         s_ch_cnt[n] = static_cast<uint8_t>(cnt);
                         ++n;
@@ -3840,15 +3848,18 @@ __global__ void __launch_bounds__(128, 4) moe_w2_sparse_v11_t128_kernel(
                 }
             }
         }
-        // Bucket 1..4: light cnt = 4, 3, 2, 1 descending
+        // Bucket 1..4: light cnt = 4, 3, 2, 1 descending (including remainder chunks from cnt_tot > 16!)
         for (int target = 4; target >= 1; --target) {
             for (int u = 0; u < u_lim && n < kMaxChunks; ++u) {
                 const int cnt_tot = static_cast<int>(s_u_cnt_tmp[u]);
-                if (cnt_tot == target) {
-                    s_ch_u[n]   = static_cast<uint8_t>(u);
-                    s_ch_off[n] = 0u;
-                    s_ch_cnt[n] = static_cast<uint8_t>(cnt_tot);
-                    ++n;
+                for (int c_off = 0; c_off < cnt_tot && n < kMaxChunks; c_off += 16) {
+                    const int cnt = (cnt_tot - c_off < 16) ? (cnt_tot - c_off) : 16;
+                    if (cnt == target) {
+                        s_ch_u[n]   = static_cast<ChU>(u);
+                        s_ch_off[n] = static_cast<uint8_t>(c_off);
+                        s_ch_cnt[n] = static_cast<uint8_t>(cnt);
+                        ++n;
+                    }
                 }
             }
         }
@@ -4549,7 +4560,7 @@ inline cudaError_t launch_moe_w2_sparse_v10_m4_12_mask(
     else           return dispatch_hfma(std::false_type{});
 }
 
-// Deliverable 1B: List-Dedup W2 for M = 4..16 (1-launch drop-in, dynamic 1-wave SK, PDL, 1-bit mask!)
+// Deliverable 1B: List-Dedup W2 for M = 4..32 (1-launch drop-in, dynamic 1..3-wave SK, PDL, 1-bit mask!)
 template <typename ActT = __half, bool USE_U128_SMEM = true>
 inline cudaError_t launch_moe_w2_sparse_v10_m4_12_list(
     const uint8_t* w2_col_slab,
@@ -4580,7 +4591,8 @@ inline cudaError_t launch_moe_w2_sparse_v10_m4_12_list(
     constexpr uint32_t kPersistCtas = 192u; // 4 CTAs/SM x 48 SMs (24 warps/SM!)
 
     if (zero_out) {
-        cudaMemsetAsync(out_lat, 0, static_cast<size_t>(M_tokens) * D_lat * sizeof(float), stream);
+        cudaError_t err = cudaMemsetAsync(out_lat, 0, static_cast<size_t>(M_tokens) * D_lat * sizeof(float), stream);
+        if (err != cudaSuccess) return err;
     }
     const float tau_eff = (act_scale > 0.0f) ? (relu2_tau / act_scale) : relu2_tau;
     const uint32_t pdl_mode = enable_pdl ? 1u : 0u;
@@ -4593,7 +4605,7 @@ inline cudaError_t launch_moe_w2_sparse_v10_m4_12_list(
         constexpr bool FLAT  = decltype(flat_tag)::value;
         return moe_v10_fast::launch_pdl_v10f(
             enable_pdl, dim3(kPersistCtas), dim3(192u), 0u, stream,
-            moe_v10_fast::moe_w2_sparse_v10_m4_12_kernel<ActT, false, 16, SK, USE_U128_SMEM, HFMA2, FLAT>,
+            moe_v10_fast::moe_w2_sparse_v10_m4_12_kernel<ActT, false, 32, SK, USE_U128_SMEM, HFMA2, FLAT>,
             w2_col_slab, s2_view,
             d_num_unique, d_u_exp, static_cast<const uint8_t*>(nullptr), d_u_cnt, d_u_toks,
             d_u_slots, d_u_rws,
@@ -5474,7 +5486,7 @@ inline cudaError_t launch_moe_w2_sparse_v11_t128_mask(
         h_mid, out_lat, MAX_M, D_lat, N_mid, tau_eff, act_scale, d_h_nz_mask, pdl_mode);
 }
 
-// Deliverable 2C: Zero-VRAM `w2_col_t128` List-Dedup Sparse W2 (M = 1..16, Single-Read cnt=5..16!)
+// Deliverable 2C: Zero-VRAM `w2_col_t128` List-Dedup Sparse W2 (M = 1..32, Single-Read cnt=5..16, chunked cnt=17..32!)
 template <typename ActT = __half>
 inline cudaError_t launch_moe_w2_sparse_v11_t128_list(
     const uint8_t* w2_col_t128_slab,
@@ -5501,7 +5513,8 @@ inline cudaError_t launch_moe_w2_sparse_v11_t128_list(
 
     if (M_tokens <= 0 || D_lat != 768 || N_mid <= 0) return cudaErrorInvalidValue;
     if (zero_out) {
-        cudaMemsetAsync(out_lat, 0, static_cast<size_t>(M_tokens) * D_lat * sizeof(float), stream);
+        cudaError_t err = cudaMemsetAsync(out_lat, 0, static_cast<size_t>(M_tokens) * D_lat * sizeof(float), stream);
+        if (err != cudaSuccess) return err;
     }
     constexpr uint32_t kPersistCtas = 192u;
     const float tau_eff     = (act_scale > 0.0f) ? (relu2_tau / act_scale) : relu2_tau;
@@ -5512,7 +5525,7 @@ inline cudaError_t launch_moe_w2_sparse_v11_t128_list(
     if (fast_flat) {
         return moe_v10_fast::launch_pdl_v10f(
             enable_pdl, dim3(kPersistCtas), dim3(128u), 0u, stream,
-            moe_v10_fast::moe_w2_sparse_v11_t128_kernel<ActT, 2, 16, true>,
+            moe_v10_fast::moe_w2_sparse_v11_t128_kernel<ActT, 2, 32, true>,
             w2_col_t128_slab, s2v,
             d_num_unique, d_u_exp, static_cast<const uint8_t*>(nullptr),
             d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
@@ -5520,7 +5533,7 @@ inline cudaError_t launch_moe_w2_sparse_v11_t128_list(
     }
     return moe_v10_fast::launch_pdl_v10f(
         enable_pdl, dim3(kPersistCtas), dim3(128u), 0u, stream,
-        moe_v10_fast::moe_w2_sparse_v11_t128_kernel<ActT, 2, 16, false>,
+        moe_v10_fast::moe_w2_sparse_v11_t128_kernel<ActT, 2, 32, false>,
         w2_col_t128_slab, s2v,
         d_num_unique, d_u_exp, static_cast<const uint8_t*>(nullptr),
         d_u_cnt, d_u_toks, d_u_slots, d_u_rws,

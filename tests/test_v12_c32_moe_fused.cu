@@ -7,7 +7,10 @@
 //   (d) `tau_eff`-filtered `d_h_nz_mask` (relu2_tau = 0.05f & tau_eff = 0.05f)
 //       end-to-end W1 -> `moe_w2_sparse_v10_m4_12_list` / `moe_w2_mlp768_det_v10`
 //       with zero-memset NaN-poisoned `slot_partials` verification
-//   (e) GB10 ms/layer timing benchmark for M = 16, 24, 32
+//   (d2) Widened M = 17, 24, 31, 32 fast sparse-list W2 (`m4_12_list` + `t128_list`)
+//       exact parity (`max_abs < 1e-4`, `cos >= 0.999999`) including cnt > 16
+//       (`cnt = 17, 18, 19, 24, 31, 32`) & U > 256 (`U = 280, 289`) + NaN zero_out check
+//   (e) GB10 ms/layer timing benchmark for M = 16, 24, 32 (`W2_det(old)` vs `W2_fast_list_m32(new)`)
 //
 // Build & run on DGX Spark (GB10 sm_121a):
 //   nvcc -gencode arch=compute_121a,code=sm_121a -O3 -std=c++17 -Isrc
@@ -749,25 +752,23 @@ static bool verify_tau_nz_mask_e2e_case(int M, float relu2_tau, bool test_adapti
         TOP_K, relu2_tau, ACT_SCALE, /*zero_out=*/true, d_topk_ids, /*enable_pdl=*/true, 0,
         d_nz_filt, /*nz_mask_tau_filtered=*/true));
 
-    // Candidate 2 (for M <= 16): W2 sparse_v10_m4_12_list with FAST_FLAT_MASK (`nz_mask_tau_filtered=true`)!
-    ErrStats e_m412{0.0f, 0.0f, 1.0};
-    if (M <= 16) {
-        CUDA_CHECK(launch_moe_w2_sparse_v10_m4_12_list<__half>(
-            d_w2_slab, s2_tbl, d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
-            d_h_filt, d_out_m412, M, MAX_CNT_STRIDE, K_lat, N_MID,
-            relu2_tau, ACT_SCALE, /*zero_out=*/true, 0, /*force_sk=*/0,
-            d_nz_filt, /*enable_pdl=*/true, /*use_hfma2=*/false, /*nz_mask_tau_filtered=*/true));
-    }
+    // Candidate 2 (ALL M <= 32): W2 sparse_v10_m4_12_list with FAST_FLAT_MASK (`nz_mask_tau_filtered=true`)!
+    // Poison d_out_m412 with NaN first to prove `zero_out=true` cleanly zeroes all M * 768 floats.
+    const size_t out_elems = static_cast<size_t>(M) * K_lat;
+    fill_f32_pattern_kernel<<<(out_elems + 255) / 256, 256>>>(d_out_m412, out_elems, 0x7FC00000u);
+    CUDA_CHECK(launch_moe_w2_sparse_v10_m4_12_list<__half>(
+        d_w2_slab, s2_tbl, d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
+        d_h_filt, d_out_m412, M, MAX_CNT_STRIDE, K_lat, N_MID,
+        relu2_tau, ACT_SCALE, /*zero_out=*/true, 0, /*force_sk=*/0,
+        d_nz_filt, /*enable_pdl=*/true, /*use_hfma2=*/false, /*nz_mask_tau_filtered=*/true));
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    const ErrStats e_det = compare_gpu_f32(d_out_det, d_out_ref, static_cast<size_t>(M) * K_lat);
-    if (M <= 16) {
-        e_m412 = compare_gpu_f32(d_out_m412, d_out_ref, static_cast<size_t>(M) * K_lat);
-    }
+    const ErrStats e_det  = compare_gpu_f32(d_out_det,  d_out_ref, out_elems);
+    const ErrStats e_m412 = compare_gpu_f32(d_out_m412, d_out_ref, out_elems);
 
     const bool ok = (h_tau_err == 0) && (nz_tau_err == 0) &&
-                    (e_det.max_abs < 1e-3f) && (e_det.cosine > 0.99999) &&
-                    (M > 16 || (e_m412.max_abs < 1e-3f && e_m412.cosine > 0.99999));
+                    (e_det.max_abs < 1e-4f) && (e_det.cosine >= 0.999999) &&
+                    (e_m412.max_abs < 1e-4f) && (e_m412.cosine >= 0.999999);
 
     std::printf("  [TAU-E2E] M=%2d relu2_tau=%.2f (tau_eff=%.4f) adapt=%d zeroed=%zu | "
                 "h_err=%d nz_err=%d | w2_det: max=%.2e cos=%.7f | w2_m412: max=%.2e cos=%.7f -> %s\n",
@@ -798,6 +799,295 @@ static bool run_suite_tau_nz_mask() {
     ok &= verify_tau_nz_mask_e2e_case(32, 0.05f, true,  505u); // C8 k=3 + zero-memset NaN-poisoned W2 det!
     ok &= verify_tau_nz_mask_e2e_case(32, 0.20f, false, 506u); // tau_eff = 0.05f at M=32
     return ok;
+}
+
+// ============================================================================
+// SUITE (d2): Widened M = 17, 24, 31, 32 Fast Sparse-List W2 Parity Stress
+//   Tests BOTH `launch_moe_w2_sparse_v10_m4_12_list` AND `launch_moe_w2_sparse_v11_t128_list`
+//   with:
+//     - cnt > 16 per expert (cnt = 17, 18, 24, 31, 32 -> remainder 1..4 & 16+16 chunks!)
+//     - U > 256 unique experts (U = 280 @ M=31, U = 289 @ M=32 -> uint16_t s_ch_u & 512 chunks!)
+//     - FAST_FLAT_MASK (`tau_eff`-filtered `d_h_nz_mask`) AND non-flat (`d_h_nz_mask=nullptr`)
+//     - NaN-poisoned `out_lat` before every launch to verify `zero_out=true` clears all M*768 floats
+// ============================================================================
+static bool run_suite_w2_fast_list_m32() {
+    std::printf("\n=== SUITE (d2): Widened M=17,24,31,32 Fast Sparse-List W2 (cnt>16 & U>256) ===\n");
+    constexpr int E_LOGICAL = 300; // Allows U > 256 (up to 289 unique experts @ M=32!)
+    constexpr int E_PHYS    = 16;
+    constexpr int N_MID     = 4096;
+    constexpr int K_lat     = 768;
+    constexpr int TOP_K     = 10;
+    constexpr int MAX_M     = 32;
+    constexpr int KG        = N_MID / 32;
+    constexpr int K_BLOCKS  = K_lat / 32;
+    constexpr float RELU2_TAU = 0.05f;
+    constexpr float ACT_SCALE = 4.0f;
+    constexpr float TAU_EFF   = RELU2_TAU / ACT_SCALE;
+
+    std::mt19937 rng(20261230u);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::normal_distribution<float> x_dist(0.0f, 0.35f);
+    std::uniform_real_distribution<float> rw_dist(0.06f, 0.22f);
+
+    std::vector<uint8_t> h_w1(static_cast<size_t>(E_PHYS) * N_MID * (K_lat / 2));
+    std::vector<uint8_t> h_s1(static_cast<size_t>(E_PHYS) * N_MID * K_BLOCKS);
+    for (auto& b : h_w1) b = static_cast<uint8_t>(byte_dist(rng));
+    for (auto& s : h_s1) s = static_cast<uint8_t>(118 + (rng() % 5u));
+
+    std::vector<uint8_t> h_w2_row(static_cast<size_t>(E_LOGICAL) * K_lat * (N_MID / 2));
+    std::vector<uint8_t> h_s2_row(static_cast<size_t>(E_LOGICAL) * K_lat * KG);
+    for (auto& b : h_w2_row) b = static_cast<uint8_t>(byte_dist(rng));
+    for (int e = 0; e < E_LOGICAL; ++e) {
+        for (int d = 0; d < K_lat; ++d) {
+            uint8_t* row = &h_s2_row[(static_cast<size_t>(e) * K_lat + d) * KG];
+            const bool make_outlier = ((e * K_lat + d) % 53 == 0);
+            const uint8_t base_e = static_cast<uint8_t>(116 + ((e + d) % 4));
+            for (int kg = 0; kg < KG; ++kg) {
+                row[kg] = static_cast<uint8_t>(base_e + (make_outlier ? (kg % 7) : (kg % 4)));
+            }
+        }
+    }
+
+    std::vector<__half> h_x(static_cast<size_t>(MAX_M) * K_lat);
+    for (auto& x : h_x) x = __float2half_rn(x_dist(rng));
+
+    uint8_t *d_w1_slab = nullptr, *d_s1_slab = nullptr, *d_w2_slab = nullptr, *d_s2_raw = nullptr;
+    const uint8_t **d_w1_ptrs = nullptr, **d_s1_ptrs = nullptr;
+    __half *d_x = nullptr, *d_h_unfilt = nullptr, *d_h_filt = nullptr;
+    uint32_t *d_nz_filt = nullptr;
+    int32_t *d_topk_ids = nullptr, *d_num_u = nullptr, *d_u_exp = nullptr, *d_u_cnt = nullptr;
+    int32_t *d_u_toks = nullptr, *d_u_slots = nullptr;
+    float *d_topk_w = nullptr, *d_u_rws = nullptr;
+    float *d_out_ref = nullptr, *d_out_flat = nullptr, *d_out_scan = nullptr;
+
+    CUDA_CHECK(cudaMalloc(&d_w1_slab,  h_w1.size()));
+    CUDA_CHECK(cudaMalloc(&d_s1_slab,  h_s1.size()));
+    CUDA_CHECK(cudaMalloc(&d_w2_slab,  h_w2_row.size()));
+    CUDA_CHECK(cudaMalloc(&d_s2_raw,   h_s2_row.size()));
+    CUDA_CHECK(cudaMalloc(&d_w1_ptrs,  E_LOGICAL * sizeof(const uint8_t*)));
+    CUDA_CHECK(cudaMalloc(&d_s1_ptrs,  E_LOGICAL * sizeof(const uint8_t*)));
+    CUDA_CHECK(cudaMalloc(&d_x,        h_x.size() * sizeof(__half)));
+    CUDA_CHECK(cudaMalloc(&d_h_unfilt, static_cast<size_t>(MAX_M * TOP_K) * N_MID * sizeof(__half)));
+    CUDA_CHECK(cudaMalloc(&d_h_filt,   static_cast<size_t>(MAX_M * TOP_K) * N_MID * sizeof(__half)));
+    CUDA_CHECK(cudaMalloc(&d_nz_filt,  static_cast<size_t>(MAX_M * TOP_K) * KG * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&d_topk_ids, static_cast<size_t>(MAX_M * TOP_K) * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_topk_w,   static_cast<size_t>(MAX_M * TOP_K) * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_num_u,    sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_u_exp,    512 * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_u_cnt,    512 * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_u_toks,   512 * 64 * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_u_slots,  512 * 64 * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_u_rws,    512 * 64 * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_out_ref,  static_cast<size_t>(MAX_M) * K_lat * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_out_flat, static_cast<size_t>(MAX_M) * K_lat * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_out_scan, static_cast<size_t>(MAX_M) * K_lat * sizeof(float)));
+
+    CUDA_CHECK(cudaMemcpy(d_w1_slab, h_w1.data(), h_w1.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_s1_slab, h_s1.data(), h_s1.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w2_slab, h_w2_row.data(), h_w2_row.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_s2_raw,  h_s2_row.data(), h_s2_row.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_x,       h_x.data(), h_x.size() * sizeof(__half), cudaMemcpyHostToDevice));
+
+    std::vector<const uint8_t*> h_w1_ptrs(E_LOGICAL), h_s1_ptrs(E_LOGICAL);
+    for (int e = 0; e < E_LOGICAL; ++e) {
+        const int pe = e % E_PHYS;
+        h_w1_ptrs[e] = d_w1_slab + static_cast<size_t>(pe) * N_MID * (K_lat / 2);
+        h_s1_ptrs[e] = d_s1_slab + static_cast<size_t>(pe) * N_MID * K_BLOCKS;
+    }
+    CUDA_CHECK(cudaMemcpy(d_w1_ptrs, h_w1_ptrs.data(), E_LOGICAL * sizeof(const uint8_t*), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_s1_ptrs, h_s1_ptrs.data(), E_LOGICAL * sizeof(const uint8_t*), cudaMemcpyHostToDevice));
+
+    S2ColS2Table s2_tbl{};
+    CUDA_CHECK(prepare_moe_w2_col_and_s2_col_s2_inplace(
+        d_w2_slab, d_s2_raw, E_LOGICAL, K_lat, N_MID, s2_tbl, 16, nullptr, nullptr));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaFree(d_s2_raw));
+
+    struct CaseSpec {
+        const char* name;
+        int M;
+        int heavy0; // expert 0 count (e.g. 17, 24, 31, 32)
+        int heavy1; // expert 1 count (e.g. 12, 18, 24, or 0)
+        int heavy2; // expert 2 count (e.g. 17, or 0)
+    };
+    const CaseSpec cases[] = {
+        {"M17_cnt17",     17, 17, 12,  0},
+        {"M24_cnt24_18",  24, 24, 18,  0},
+        {"M31_cnt31_hiU", 31, 31,  0,  0}, // U = 280 > 256, max_cnt = 31!
+        {"M32_cnt32_24",  32, 32, 24, 17}, // cnt = 32, 24, 17 simultaneously!
+        {"M32_cnt32_hiU", 32, 32,  0,  0}, // U = 289 > 256, max_cnt = 32!
+    };
+    constexpr int kNumCases = static_cast<int>(sizeof(cases) / sizeof(cases[0]));
+
+    // Pre-build deterministic routing tables + exact FP64 references per case (before in-place t128 repack!)
+    std::vector<std::vector<int32_t>> case_ids(kNumCases);
+    std::vector<std::vector<float>>   case_ws(kNumCases);
+    std::vector<std::vector<float>>   case_ref(kNumCases);
+    std::vector<int32_t>              case_U(kNumCases, 0);
+    std::vector<int32_t>              case_max_cnt(kNumCases, 0);
+
+    bool all_ok = true;
+
+    for (int ci = 0; ci < kNumCases; ++ci) {
+        const auto& cs = cases[ci];
+        const int M = cs.M;
+        const int stride = 64;
+        case_ids[ci].resize(static_cast<size_t>(M) * TOP_K);
+        case_ws[ci].resize(static_cast<size_t>(M) * TOP_K);
+
+        int next_e = (cs.heavy2 > 0) ? 3 : ((cs.heavy1 > 0) ? 2 : 1);
+        for (int t = 0; t < M; ++t) {
+            int r = 0;
+            if (t < cs.heavy0) case_ids[ci][static_cast<size_t>(t) * TOP_K + r++] = 0;
+            if (t < cs.heavy1) case_ids[ci][static_cast<size_t>(t) * TOP_K + r++] = 1;
+            if (t < cs.heavy2) case_ids[ci][static_cast<size_t>(t) * TOP_K + r++] = 2;
+            while (r < TOP_K) {
+                int e = next_e++;
+                if (e >= E_LOGICAL) {
+                    e = 3 + ((t * 11 + r * 7) % (E_LOGICAL - 3));
+                }
+                // Guarantee distinct experts within token t
+                bool dup = true;
+                while (dup) {
+                    dup = false;
+                    for (int j = 0; j < r; ++j) {
+                        if (case_ids[ci][static_cast<size_t>(t) * TOP_K + j] == e) {
+                            e = (e + 1 >= E_LOGICAL) ? 3 : (e + 1);
+                            dup = true;
+                            break;
+                        }
+                    }
+                }
+                case_ids[ci][static_cast<size_t>(t) * TOP_K + r++] = e;
+            }
+            for (int j = 0; j < TOP_K; ++j) {
+                case_ws[ci][static_cast<size_t>(t) * TOP_K + j] = rw_dist(rng);
+            }
+        }
+
+        CUDA_CHECK(cudaMemcpy(d_topk_ids, case_ids[ci].data(), case_ids[ci].size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_topk_w,   case_ws[ci].data(),  case_ws[ci].size()  * sizeof(float),   cudaMemcpyHostToDevice));
+        build_moe_dedup_m16_kernel<<<1, 32>>>(
+            d_topk_ids, d_topk_w, d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
+            M, stride, TOP_K);
+
+        CUDA_CHECK(launch_moe_w1_mxfp4_v10_m9_16_list(
+            d_w1_ptrs, d_s1_ptrs, d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots,
+            d_x, d_h_unfilt, N_MID, K_lat, nullptr, stride, nullptr,
+            nullptr, 16.0f, /*enable_pdl=*/true, 0, /*tau_eff=*/0.0f));
+        CUDA_CHECK(launch_moe_w1_mxfp4_v10_m9_16_list(
+            d_w1_ptrs, d_s1_ptrs, d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots,
+            d_x, d_h_filt, N_MID, K_lat, nullptr, stride, nullptr,
+            d_nz_filt, 16.0f, /*enable_pdl=*/true, 0, TAU_EFF));
+
+        ref_moe_w2_col_f64_v12_kernel<<<dim3((K_lat + 255) / 256, M), 256>>>(
+            d_w2_slab, make_s2_col_s2_view(s2_tbl),
+            d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
+            d_h_unfilt, d_out_ref, M, stride, K_lat, N_MID, RELU2_TAU, ACT_SCALE);
+
+        const size_t out_elems = static_cast<size_t>(M) * K_lat;
+        fill_f32_pattern_kernel<<<(out_elems + 255) / 256, 256>>>(d_out_flat, out_elems, 0x7FC00000u);
+        fill_f32_pattern_kernel<<<(out_elems + 255) / 256, 256>>>(d_out_scan, out_elems, 0x7FC00000u);
+
+        CUDA_CHECK(launch_moe_w2_sparse_v10_m4_12_list<__half>(
+            d_w2_slab, s2_tbl, d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
+            d_h_filt, d_out_flat, M, stride, K_lat, N_MID,
+            RELU2_TAU, ACT_SCALE, /*zero_out=*/true, 0, /*force_sk=*/0,
+            d_nz_filt, /*enable_pdl=*/true, /*use_hfma2=*/false, /*nz_mask_tau_filtered=*/true));
+        CUDA_CHECK(launch_moe_w2_sparse_v10_m4_12_list<__half>(
+            d_w2_slab, s2_tbl, d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
+            d_h_unfilt, d_out_scan, M, stride, K_lat, N_MID,
+            RELU2_TAU, ACT_SCALE, /*zero_out=*/true, 0, /*force_sk=*/0,
+            nullptr, /*enable_pdl=*/true, /*use_hfma2=*/false, /*nz_mask_tau_filtered=*/false));
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        CUDA_CHECK(cudaMemcpy(&case_U[ci], d_num_u, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        std::vector<int32_t> h_cnt(case_U[ci]);
+        CUDA_CHECK(cudaMemcpy(h_cnt.data(), d_u_cnt, h_cnt.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        int max_c = 0;
+        for (int c : h_cnt) if (c > max_c) max_c = c;
+        case_max_cnt[ci] = max_c;
+
+        case_ref[ci].resize(out_elems);
+        CUDA_CHECK(cudaMemcpy(case_ref[ci].data(), d_out_ref, out_elems * sizeof(float), cudaMemcpyDeviceToHost));
+
+        const ErrStats e_flat = compare_gpu_f32(d_out_flat, d_out_ref, out_elems);
+        const ErrStats e_scan = compare_gpu_f32(d_out_scan, d_out_ref, out_elems);
+        const bool ok_m412 = (max_c == cs.heavy0) &&
+                             (e_flat.max_abs < 1e-4f) && (e_flat.cosine >= 0.999999) &&
+                             (e_scan.max_abs < 1e-4f) && (e_scan.cosine >= 0.999999);
+        if (!ok_m412) all_ok = false;
+
+        std::printf("  [m4_12_list] %-14s M=%2d U=%3d max_cnt=%2d | flat: max=%.2e cos=%.7f | scan: max=%.2e cos=%.7f -> %s\n",
+                    cs.name, M, case_U[ci], max_c,
+                    e_flat.max_abs, e_flat.cosine, e_scan.max_abs, e_scan.cosine,
+                    ok_m412 ? "PASS" : "FAIL");
+    }
+
+    // Repack w2_col -> w2_col_t128 in-place and verify widened `launch_moe_w2_sparse_v11_t128_list`!
+    CUDA_CHECK(repack_moe_w2_col_to_t128_inplace(d_w2_slab, E_LOGICAL, K_lat, N_MID, 16, nullptr, 0));
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    for (int ci = 0; ci < kNumCases; ++ci) {
+        const auto& cs = cases[ci];
+        const int M = cs.M;
+        const int stride = 64;
+        const size_t out_elems = static_cast<size_t>(M) * K_lat;
+
+        CUDA_CHECK(cudaMemcpy(d_topk_ids, case_ids[ci].data(), case_ids[ci].size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_topk_w,   case_ws[ci].data(),  case_ws[ci].size()  * sizeof(float),   cudaMemcpyHostToDevice));
+        build_moe_dedup_m16_kernel<<<1, 32>>>(
+            d_topk_ids, d_topk_w, d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
+            M, stride, TOP_K);
+
+        CUDA_CHECK(launch_moe_w1_mxfp4_v10_m9_16_list(
+            d_w1_ptrs, d_s1_ptrs, d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots,
+            d_x, d_h_unfilt, N_MID, K_lat, nullptr, stride, nullptr,
+            nullptr, 16.0f, /*enable_pdl=*/true, 0, /*tau_eff=*/0.0f));
+        CUDA_CHECK(launch_moe_w1_mxfp4_v10_m9_16_list(
+            d_w1_ptrs, d_s1_ptrs, d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots,
+            d_x, d_h_filt, N_MID, K_lat, nullptr, stride, nullptr,
+            d_nz_filt, 16.0f, /*enable_pdl=*/true, 0, TAU_EFF));
+
+        fill_f32_pattern_kernel<<<(out_elems + 255) / 256, 256>>>(d_out_flat, out_elems, 0x7FC00000u);
+        fill_f32_pattern_kernel<<<(out_elems + 255) / 256, 256>>>(d_out_scan, out_elems, 0x7FC00000u);
+
+        CUDA_CHECK(launch_moe_w2_sparse_v11_t128_list<__half>(
+            d_w2_slab, s2_tbl, d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
+            d_h_filt, d_out_flat, M, stride, K_lat, N_MID,
+            RELU2_TAU, ACT_SCALE, /*zero_out=*/true, 0,
+            d_nz_filt, /*enable_pdl=*/true, /*nz_mask_tau_filtered=*/true));
+        CUDA_CHECK(launch_moe_w2_sparse_v11_t128_list<__half>(
+            d_w2_slab, s2_tbl, d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
+            d_h_unfilt, d_out_scan, M, stride, K_lat, N_MID,
+            RELU2_TAU, ACT_SCALE, /*zero_out=*/true, 0,
+            nullptr, /*enable_pdl=*/true, /*nz_mask_tau_filtered=*/false));
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        CUDA_CHECK(cudaMemcpy(d_out_ref, case_ref[ci].data(), out_elems * sizeof(float), cudaMemcpyHostToDevice));
+        const ErrStats e_flat = compare_gpu_f32(d_out_flat, d_out_ref, out_elems);
+        const ErrStats e_scan = compare_gpu_f32(d_out_scan, d_out_ref, out_elems);
+        // t128 uses __hfma2 inner for cnt<=4 and FP32 HMMA for cnt=5..16
+        const bool ok_t128 = (e_flat.max_abs < 5e-4f) && (e_flat.cosine >= 0.999999) &&
+                             (e_scan.max_abs < 5e-4f) && (e_scan.cosine >= 0.999999);
+        if (!ok_t128) all_ok = false;
+
+        std::printf("  [t128_list ] %-14s M=%2d U=%3d max_cnt=%2d | flat: max=%.2e cos=%.7f | scan: max=%.2e cos=%.7f -> %s\n",
+                    cs.name, M, case_U[ci], case_max_cnt[ci],
+                    e_flat.max_abs, e_flat.cosine, e_scan.max_abs, e_scan.cosine,
+                    ok_t128 ? "PASS" : "FAIL");
+    }
+
+    free_s2_col_s2_table(s2_tbl);
+    CUDA_CHECK(cudaFree(d_w1_slab)); CUDA_CHECK(cudaFree(d_s1_slab)); CUDA_CHECK(cudaFree(d_w2_slab));
+    CUDA_CHECK(cudaFree(d_w1_ptrs)); CUDA_CHECK(cudaFree(d_s1_ptrs));
+    CUDA_CHECK(cudaFree(d_x)); CUDA_CHECK(cudaFree(d_h_unfilt)); CUDA_CHECK(cudaFree(d_h_filt));
+    CUDA_CHECK(cudaFree(d_nz_filt));
+    CUDA_CHECK(cudaFree(d_topk_ids)); CUDA_CHECK(cudaFree(d_topk_w));
+    CUDA_CHECK(cudaFree(d_num_u)); CUDA_CHECK(cudaFree(d_u_exp)); CUDA_CHECK(cudaFree(d_u_cnt));
+    CUDA_CHECK(cudaFree(d_u_toks)); CUDA_CHECK(cudaFree(d_u_slots)); CUDA_CHECK(cudaFree(d_u_rws));
+    CUDA_CHECK(cudaFree(d_out_ref)); CUDA_CHECK(cudaFree(d_out_flat)); CUDA_CHECK(cudaFree(d_out_scan));
+    return all_ok;
 }
 
 // ============================================================================
@@ -942,38 +1232,51 @@ static void run_gb10_timing_bench() {
                 d_down_h, d_h_mid, N_MID, K_lat, nullptr, stride, nullptr,
                 d_nz_mask, 16.0f, /*enable_pdl=*/true, 0, RELU2_TAU / ACT_SCALE);
         });
-        const float ms_w2_old = bench_fn([&]() {
-            if (M <= 16) {
-                launch_moe_w2_sparse_v10_m4_12_list<__half>(
-                    d_w2_slab, s2_tbl, d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
-                    d_h_mid, d_lat_out, M, stride, K_lat, N_MID,
-                    RELU2_TAU, ACT_SCALE, true, 0, 0, d_nz_mask, true, false, /*nz_mask_tau_filtered=*/false);
-            } else {
-                launch_moe_w2_mlp768_det_v10<__half>(
-                    d_w2_slab, s2_tbl, d_num_u, d_u_exp, d_u_cnt, d_u_slots, d_u_rws,
-                    d_h_mid, d_partials, d_lat_out, M, stride, K_lat, N_MID,
-                    TOP_K, RELU2_TAU, ACT_SCALE, true, nullptr, true, 0, nullptr, false);
-            }
+        const float ms_w2_det = bench_fn([&]() {
+            launch_moe_w2_mlp768_det_v10<__half>(
+                d_w2_slab, s2_tbl, d_num_u, d_u_exp, d_u_cnt, d_u_slots, d_u_rws,
+                d_h_mid, d_partials, d_lat_out, M, stride, K_lat, N_MID,
+                TOP_K, RELU2_TAU, ACT_SCALE, true, d_topk_ids, true, 0, d_nz_mask, true);
         });
-        const float ms_w2_new = bench_fn([&]() {
-            if (M <= 16) {
-                launch_moe_w2_sparse_v10_m4_12_list<__half>(
-                    d_w2_slab, s2_tbl, d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
-                    d_h_mid, d_lat_out, M, stride, K_lat, N_MID,
-                    RELU2_TAU, ACT_SCALE, true, 0, 0, d_nz_mask, true, false, /*nz_mask_tau_filtered=*/true);
-            } else {
-                launch_moe_w2_mlp768_det_v10<__half>(
-                    d_w2_slab, s2_tbl, d_num_u, d_u_exp, d_u_cnt, d_u_slots, d_u_rws,
-                    d_h_mid, d_partials, d_lat_out, M, stride, K_lat, N_MID,
-                    TOP_K, RELU2_TAU, ACT_SCALE, true, d_topk_ids, true, 0, d_nz_mask, true);
-            }
+        const float ms_w2_fast_m32 = bench_fn([&]() {
+            launch_moe_w2_sparse_v10_m4_12_list<__half>(
+                d_w2_slab, s2_tbl, d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
+                d_h_mid, d_lat_out, M, stride, K_lat, N_MID,
+                RELU2_TAU, ACT_SCALE, true, 0, 0, d_nz_mask, true, false, /*nz_mask_tau_filtered=*/true);
         });
         const float ms_up = bench_fn([&]() {
             launch_fused_lat_rmsnorm_up_fp8_v10<6, 3>(
                 d_w_up, d_s_up, d_lat_out, d_norm_w, d_up_out, M, D, K_lat, NORM_EPS, /*enable_pdl=*/true, 0);
         });
-        std::printf("  [M=%2d] router+down+dedup=%.3f ms | W1(tau_nz)=%.3f ms | W2(old->new)=%.3f -> %.3f ms | norm+up=%.3f ms | total=%.3f ms/layer\n",
-                    M, ms_rdown, ms_w1, ms_w2_old, ms_w2_new, ms_up, ms_rdown + ms_w1 + ms_w2_new + ms_up);
+        std::printf("  [M=%2d] router+down+dedup=%.3f ms | W1(tau_nz)=%.3f ms | W2_det(old)=%.3f ms vs W2_fast_list_m32(new)=%.3f ms (%.2fx) | norm+up=%.3f ms | total=%.3f ms/layer\n",
+                    M, ms_rdown, ms_w1, ms_w2_det, ms_w2_fast_m32,
+                    (ms_w2_fast_m32 > 0.0f) ? (ms_w2_det / ms_w2_fast_m32) : 0.0f,
+                    ms_up, ms_rdown + ms_w1 + ms_w2_fast_m32 + ms_up);
+    }
+
+    // Also benchmark widened `t128_list` (in-place zero-VRAM repack of d_w2_slab)
+    CUDA_CHECK(repack_moe_w2_col_to_t128_inplace(d_w2_slab, E_POOL, K_lat, N_MID, 16, nullptr, 0));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    for (int M : {16, 24, 32}) {
+        const int stride = (M <= 16) ? 16 : 64;
+        launch_fused_moe_router_latent_down_and_adaptive_dedup_v10_list<false, 4>(
+            d_w_gate, nullptr, d_w_down, d_s_down, d_x, d_biases,
+            d_gate_f32, d_down_bf16, d_down_h, d_topk_ids, d_topk_w,
+            d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
+            M, stride, E_POOL, K_lat, D, ROUTED_SCALE,
+            6, 0.075f, 0.0f, 0.0f, /*enable_pdl=*/true, 0);
+        launch_moe_w1_mxfp4_v10_m9_16_list(
+            d_w1_ptrs, d_s1_ptrs, d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots,
+            d_down_h, d_h_mid, N_MID, K_lat, nullptr, stride, nullptr,
+            d_nz_mask, 16.0f, /*enable_pdl=*/true, 0, RELU2_TAU / ACT_SCALE);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        const float ms_w2_t128 = bench_fn([&]() {
+            launch_moe_w2_sparse_v11_t128_list<__half>(
+                d_w2_slab, s2_tbl, d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
+                d_h_mid, d_lat_out, M, stride, K_lat, N_MID,
+                RELU2_TAU, ACT_SCALE, true, 0, d_nz_mask, true, /*nz_mask_tau_filtered=*/true);
+        });
+        std::printf("  [M=%2d] W2_t128_list_m32=%.3f ms/layer\n", M, ms_w2_t128);
     }
 
     CUDA_CHECK(cudaEventDestroy(ev0));
@@ -1001,6 +1304,7 @@ int main(int argc, char** argv) {
     bool ok = true;
     ok &= run_suite_router_dedup_up();
     ok &= run_suite_tau_nz_mask();
+    ok &= run_suite_w2_fast_list_m32();
 
     if (do_bench) {
         run_gb10_timing_bench();
