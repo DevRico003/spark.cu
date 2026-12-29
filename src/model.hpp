@@ -1105,7 +1105,11 @@ public:
                 const char* e = std::getenv("SPARK_V107_B8_K");
                 return e ? std::max(1, std::min(3, std::atoi(e))) : 1;
             }();
-            return (B <= 8 && max_kv_pos <= 32768) ? b8_k : 1;
+            static const int b8_long_ctx = []() {
+                const char* e = std::getenv("SPARK_V107_B8_LONG_CTX");
+                return e ? std::atoi(e) : 32768;
+            }();
+            return (B <= 8 && max_kv_pos <= b8_long_ctx) ? std::min(b8_k, batch_mtp_max_k(B)) : 1;
         }
         if (B == 4) {
             static const int b4_k = []() {
@@ -1116,7 +1120,7 @@ public:
                 const char* e = std::getenv("SPARK_V107_B4_LONG_CTX");
                 return e ? std::atoi(e) : 4096;
             }();
-            return (max_kv_pos > b4_long_ctx) ? 1 : b4_k;
+            return (max_kv_pos > b4_long_ctx) ? 1 : std::min(b4_k, batch_mtp_max_k(B));
         }
         if (B >= 3 && opts_.batch_mtp_depth >= 1 && opts_.batch_mtp_depth <= 3) return opts_.batch_mtp_depth;
         return 3;

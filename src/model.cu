@@ -10039,8 +10039,8 @@ void NemoChonkEngine::run_moe(
         (opts_.use_h2_moe || has_wht64) &&
         ((is_mtp || opts_.moe_k_schedule == 6 || layer_ratio > 0.0f ? (T >= 1) : (T >= 2)) && T <= max_decode_T);
 
-    // Wave 5A/V10.4: Fused gate(BF16/FP8) + down_proj(FP8) + Top-K10 + Dedup (exact 192 CTAs, real PDL, 0.0000 KL!)
-    const bool fused_gate_down_fp8 = (T >= 1 && T <= 16) &&
+    // Wave 5A/V10.4/V12: Fused gate(BF16/FP8) + down_proj(FP8) + Top-K10 + Dedup (exact 192 CTAs, real PDL, M<=32, 0.0000 KL!)
+    const bool fused_gate_down_fp8 = (T >= 1 && T <= 32) &&
                                      (w.gate.dtype == WeightDType::BF16 || w.gate.dtype == WeightDType::FP8) &&
                                      w.down_proj.dtype == WeightDType::FP8 &&
                                      (!has_wht64) && (d_moe_gate_done_cnt_ != nullptr);
@@ -10066,7 +10066,7 @@ void NemoChonkEngine::run_moe(
     const bool will_use_mask_dedup = !pa_moe_spec_now && !use_zpack_w1 && has_sparse_or_fitq && (T >= 2) &&
         ((T <= 6) || (T <= 8 && (use_fitq_w1 || use_fitq_w2 || use_qtip_eora_w1 || use_bp_w1 || sw1_layer != nullptr)));
     const bool will_use_list_dedup = has_sparse_or_fitq &&
-        ((T >= 7 && T <= 16) || (use_zpack_w1 && T >= 2 && T <= 16)) && !will_use_mask_dedup;
+        ((T >= 7 && T <= 32) || (use_zpack_w1 && T >= 2 && T <= 16)) && !will_use_mask_dedup;
     const bool do_fused_dedup = !pa_moe_spec_now && fused_gate_down_fp8 && (!entropy_k16_active) &&
         ((!adaptive_moe && (will_use_mask_dedup || will_use_list_dedup)) ||
          (adaptive_moe && (will_use_list_dedup || (will_use_mask_dedup && v11_fused_mask_dedup_enabled()))));
@@ -10112,7 +10112,7 @@ void NemoChonkEngine::run_moe(
             };
             ok = is_fp8_g ? disp_m(std::true_type{}) : disp_m(std::false_type{});
         } else {
-            const int max_cnt_stride = 16;
+            const int max_cnt_stride = (T <= 16) ? 16 : 64;
             if (adaptive_moe) {
                 if (is_fp8_g) {
                     ok = launch_fused_moe_router_latent_down_and_adaptive_dedup_v10_list<true, 4>(
@@ -10825,7 +10825,8 @@ void NemoChonkEngine::run_moe(
                     build_moe_dedup_union_m16_kernel<<<1, 32, 0, strm>>>(
                         d_topk_ids_, d_topk_w_,
                         d_moe_num_unique_, d_moe_unique_exp_, d_moe_u_cnt_, d_moe_u_toks_, d_moe_u_slots_, d_moe_u_rws_,
-                        T, layer_k_min, layer_tail, layer_mass, max_cnt_stride, layer_ratio);
+                        T, layer_k_min, layer_tail, layer_mass, max_cnt_stride, layer_ratio,
+                        /*renorm=*/true, /*mark_pruned_ids=*/true);
                 } else {
                     build_moe_dedup_m16_kernel<<<1, 32, 0, strm>>>(
                         d_topk_ids_, d_topk_w_,
@@ -10834,6 +10835,7 @@ void NemoChonkEngine::run_moe(
                 }
             }
             bool wrote_nz_mask = false;
+            bool nz_mask_tau_filtered = false;
             static const int v107_bp_m16 = env_int("SPARK_V107_BP_M16", 0); // 0=off (proven fastest C4/C8/DFlash2!), 1=all M<=16, 2=B<=4&DF
             static const int v107_bp_max_cnt = env_int("SPARK_V107_BP_MAX_CNT", 1);
             const bool allow_bp_m16 = (v107_bp_m16 == 1) ||
@@ -10891,15 +10893,17 @@ void NemoChonkEngine::run_moe(
             } else if (T <= 32 && K_lat == 768) {
                 const bool w2_uses_nz_mask = (T <= 16) ||
                     (T <= kMaxVerifySlots && T >= 24 && opts_.w2_mlp768_det && !w.has_w2_col_t128 &&
-                     d_moe_w2_det_partials_ != nullptr && opts_.relu2_tau == 0.0f);
+                     d_moe_w2_det_partials_ != nullptr);
                 uint32_t* nz_mask_ptr = w2_uses_nz_mask ? d_moe_h_nz_mask_ : nullptr;
+                const float w1_tau_eff = (opts_.relu2_tau > 0.0f) ? (opts_.relu2_tau / 4.0f) : 0.0f;
                 CHONK_CUDA_CHECK(launch_moe_w1_mxfp4_v10_m9_16_list(
                     w.d_w1_ptrs, w.d_s1_ptrs,
                     d_moe_num_unique_, d_moe_unique_exp_, d_moe_u_cnt_, d_moe_u_toks_, d_moe_u_slots_,
                     d_lat_in_h_, d_moe_h_mid_h_,
                     N_mid, K_lat, w.d_s1_s2_ptrs, max_cnt_stride, w.w1_alive_mask,
-                    nz_mask_ptr, cfg_.squared_relu_tanh_clamp_scale, opts_.enable_pdl, strm));
+                    nz_mask_ptr, cfg_.squared_relu_tanh_clamp_scale, opts_.enable_pdl, strm, w1_tau_eff));
                 wrote_nz_mask = (nz_mask_ptr != nullptr);
+                nz_mask_tau_filtered = wrote_nz_mask;
             } else {
                 moe_mxfp4_w1_dedup_m16_light_kernel<8, 2, T1><<<384, T1, 0, strm>>>(
                     w.d_w1_ptrs, w.d_s1_ptrs, d_moe_num_unique_, d_moe_unique_exp_, d_moe_u_cnt_, d_moe_u_toks_, d_moe_u_slots_,
@@ -10925,8 +10929,8 @@ void NemoChonkEngine::run_moe(
                     d_moe_num_unique_, d_moe_unique_exp_, d_moe_u_cnt_, d_moe_u_slots_, d_moe_u_rws_,
                     d_moe_h_mid_h_, d_moe_w2_det_partials_, d_lat_out_f32_,
                     T, max_cnt_stride, K_lat, N_mid, TOP_K, opts_.relu2_tau, 4.0f, true,
-                    adaptive_moe ? nullptr : d_topk_ids_, opts_.enable_pdl, strm,
-                    wrote_nz_mask ? d_moe_h_nz_mask_ : nullptr));
+                    d_topk_ids_, opts_.enable_pdl, strm,
+                    wrote_nz_mask ? d_moe_h_nz_mask_ : nullptr, nz_mask_tau_filtered));
             } else if (opts_.w2_mlp768 && T >= 32) {
                 launch_moe_w2_sparse_mlp_768_v2<__half>(
                     w.exp_w2_slab, w.s2_col_s2,
@@ -10939,13 +10943,14 @@ void NemoChonkEngine::run_moe(
                         w.exp_w2_slab, w.s2_col_s2,
                         d_moe_num_unique_, d_moe_unique_exp_, d_moe_u_cnt_, d_moe_u_toks_, d_moe_u_slots_, d_moe_u_rws_,
                         d_moe_h_mid_h_, d_lat_out_f32_, T, max_cnt_stride, K_lat, N_mid, opts_.relu2_tau, 4.0f, true, strm,
-                        wrote_nz_mask ? d_moe_h_nz_mask_ : nullptr, opts_.enable_pdl));
+                        wrote_nz_mask ? d_moe_h_nz_mask_ : nullptr, opts_.enable_pdl, nz_mask_tau_filtered));
                 } else {
                     CHONK_CUDA_CHECK(launch_moe_w2_sparse_v10_m4_12_list<__half>(
                         w.exp_w2_slab, w.s2_col_s2,
                         d_moe_num_unique_, d_moe_unique_exp_, d_moe_u_cnt_, d_moe_u_toks_, d_moe_u_slots_, d_moe_u_rws_,
                         d_moe_h_mid_h_, d_lat_out_f32_, T, max_cnt_stride, K_lat, N_mid, opts_.relu2_tau, 4.0f, true, strm,
-                        /*force_sk=*/0, wrote_nz_mask ? d_moe_h_nz_mask_ : nullptr, opts_.enable_pdl, /*use_hfma2=*/false));
+                        /*force_sk=*/0, wrote_nz_mask ? d_moe_h_nz_mask_ : nullptr, opts_.enable_pdl, /*use_hfma2=*/false,
+                        nz_mask_tau_filtered));
                 }
             } else {
                 launch_moe_w2_sparse_persistent_m5_32<__half>(
@@ -11082,8 +11087,8 @@ void NemoChonkEngine::run_moe(
             T, K_lat, w.expert_lora_rank);
     }
 
-    // 4. Wave 5A/V10.4: High-Occupancy Fused Latent RMSNorm + FP8 Up-Proj (`<6, 3>` -> 192 CTAs, 24 warps/SM, M<=16!)
-    if (!fused_norm_done && T >= 1 && T <= 16 && w.up_proj.dtype == WeightDType::FP8) {
+    // 4. Wave 5A/V10.4/V12: High-Occupancy Fused Latent RMSNorm + FP8 Up-Proj (`<6, 3>` -> 192 CTAs, 24 warps/SM, M<=32!)
+    if (!fused_norm_done && T >= 1 && T <= 32 && w.up_proj.dtype == WeightDType::FP8) {
         fused_up_done = launch_fused_lat_rmsnorm_up_fp8_v10<6, 3>(
             w.up_proj.w_fp8, w.up_proj.s_ue8m0, d_lat_out_f32_, w.latent_norm, out_routed,
             T, cfg_.dim, K_lat, cfg_.norm_eps, opts_.enable_pdl, strm, w.is_mtp_layer);
@@ -22796,11 +22801,13 @@ void NemoChonkEngine::prewarm_batch_graphs(int max_b) {
                 bin[b].mtp_pos  = 1;
                 bin[b].allow_shortlist = true;
             }
-            step_mtp_batch(B, dummy_slots, bin, bout);
+            const int def_k = batch_mtp_k_draft(B, 1);
+            step_mtp_batch(B, dummy_slots, bin, bout, def_k);
             ++warmed_mtp;
-            if (opts_.block_mtp_adaptive && B > 1 && B <= 4) {
-                const int def_k = batch_mtp_k_draft(B, 1);
-                const int max_ak = std::min(batch_mtp_max_k(B), def_k + 1);
+            if (opts_.block_mtp_adaptive && B > 1 && B <= 8) {
+                const chonk::MtpAdaptiveConfig adapt_cfg{};
+                const int raise_step = (B <= adapt_cfg.max_raise_batch) ? std::max(0, adapt_cfg.max_raise_step) : 0;
+                const int max_ak = std::min(batch_mtp_max_k(B), def_k + raise_step);
                 for (int ak = 1; ak <= max_ak; ++ak) {
                     if (ak == def_k) continue;
                     step_mtp_batch(B, dummy_slots, bin, bout, ak);
