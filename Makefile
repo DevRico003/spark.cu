@@ -57,13 +57,13 @@ KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DI
                $(SRC_DIR)/v10_qtip_eora_format.hpp $(SRC_DIR)/kernels_qtip_eora_w1_v10.cuh \
                $(SRC_DIR)/v11_fitq_eora_format.hpp $(SRC_DIR)/kernels_fitq_eora_v11.cuh
 
-.PHONY: all host cuda bench engine spark-cu test_host test_loader test_tekken test_http_server \
-        test_spec_tree test_suffix_automaton test_scratch_policy test_scratch_vram_budget test_sparse_w2 test_nvfp4_wht16 test_gdp_v8 test_prefill_v8 \
+.PHONY: all host cuda bench engine spark-cu test_host test_loader test_tekken test_http_server test_scheduler \
+        test_spec_tree test_suffix_automaton test_scratch_policy test_scratch_vram_budget test_think_guard test_sparse_w2 test_nvfp4_wht16 test_gdp_v8 test_prefill_v8 \
         test_topk_equiv test_v107_wr_race test_router_bias_fix test_affq4_lm_head test_v11_prefill_wave2c test_v11_prefill_12k test_v11_prefill_125k test_v11_tree_dflash_dosa test_v11_entropy_k16 test_v11_decode_b16 test_v11_fitq_hmma_m16 test_draft_context test_batched_suffix test_mtp_adaptive bench_indexer test_gemv_bf16_m32 test_c32_lm_moe clean
 
 all: engine
 
-host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_suffix_automaton $(BUILD_DIR)/test_scratch_policy $(BUILD_DIR)/test_scratch_vram_budget
+host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_scheduler $(BUILD_DIR)/test_suffix_automaton $(BUILD_DIR)/test_scratch_policy $(BUILD_DIR)/test_scratch_vram_budget $(BUILD_DIR)/test_think_guard
 
 cuda: bench engine
 
@@ -102,6 +102,8 @@ test_mtp_adaptive: $(BUILD_DIR)/test_mtp_adaptive
 test_gemv_bf16_m32: $(BUILD_DIR)/test_gemv_bf16_m32
 test_c32_lm_moe: $(BUILD_DIR)/test_c32_lm_moe
 test_scratch_policy: $(BUILD_DIR)/test_scratch_policy
+test_think_guard: $(BUILD_DIR)/test_think_guard
+	./$(BUILD_DIR)/test_think_guard
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -118,7 +120,7 @@ $(BUILD_DIR)/test_http_server: $(TEST_DIR)/test_http_server.cpp $(SRC_DIR)/http_
 $(BUILD_DIR)/test_prefix_plan: $(TEST_DIR)/test_prefix_plan.cpp $(SRC_DIR)/prefix_plan.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_prefix_plan.cpp $(LDFLAGS) -o $@
 
-$(BUILD_DIR)/test_scheduler: $(TEST_DIR)/test_scheduler.cpp $(SRC_DIR)/scheduler.cpp $(SRC_DIR)/scheduler.hpp $(SRC_DIR)/http_server.cpp $(SRC_DIR)/http_server.hpp $(SRC_DIR)/tekken.cpp $(SRC_DIR)/tekken.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/test_scheduler: $(TEST_DIR)/test_scheduler.cpp $(SRC_DIR)/scheduler.cpp $(SRC_DIR)/scheduler.hpp $(SRC_DIR)/think_guard.hpp $(SRC_DIR)/http_server.cpp $(SRC_DIR)/http_server.hpp $(SRC_DIR)/tekken.cpp $(SRC_DIR)/tekken.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_scheduler.cpp $(SRC_DIR)/scheduler.cpp $(SRC_DIR)/http_server.cpp $(SRC_DIR)/tekken.cpp $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/test_kv_headroom: $(TEST_DIR)/test_kv_headroom.cpp $(SRC_DIR)/kv_budget.hpp | $(BUILD_DIR)
@@ -141,7 +143,10 @@ $(BUILD_DIR)/test_scratch_vram_budget: $(TEST_DIR)/test_scratch_vram_budget.cpp 
 
 test_scratch_vram_budget: $(BUILD_DIR)/test_scratch_vram_budget
 
-test_host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_draft_context $(BUILD_DIR)/test_batched_suffix $(BUILD_DIR)/test_mtp_adaptive $(BUILD_DIR)/test_scratch_policy $(BUILD_DIR)/test_scratch_vram_budget
+$(BUILD_DIR)/test_think_guard: $(TEST_DIR)/test_think_guard.cpp $(SRC_DIR)/think_guard.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_think_guard.cpp $(LDFLAGS) -o $@
+
+test_host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_draft_context $(BUILD_DIR)/test_batched_suffix $(BUILD_DIR)/test_mtp_adaptive $(BUILD_DIR)/test_scratch_policy $(BUILD_DIR)/test_scratch_vram_budget $(BUILD_DIR)/test_think_guard
 	./$(BUILD_DIR)/test_loader
 	./$(BUILD_DIR)/test_tekken
 	./$(BUILD_DIR)/test_http_server
@@ -150,6 +155,7 @@ test_host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_h
 	./$(BUILD_DIR)/test_mtp_adaptive
 	./$(BUILD_DIR)/test_scratch_policy
 	./$(BUILD_DIR)/test_scratch_vram_budget
+	./$(BUILD_DIR)/test_think_guard
 
 $(BUILD_DIR)/bench_mxfp4_fp8: $(TEST_DIR)/bench_mxfp4_fp8.cu $(KERNEL_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@
