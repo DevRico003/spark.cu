@@ -145,6 +145,56 @@ curl 'http://127.0.0.1:8080/metrics?format=json'
 
 The namespace is set with `--metrics-namespace <name>` (or `SPARK_METRICS_NAMESPACE` in `.env` / `launch.sh`, default `spark_cu`); it prefixes only spark-specific metrics (`<name>_requests_total`, `<name>_scheduler_active_slots`, …), never `vllm:*`. Names are sanitized: characters other than `[A-Za-z0-9_:]` become `_`, trailing `_` are stripped, and an empty or leading-digit name falls back to `spark_cu` (the default). When the namespace is `vllm`, the five `vllm:*` aliases that report the same values as `vllm_*` spark metrics (`num_requests_running`, `num_requests_waiting`, `prompt_tokens_total`, `generation_tokens_total`, `spec_decode_draft_acceptance_rate`) and the legacy bare `kv_pool_used_tokens` / `chonk_uptime_seconds` aliases are hidden, so each value has one name; `vllm:*` histograms, `request_success`, and `kv_cache_usage_perc` are always emitted.
 
+### Metric mapping
+
+The values below come from the `MetricsSnapshot` returned by `metrics_snapshot()` in `src/http_server.cpp`. `<ns>` is the configured metrics namespace (`spark_cu` by default). Names in the same row report the same value, subject to the namespace rules above. Histograms are listed by their base name; each exports `_bucket`, `_sum`, and `_count` series.
+
+| Metric | Source |
+|---|---|
+| `<ns>_active_requests` | `m.active_requests` |
+| `<ns>_waiting_requests`, `vllm:num_requests_waiting` | `m.waiting_requests` |
+| `<ns>_requests_total` | `m.total_requests` |
+| `<ns>_prompt_tokens_total`, `vllm:prompt_tokens_total` | `m.total_prompt_tokens` |
+| `vllm:prompt_tokens_cached_total`, `<ns>_cached_prefix_tokens_total` | `m.total_cached_prefix_tokens` |
+| `vllm:request_prefill_time_seconds_count` | `m.timed_prefills` |
+| `vllm:request_prefill_time_seconds_sum` | `m.total_prefill_ms / 1000.0` |
+| `vllm:request_prefill_kv_computed_tokens_sum` | `m.computed_prefill_tokens` |
+| `<ns>_completion_tokens_total`, `vllm:generation_tokens_total` | `m.total_completion_tokens` |
+| `<ns>_decode_tokens_per_second` | `m.last_decode_tok_s` |
+| `<ns>_avg_decode_tokens_per_second` | `m.avg_decode_tok_s` |
+| `<ns>_prefill_tokens_per_second` | `m.last_prefill_tok_s` |
+| `<ns>_avg_prefill_tokens_per_second` | `m.avg_prefill_tok_s` |
+| `<ns>_mtp_acceptance_rate`, `vllm:spec_decode_draft_acceptance_rate` | `m.mtp_acceptance_rate` |
+| `<ns>_mtp_accepted_total` | `m.total_mtp_accepted` |
+| `<ns>_mtp_proposed_total` | `m.total_mtp_proposed` |
+| `<ns>_kv_pool_used_tokens`, `kv_pool_used_tokens` | `m.kv_pool_used_tokens` |
+| `<ns>_kv_pool_total_tokens` | `m.kv_pool_total_tokens` |
+| `<ns>_prefix_cache_entries` | `m.prefix_cache_entries` |
+| `<ns>_uptime_seconds`, `chonk_uptime_seconds` | `m.uptime_seconds` |
+| `<ns>_prompt_seconds_total` | `m.total_prefill_seconds` |
+| `<ns>_generation_seconds_total` | `m.total_decode_seconds` |
+| `<ns>_request_success_total`, `vllm:request_success` | `m.request_success_total` |
+| `<ns>_scheduler_active_slots` | `m.scheduler.active_slots` |
+| `<ns>_scheduler_prefilling_slots` | `m.scheduler.prefilling_slots` |
+| `vllm:num_requests_running` | `m.scheduler.active_slots + m.scheduler.prefilling_slots` with a scheduler, otherwise `m.active_requests` |
+| `<ns>_scheduler_total_completed` | `m.scheduler.total_completed` |
+| `<ns>_scheduler_total_failed` | `m.scheduler.total_failed` |
+| `<ns>_scheduler_total_cancelled` | `m.scheduler.total_cancelled` |
+| `<ns>_scheduler_total_admitted` | `m.scheduler.total_admitted` |
+| `<ns>_scheduler_total_batch_steps` | `m.scheduler.total_batch_steps` |
+| `<ns>_scheduler_max_concurrent_batch` | `m.scheduler.max_concurrent_batch_observed` |
+| `vllm:kv_cache_usage_perc` | `m.kv_pool_used_tokens / m.kv_pool_total_tokens`; 0 if the denominator is 0 |
+| `<ns>_prefix_cache_hit_rate` | `m.total_cached_prefix_tokens / m.total_prompt_tokens`; 0 if the denominator is 0 |
+| `<ns>_requests_by_finish_reason` | `m.finish_reason_counts` |
+| `vllm:time_to_first_token_seconds` | `m.ttft_seconds` |
+| `vllm:e2e_request_latency_seconds` | `m.e2e_seconds` |
+| `vllm:request_queue_time_seconds` | `m.queue_seconds` |
+| `<ns>_request_prefill_time_seconds` | `m.prefill_seconds` |
+| `vllm:request_decode_time_seconds` | `m.decode_seconds` |
+| `vllm:request_prompt_tokens` | `m.request_prompt_tokens` |
+| `vllm:request_generation_tokens` | `m.request_generation_tokens` |
+
+
 Per-request stderr logging is opt-in only (off by default, to keep the request hot path clean): set `SPARK_REQUEST_LOG=1` to print one `[spark.cu] req …` line per request.
 
 ## Core Engineering Breakthroughs (`v10.0` -> `v11.0`)
