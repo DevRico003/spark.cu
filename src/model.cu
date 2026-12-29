@@ -1,6 +1,7 @@
 #include "model.hpp"
 #include "env_utils.hpp"
 #include "prefix_plan.hpp"
+#include "mtp_adaptive.hpp"
 #include "kernels_mxfp4.cuh"
 #include "kernels_int4.cuh"
 #include "kernels_fp8.cuh"
