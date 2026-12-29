@@ -277,17 +277,26 @@ struct KvDiskPrefixMatch {
     bool        has_taps       = false;
 };
 
+struct KvDiskIoOptions {
+    bool     use_direct_io           = false;        // O_DIRECT on Linux (F_NOCACHE on macOS), graceful fallback on tmpfs
+    uint32_t read_threads            = 4u;           // Parallel pread worker threads for large payloads
+    uint64_t parallel_read_min_bytes = 4ULL << 20;   // 4 MiB threshold to fan out pread across threads
+    size_t   io_chunk_bytes          = 4u << 20;     // 4 MiB 4096-aligned bounce buffer per thread
+};
+
 struct KvDiskStoreStats {
-    bool     enabled       = false;
-    uint32_t total_entries = 0u;
-    uint32_t model_entries = 0u;
-    uint64_t used_bytes    = 0ull;
-    uint64_t max_bytes     = 0ull;
-    uint64_t hits          = 0ull;
-    uint64_t misses        = 0ull;
-    uint64_t saves         = 0ull;
-    uint64_t evictions     = 0ull;
-    uint64_t corrupt_purged = 0ull;
+    bool     enabled          = false;
+    uint32_t total_entries    = 0u;
+    uint32_t model_entries    = 0u;
+    uint64_t used_bytes       = 0ull;
+    uint64_t max_bytes        = 0ull;
+    uint64_t hits             = 0ull;
+    uint64_t misses           = 0ull;
+    uint64_t saves            = 0ull;
+    uint64_t evictions        = 0ull;
+    uint64_t corrupt_purged   = 0ull;
+    uint64_t direct_io_reads  = 0ull;
+    uint64_t direct_io_writes = 0ull;
 };
 
 class KvDiskStore {
@@ -300,7 +309,8 @@ public:
 
     // Open (or create) the `.skv` store directory, scan existing valid entries into
     // the in-memory index, enforce LRU disk quota `max_bytes`, and start the async worker.
-    bool open(const std::string& dir, uint64_t max_bytes, const std::string& model_id) {
+    bool open(const std::string& dir, uint64_t max_bytes, const std::string& model_id,
+              const KvDiskIoOptions& io_opts = KvDiskIoOptions{}) {
         close();
         if (dir.empty() || max_bytes == 0ull || model_id.empty()) return false;
         if (!mkdir_p(dir)) return false;
@@ -311,14 +321,17 @@ public:
             max_bytes_     = max_bytes;
             model_id_      = model_id;
             model_id_hash_ = compute_model_id_hash(model_id);
+            io_opts_       = normalize_io_options(io_opts);
             entries_.clear();
-            used_bytes_     = 0ull;
-            lru_clock_      = 1ull;
-            hits_           = 0ull;
-            misses_         = 0ull;
-            saves_          = 0ull;
-            evictions_      = 0ull;
-            corrupt_purged_ = 0ull;
+            used_bytes_       = 0ull;
+            lru_clock_        = 1ull;
+            hits_             = 0ull;
+            misses_           = 0ull;
+            saves_            = 0ull;
+            evictions_        = 0ull;
+            corrupt_purged_   = 0ull;
+            direct_io_reads_  = 0ull;
+            direct_io_writes_ = 0ull;
             scan_dir_locked();
             evict_lru_locked(0ull);
         }
@@ -358,6 +371,16 @@ public:
     const std::string& dir() const noexcept { return dir_; }
     const std::string& model_id() const noexcept { return model_id_; }
     uint64_t max_bytes() const noexcept { return max_bytes_; }
+
+    void set_io_options(const KvDiskIoOptions& io_opts) {
+        std::lock_guard<std::mutex> lk(index_mu_);
+        io_opts_ = normalize_io_options(io_opts);
+    }
+
+    KvDiskIoOptions io_options() const {
+        std::lock_guard<std::mutex> lk(index_mu_);
+        return io_opts_;
+    }
 
     // Synchronous atomic write to `<dir>/<32-hex>.skv` + LRU quota enforcement.
     bool save(const Skv8Snapshot& snap, std::string* out_hex_key = nullptr) {
@@ -445,6 +468,7 @@ public:
         if (!enabled() || hex_key.size() != 32u) return false;
 
         std::string path;
+        KvDiskIoOptions io_opts{};
         {
             std::lock_guard<std::mutex> lk(index_mu_);
             auto it = entries_.find(hex_key);
@@ -452,10 +476,12 @@ public:
                 ++misses_;
                 return false;
             }
-            path = it->second.path;
+            path    = it->second.path;
+            io_opts = io_opts_;
         }
 
-        int fd = ::open(path.c_str(), O_RDONLY);
+        bool used_direct = false;
+        int fd = open_read_fd(path, io_opts.use_direct_io, used_direct);
         if (fd < 0) {
             remove_entry(hex_key, false, false);
             std::lock_guard<std::mutex> lk(index_mu_);
@@ -472,7 +498,10 @@ public:
         const uint64_t actual_size = static_cast<uint64_t>(st.st_size);
 
         Skv8Header hdr{};
-        if (!read_exact(fd, &hdr, sizeof(hdr)) || !validate_header_basic(hdr)) {
+        const bool hdr_ok = used_direct
+            ? pread_range_aligned(fd, actual_size, 0ull, &hdr, sizeof(hdr), io_opts.io_chunk_bytes)
+            : read_exact(fd, &hdr, sizeof(hdr));
+        if (!hdr_ok || !validate_header_basic(hdr)) {
             ::close(fd);
             remove_entry(hex_key, true, true);
             return false;
@@ -492,8 +521,20 @@ public:
         // Read metadata: model_id + token_ids
         std::string mid(hdr.model_id_len, '\0');
         std::vector<int32_t> toks(hdr.token_count);
-        if ((hdr.model_id_len > 0u && !read_exact(fd, &mid[0], hdr.model_id_len)) ||
-            (hdr.token_count > 0u && !read_exact(fd, toks.data(), static_cast<size_t>(hdr.token_count) * sizeof(int32_t)))) {
+        const uint64_t mid_off  = sizeof(Skv8Header);
+        const uint64_t toks_off = mid_off + hdr.model_id_len;
+        const size_t   toks_bytes = static_cast<size_t>(hdr.token_count) * sizeof(int32_t);
+        bool meta_ok = false;
+        if (used_direct) {
+            meta_ok =
+                (hdr.model_id_len == 0u || pread_range_aligned(fd, actual_size, mid_off, &mid[0], hdr.model_id_len, io_opts.io_chunk_bytes)) &&
+                (toks_bytes == 0u       || pread_range_aligned(fd, actual_size, toks_off, toks.data(), toks_bytes, io_opts.io_chunk_bytes));
+        } else {
+            meta_ok =
+                (hdr.model_id_len == 0u || read_exact(fd, &mid[0], hdr.model_id_len)) &&
+                (toks_bytes == 0u       || read_exact(fd, toks.data(), toks_bytes));
+        }
+        if (!meta_ok) {
             ::close(fd);
             remove_entry(hex_key, true, true);
             return false;
@@ -518,7 +559,7 @@ public:
             return false;
         }
 
-        // Read payload sections
+        // Read payload sections (aligned O_DIRECT + multi-threaded pread for large payloads!)
         Skv8Snapshot snap;
         snap.model_id     = std::move(mid);
         snap.token_ids    = std::move(toks);
@@ -536,12 +577,38 @@ public:
             return false;
         }
 
-        const bool payload_read_ok =
-            (snap.gdp_states.empty()  || read_exact(fd, snap.gdp_states.data(),  snap.gdp_states.size())) &&
-            (snap.conv_states.empty() || read_exact(fd, snap.conv_states.data(), snap.conv_states.size())) &&
-            (snap.kv_pages.empty()    || read_exact(fd, snap.kv_pages.data(),    snap.kv_pages.size())) &&
-            (snap.last_hidden.empty() || read_exact(fd, snap.last_hidden.data(), snap.last_hidden.size())) &&
-            (snap.last_taps.empty()   || read_exact(fd, snap.last_taps.data(),   snap.last_taps.size()));
+        const uint64_t payload_off = toks_off + toks_bytes;
+        const uint64_t total_payload = snap.payload_bytes();
+        bool payload_read_ok = true;
+        if (total_payload > 0ull) {
+            const bool use_parallel_or_direct =
+                used_direct ||
+                (io_opts.read_threads > 1u && total_payload >= io_opts.parallel_read_min_bytes);
+            if (use_parallel_or_direct) {
+                std::vector<IoReadSection> secs;
+                secs.reserve(5u);
+                uint64_t cur_off = payload_off;
+                auto push_sec = [&](std::vector<uint8_t>& v) {
+                    if (!v.empty()) {
+                        secs.push_back(IoReadSection{cur_off, v.data(), v.size()});
+                        cur_off += v.size();
+                    }
+                };
+                push_sec(snap.gdp_states);
+                push_sec(snap.conv_states);
+                push_sec(snap.kv_pages);
+                push_sec(snap.last_hidden);
+                push_sec(snap.last_taps);
+                payload_read_ok = pread_sections_parallel(fd, actual_size, secs, io_opts);
+            } else {
+                payload_read_ok =
+                    (snap.gdp_states.empty()  || read_exact(fd, snap.gdp_states.data(),  snap.gdp_states.size())) &&
+                    (snap.conv_states.empty() || read_exact(fd, snap.conv_states.data(), snap.conv_states.size())) &&
+                    (snap.kv_pages.empty()    || read_exact(fd, snap.kv_pages.data(),    snap.kv_pages.size())) &&
+                    (snap.last_hidden.empty() || read_exact(fd, snap.last_hidden.data(), snap.last_hidden.size())) &&
+                    (snap.last_taps.empty()   || read_exact(fd, snap.last_taps.data(),   snap.last_taps.size()));
+            }
+        }
         ::close(fd);
 
         if (!payload_read_ok) {
@@ -566,6 +633,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(index_mu_);
             ++hits_;
+            if (used_direct) ++direct_io_reads_;
             auto it = entries_.find(hex_key);
             if (it != entries_.end()) {
                 it->second.last_access_ts = now_ts;
@@ -595,17 +663,302 @@ public:
         for (const auto& kv : entries_) {
             if (kv.second.model_matches) ++s.model_entries;
         }
-        s.used_bytes     = used_bytes_;
-        s.max_bytes      = max_bytes_;
-        s.hits           = hits_;
-        s.misses         = misses_;
-        s.saves          = saves_;
-        s.evictions      = evictions_;
-        s.corrupt_purged = corrupt_purged_;
+        s.used_bytes       = used_bytes_;
+        s.max_bytes        = max_bytes_;
+        s.hits             = hits_;
+        s.misses           = misses_;
+        s.saves            = saves_;
+        s.evictions        = evictions_;
+        s.corrupt_purged   = corrupt_purged_;
+        s.direct_io_reads  = direct_io_reads_;
+        s.direct_io_writes = direct_io_writes_;
         return s;
     }
 
 private:
+    static constexpr size_t kDirectIoAlign = 4096u;
+
+    struct AlignedIoBuffer {
+        uint8_t* ptr  = nullptr;
+        size_t   size = 0u;
+
+        explicit AlignedIoBuffer(size_t bytes) {
+            const size_t aligned = ((bytes + kDirectIoAlign - 1u) / kDirectIoAlign) * kDirectIoAlign;
+            void* p = nullptr;
+            if (aligned > 0u && ::posix_memalign(&p, kDirectIoAlign, aligned) == 0 && p != nullptr) {
+                ptr  = static_cast<uint8_t*>(p);
+                size = aligned;
+            }
+        }
+        ~AlignedIoBuffer() {
+            if (ptr) std::free(ptr);
+        }
+        AlignedIoBuffer(const AlignedIoBuffer&) = delete;
+        AlignedIoBuffer& operator=(const AlignedIoBuffer&) = delete;
+        bool valid() const noexcept { return ptr != nullptr && size > 0u; }
+    };
+
+    struct IoReadSection {
+        uint64_t file_off = 0ull;
+        uint8_t* dst      = nullptr;
+        size_t   len      = 0u;
+    };
+
+    struct IoWriteSection {
+        const void* src = nullptr;
+        size_t      len = 0u;
+    };
+
+    static KvDiskIoOptions normalize_io_options(KvDiskIoOptions o) noexcept {
+        if (o.read_threads == 0u) o.read_threads = 1u;
+        if (o.read_threads > 16u) o.read_threads = 16u;
+        if (o.io_chunk_bytes < kDirectIoAlign) o.io_chunk_bytes = kDirectIoAlign;
+        o.io_chunk_bytes = ((o.io_chunk_bytes + kDirectIoAlign - 1u) / kDirectIoAlign) * kDirectIoAlign;
+        return o;
+    }
+
+    static int open_read_fd(const std::string& path, bool want_direct, bool& out_direct) {
+        out_direct = false;
+        if (want_direct) {
+#ifdef O_DIRECT
+            int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+            if (fd >= 0) {
+                out_direct = true;
+                return fd;
+            }
+            if (errno != EINVAL && errno != EOPNOTSUPP && errno != EPERM) {
+                return -1;
+            }
+#elif defined(F_NOCACHE)
+            int fd = ::open(path.c_str(), O_RDONLY);
+            if (fd >= 0) {
+                if (::fcntl(fd, F_NOCACHE, 1) == 0) {
+                    out_direct = true;
+                }
+                return fd;
+            }
+            return -1;
+#endif
+        }
+        return ::open(path.c_str(), O_RDONLY);
+    }
+
+    static int open_write_fd(const std::string& path, bool want_direct, bool& out_direct) {
+        out_direct = false;
+        if (want_direct) {
+#ifdef O_DIRECT
+            int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT, 0600);
+            if (fd >= 0) {
+                out_direct = true;
+                return fd;
+            }
+            if (errno != EINVAL && errno != EOPNOTSUPP && errno != EPERM) {
+                return -1;
+            }
+#elif defined(F_NOCACHE)
+            int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (fd >= 0) {
+                if (::fcntl(fd, F_NOCACHE, 1) == 0) {
+                    out_direct = true;
+                }
+                return fd;
+            }
+            return -1;
+#endif
+        }
+        return ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    }
+
+    // Read an arbitrary byte range `[file_off, file_off + len)` via 4096-aligned `pread`
+    // into a `posix_memalign(4096)` bounce buffer (100% O_DIRECT compliant!).
+    static bool pread_range_aligned(int fd, uint64_t file_size, uint64_t file_off,
+                                    void* dst, size_t len, size_t chunk_bytes) {
+        if (len == 0u) return true;
+        if (!dst || file_off > file_size || len > file_size - file_off) return false;
+
+        const uint64_t req_end     = file_off + len;
+        const uint64_t aligned_beg = file_off & ~(static_cast<uint64_t>(kDirectIoAlign) - 1ull);
+        const uint64_t aligned_end = ((req_end + kDirectIoAlign - 1ull) / kDirectIoAlign) * kDirectIoAlign;
+        const size_t   buf_bytes   = std::min<size_t>(
+            chunk_bytes,
+            static_cast<size_t>(std::min<uint64_t>(aligned_end - aligned_beg,
+                                                   static_cast<uint64_t>(chunk_bytes))));
+        AlignedIoBuffer buf(buf_bytes);
+        if (!buf.valid()) return false;
+
+        uint8_t* out_p = static_cast<uint8_t*>(dst);
+        uint64_t cur = aligned_beg;
+        while (cur < req_end) {
+            const uint64_t want_end = std::min<uint64_t>(cur + buf.size, aligned_end);
+            const size_t   req_sz   = static_cast<size_t>(want_end - cur);
+            const uint64_t max_avail = (file_size > cur) ? (file_size - cur) : 0ull;
+            const size_t   need_min  = static_cast<size_t>(std::min<uint64_t>(req_sz, max_avail));
+
+            size_t got = 0u;
+            while (got < need_min) {
+                const ssize_t r = ::pread(fd, buf.ptr + got, req_sz - got, static_cast<off_t>(cur + got));
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if (r == 0) return false;
+                got += static_cast<size_t>(r);
+            }
+
+            const uint64_t copy_beg = std::max<uint64_t>(cur, file_off);
+            const uint64_t copy_end = std::min<uint64_t>(cur + got, req_end);
+            if (copy_end > copy_beg) {
+                std::memcpy(out_p + (copy_beg - file_off),
+                            buf.ptr + (copy_beg - cur),
+                            static_cast<size_t>(copy_end - copy_beg));
+            }
+            cur += req_sz;
+        }
+        return true;
+    }
+
+    // Read a `[stripe_beg, stripe_end)` file byte stripe via aligned `pread` and
+    // scatter into all overlapping `sections`. Thread-safe for disjoint stripes.
+    static bool pread_stripe_into_sections(int fd, uint64_t file_size,
+                                           uint64_t stripe_beg, uint64_t stripe_end,
+                                           const std::vector<IoReadSection>& sections,
+                                           size_t chunk_bytes) {
+        if (stripe_beg >= stripe_end) return true;
+        const uint64_t aligned_beg = stripe_beg & ~(static_cast<uint64_t>(kDirectIoAlign) - 1ull);
+        const uint64_t aligned_end = ((stripe_end + kDirectIoAlign - 1ull) / kDirectIoAlign) * kDirectIoAlign;
+        const size_t   buf_bytes   = static_cast<size_t>(
+            std::min<uint64_t>(aligned_end - aligned_beg, static_cast<uint64_t>(chunk_bytes)));
+        AlignedIoBuffer buf(buf_bytes);
+        if (!buf.valid()) return false;
+
+        uint64_t cur = aligned_beg;
+        while (cur < stripe_end) {
+            const uint64_t want_end  = std::min<uint64_t>(cur + buf.size, aligned_end);
+            const size_t   req_sz    = static_cast<size_t>(want_end - cur);
+            const uint64_t max_avail = (file_size > cur) ? (file_size - cur) : 0ull;
+            const size_t   need_min  = static_cast<size_t>(std::min<uint64_t>(req_sz, max_avail));
+
+            size_t got = 0u;
+            while (got < need_min) {
+                const ssize_t r = ::pread(fd, buf.ptr + got, req_sz - got, static_cast<off_t>(cur + got));
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if (r == 0) return false;
+                got += static_cast<size_t>(r);
+            }
+
+            const uint64_t win_beg = std::max<uint64_t>(cur, stripe_beg);
+            const uint64_t win_end = std::min<uint64_t>(cur + got, stripe_end);
+            for (const auto& sec : sections) {
+                const uint64_t sb = sec.file_off;
+                const uint64_t se = sec.file_off + sec.len;
+                const uint64_t ob = std::max<uint64_t>(win_beg, sb);
+                const uint64_t oe = std::min<uint64_t>(win_end, se);
+                if (oe > ob) {
+                    std::memcpy(sec.dst + (ob - sb),
+                                buf.ptr + (ob - cur),
+                                static_cast<size_t>(oe - ob));
+                }
+            }
+            cur += req_sz;
+        }
+        return true;
+    }
+
+    static bool pread_sections_parallel(int fd, uint64_t file_size,
+                                        const std::vector<IoReadSection>& sections,
+                                        const KvDiskIoOptions& io_opts) {
+        if (sections.empty()) return true;
+        uint64_t range_beg = sections.front().file_off;
+        uint64_t range_end = sections.back().file_off + sections.back().len;
+        if (range_end <= range_beg || range_end > file_size) return false;
+
+        const uint64_t total_len = range_end - range_beg;
+        uint32_t n_threads = 1u;
+        if (io_opts.read_threads > 1u && total_len >= io_opts.parallel_read_min_bytes) {
+            const uint64_t max_by_pages = std::max<uint64_t>(1ull, total_len / (64ull * kDirectIoAlign));
+            n_threads = static_cast<uint32_t>(std::min<uint64_t>(io_opts.read_threads, max_by_pages));
+        }
+
+        if (n_threads <= 1u) {
+            return pread_stripe_into_sections(fd, file_size, range_beg, range_end, sections, io_opts.io_chunk_bytes);
+        }
+
+        // Partition [range_beg, range_end) into 4096-aligned interior cut points.
+        const uint64_t per = ((total_len / n_threads + kDirectIoAlign - 1ull) / kDirectIoAlign) * kDirectIoAlign;
+        std::vector<std::pair<uint64_t, uint64_t>> stripes;
+        stripes.reserve(n_threads);
+        uint64_t pos = range_beg;
+        for (uint32_t t = 0u; t < n_threads && pos < range_end; ++t) {
+            uint64_t next = (t + 1u == n_threads) ? range_end : std::min<uint64_t>(range_end, pos + per);
+            if (next < range_end) {
+                next = (next / kDirectIoAlign) * kDirectIoAlign;
+                if (next <= pos) next = std::min<uint64_t>(range_end, pos + kDirectIoAlign);
+            }
+            stripes.emplace_back(pos, next);
+            pos = next;
+        }
+        if (stripes.size() <= 1u) {
+            return pread_stripe_into_sections(fd, file_size, range_beg, range_end, sections, io_opts.io_chunk_bytes);
+        }
+
+        std::atomic<bool> all_ok{true};
+        std::vector<std::thread> workers;
+        workers.reserve(stripes.size() - 1u);
+        for (size_t i = 0u; i + 1u < stripes.size(); ++i) {
+            const uint64_t sb = stripes[i].first;
+            const uint64_t se = stripes[i].second;
+            workers.emplace_back([&, sb, se]() {
+                if (!pread_stripe_into_sections(fd, file_size, sb, se, sections, io_opts.io_chunk_bytes)) {
+                    all_ok.store(false, std::memory_order_relaxed);
+                }
+            });
+        }
+        const auto last = stripes.back();
+        if (!pread_stripe_into_sections(fd, file_size, last.first, last.second, sections, io_opts.io_chunk_bytes)) {
+            all_ok.store(false, std::memory_order_relaxed);
+        }
+        for (auto& th : workers) th.join();
+        return all_ok.load(std::memory_order_acquire);
+    }
+
+    // Stream write sections through a `posix_memalign(4096)` staging buffer so all
+    // writes are 4096-aligned (O_DIRECT safe), then `ftruncate` to exact `exact_size`.
+    static bool write_sections_aligned(int fd, const std::vector<IoWriteSection>& sections,
+                                       uint64_t exact_size, size_t chunk_bytes) {
+        AlignedIoBuffer buf(chunk_bytes);
+        if (!buf.valid()) return false;
+
+        size_t filled = 0u;
+        for (const auto& sec : sections) {
+            const uint8_t* p = static_cast<const uint8_t*>(sec.src);
+            size_t rem = sec.len;
+            while (rem > 0u) {
+                const size_t take = std::min<size_t>(rem, buf.size - filled);
+                std::memcpy(buf.ptr + filled, p, take);
+                filled += take;
+                p      += take;
+                rem    -= take;
+                if (filled == buf.size) {
+                    if (!write_exact(fd, buf.ptr, buf.size)) return false;
+                    filled = 0u;
+                }
+            }
+        }
+        if (filled > 0u) {
+            const size_t padded = ((filled + kDirectIoAlign - 1u) / kDirectIoAlign) * kDirectIoAlign;
+            if (padded > filled) {
+                std::memset(buf.ptr + filled, 0, padded - filled);
+            }
+            if (!write_exact(fd, buf.ptr, padded)) return false;
+            if (padded != filled) {
+                if (::ftruncate(fd, static_cast<off_t>(exact_size)) != 0) return false;
+            }
+        }
+        return true;
+    }
     static bool mkdir_p(const std::string& path) {
         if (path.empty()) return false;
         std::string tmp = path;
@@ -915,17 +1268,39 @@ private:
                       static_cast<unsigned long long>(seq));
         const std::string tmp_path = final_path + tmp_suf;
 
-        int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        KvDiskIoOptions io_opts{};
+        {
+            std::lock_guard<std::mutex> lk(index_mu_);
+            io_opts = io_opts_;
+        }
+
+        bool used_direct = false;
+        int fd = open_write_fd(tmp_path, io_opts.use_direct_io, used_direct);
         if (fd < 0) return false;
 
-        bool ok = write_exact(fd, &hdr, sizeof(hdr)) &&
-                  write_exact(fd, snap.model_id.data(), snap.model_id.size()) &&
-                  write_exact(fd, snap.token_ids.data(), snap.token_ids.size() * sizeof(int32_t)) &&
-                  (snap.gdp_states.empty()  || write_exact(fd, snap.gdp_states.data(),  snap.gdp_states.size())) &&
-                  (snap.conv_states.empty() || write_exact(fd, snap.conv_states.data(), snap.conv_states.size())) &&
-                  (snap.kv_pages.empty()    || write_exact(fd, snap.kv_pages.data(),    snap.kv_pages.size())) &&
-                  (snap.last_hidden.empty() || write_exact(fd, snap.last_hidden.data(), snap.last_hidden.size())) &&
-                  (snap.last_taps.empty()   || write_exact(fd, snap.last_taps.data(),   snap.last_taps.size()));
+        bool ok = false;
+        if (used_direct) {
+            std::vector<IoWriteSection> secs;
+            secs.reserve(8u);
+            secs.push_back(IoWriteSection{&hdr, sizeof(hdr)});
+            if (!snap.model_id.empty())    secs.push_back(IoWriteSection{snap.model_id.data(), snap.model_id.size()});
+            if (!snap.token_ids.empty())   secs.push_back(IoWriteSection{snap.token_ids.data(), snap.token_ids.size() * sizeof(int32_t)});
+            if (!snap.gdp_states.empty())  secs.push_back(IoWriteSection{snap.gdp_states.data(), snap.gdp_states.size()});
+            if (!snap.conv_states.empty()) secs.push_back(IoWriteSection{snap.conv_states.data(), snap.conv_states.size()});
+            if (!snap.kv_pages.empty())    secs.push_back(IoWriteSection{snap.kv_pages.data(), snap.kv_pages.size()});
+            if (!snap.last_hidden.empty()) secs.push_back(IoWriteSection{snap.last_hidden.data(), snap.last_hidden.size()});
+            if (!snap.last_taps.empty())   secs.push_back(IoWriteSection{snap.last_taps.data(), snap.last_taps.size()});
+            ok = write_sections_aligned(fd, secs, file_size, io_opts.io_chunk_bytes);
+        } else {
+            ok = write_exact(fd, &hdr, sizeof(hdr)) &&
+                 write_exact(fd, snap.model_id.data(), snap.model_id.size()) &&
+                 write_exact(fd, snap.token_ids.data(), snap.token_ids.size() * sizeof(int32_t)) &&
+                 (snap.gdp_states.empty()  || write_exact(fd, snap.gdp_states.data(),  snap.gdp_states.size())) &&
+                 (snap.conv_states.empty() || write_exact(fd, snap.conv_states.data(), snap.conv_states.size())) &&
+                 (snap.kv_pages.empty()    || write_exact(fd, snap.kv_pages.data(),    snap.kv_pages.size())) &&
+                 (snap.last_hidden.empty() || write_exact(fd, snap.last_hidden.data(), snap.last_hidden.size())) &&
+                 (snap.last_taps.empty()   || write_exact(fd, snap.last_taps.data(),   snap.last_taps.size()));
+        }
         if (::close(fd) != 0) ok = false;
         if (!ok || ::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
             ::unlink(tmp_path.c_str());
@@ -963,6 +1338,7 @@ private:
             }
             used_bytes_ += file_size;
             ++saves_;
+            if (used_direct) ++direct_io_writes_;
             evict_lru_locked(0ull, hex_key);
         }
 
@@ -1007,14 +1383,17 @@ private:
     std::atomic<uint64_t> tmp_seq_{1ull};
 
     mutable std::mutex                                index_mu_;
+    KvDiskIoOptions                                   io_opts_{};
     std::unordered_map<std::string, KvDiskIndexEntry> entries_;
-    uint64_t                                          used_bytes_     = 0ull;
-    uint64_t                                          lru_clock_      = 1ull;
-    uint64_t                                          hits_           = 0ull;
-    uint64_t                                          misses_         = 0ull;
-    uint64_t                                          saves_          = 0ull;
-    uint64_t                                          evictions_      = 0ull;
-    uint64_t                                          corrupt_purged_ = 0ull;
+    uint64_t                                          used_bytes_       = 0ull;
+    uint64_t                                          lru_clock_        = 1ull;
+    uint64_t                                          hits_             = 0ull;
+    uint64_t                                          misses_           = 0ull;
+    uint64_t                                          saves_            = 0ull;
+    uint64_t                                          evictions_        = 0ull;
+    uint64_t                                          corrupt_purged_   = 0ull;
+    uint64_t                                          direct_io_reads_  = 0ull;
+    uint64_t                                          direct_io_writes_ = 0ull;
 
     mutable std::mutex       queue_mu_;
     std::condition_variable  queue_cv_;

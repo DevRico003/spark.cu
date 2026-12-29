@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <sstream>
@@ -147,6 +148,214 @@ std::string to_json_string(const json::Value& v) {
 }
 
 // ---------------------------------------------------------------------------
+// Zero-KL Prompt-Stability (`--canonical-tools`) & Cache-Debug Hooks
+// ---------------------------------------------------------------------------
+
+// Runtime/env opt-in for canonical tool JSON key & array ordering.
+// Wire `chonk::set_canonical_tools_enabled(cfg.canonical_tools)` from `main.cpp`
+// once `bool canonical_tools = false;` is added to `HttpServerConfig` in `http_server.hpp`,
+// or enable via `SPARK_CANONICAL_TOOLS=1`.
+std::atomic<int> g_canonical_tools_override{-1}; // -1 = consult env, 0 = off, 1 = on
+
+std::mutex g_prefix_probe_mu;
+std::function<int32_t(const std::vector<int32_t>&)> g_prefix_probe_fn;
+
+bool canonical_tools_enabled() {
+    const int ov = g_canonical_tools_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    const char* env = std::getenv("SPARK_CANONICAL_TOOLS");
+    if (!env || !*env) return false;
+    return std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 ||
+           std::strcmp(env, "TRUE") == 0 || std::strcmp(env, "yes") == 0;
+}
+
+int32_t probe_prefix_match_tokens(const std::vector<int32_t>& prompt_ids) {
+    std::function<int32_t(const std::vector<int32_t>&)> fn;
+    {
+        std::lock_guard<std::mutex> lk(g_prefix_probe_mu);
+        fn = g_prefix_probe_fn;
+    }
+    if (!fn || prompt_ids.empty()) return 0;
+    return std::max<int32_t>(0, fn(prompt_ids));
+}
+
+// Recursively serialize JSON with lexicographically sorted object keys, stripping
+// transport-only `cache_control` metadata and sorting string-only JSON Schema
+// `required` arrays for bit-exact, zero-KL prompt prefix stability.
+void canonicalize_json_keys(const json::Value& v, std::string& out, bool sort_string_array = false) {
+    switch (v.type) {
+        case json::Type::Null:
+            out += "null";
+            break;
+        case json::Type::Bool:
+            out += v.b_val ? "true" : "false";
+            break;
+        case json::Type::Int:
+            out += std::to_string(v.i_val);
+            break;
+        case json::Type::Float: {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.17g", v.f_val);
+            out += buf;
+            break;
+        }
+        case json::Type::String:
+            append_json_escaped(out, v.s_val);
+            break;
+        case json::Type::Array: {
+            out.push_back('[');
+            bool all_strings = sort_string_array && !v.a_val.empty();
+            if (all_strings) {
+                for (const auto& elem : v.a_val) {
+                    if (!elem.is_string()) { all_strings = false; break; }
+                }
+            }
+            if (all_strings) {
+                std::vector<std::string_view> strs;
+                strs.reserve(v.a_val.size());
+                for (const auto& elem : v.a_val) strs.push_back(elem.s_val);
+                std::sort(strs.begin(), strs.end());
+                for (size_t i = 0; i < strs.size(); ++i) {
+                    if (i > 0) out += ", ";
+                    append_json_escaped(out, strs[i]);
+                }
+            } else {
+                for (size_t i = 0; i < v.a_val.size(); ++i) {
+                    if (i > 0) out += ", ";
+                    canonicalize_json_keys(v.a_val[i], out, false);
+                }
+            }
+            out.push_back(']');
+            break;
+        }
+        case json::Type::Object: {
+            out.push_back('{');
+            std::vector<std::string> keys;
+            keys.reserve(v.o_val.size());
+            for (const auto& kv : v.o_val) {
+                if (kv.first == "cache_control") continue; // Strip transport-only cache metadata
+                keys.push_back(kv.first);
+            }
+            std::sort(keys.begin(), keys.end());
+            for (size_t i = 0; i < keys.size(); ++i) {
+                if (i > 0) out += ", ";
+                append_json_escaped(out, keys[i]);
+                out += ": ";
+                const bool sort_req = (keys[i] == "required");
+                canonicalize_json_keys(v.o_val.at(keys[i]), out, sort_req);
+            }
+            out.push_back('}');
+            break;
+        }
+    }
+}
+
+std::string canonicalize_json_keys(const json::Value& v) {
+    std::string out;
+    canonicalize_json_keys(v, out, false);
+    return out;
+}
+
+std::string extract_openai_tool_name(const json::Value& tool) {
+    if (!tool.is_object()) return {};
+    if (const auto* fn = tool.get("function"); fn && fn->is_object()) {
+        if (const auto* nm = fn->get("name"); nm && nm->is_string()) return nm->s_val;
+    }
+    if (const auto* nm = tool.get("name"); nm && nm->is_string()) return nm->s_val;
+    return {};
+}
+
+std::string canonicalize_openai_tools_array(const std::vector<json::Value>& tools_arr) {
+    std::vector<size_t> order(tools_arr.size());
+    for (size_t i = 0; i < tools_arr.size(); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return extract_openai_tool_name(tools_arr[a]) < extract_openai_tool_name(tools_arr[b]);
+    });
+    std::string out = "[";
+    for (size_t i = 0; i < order.size(); ++i) {
+        if (i > 0) out += ", ";
+        canonicalize_json_keys(tools_arr[order[i]], out, false);
+    }
+    out.push_back(']');
+    return out;
+}
+
+// Anthropic `cache_control: {"type": "ephemeral"}` block boundary metadata (zero PII).
+struct AnthropicCacheControlBreakpoint {
+    enum class Scope : uint8_t { Tools, System, MessageBlock };
+    Scope scope = Scope::MessageBlock;
+    size_t message_index = 0;
+    size_t char_offset = 0;
+    std::string ttl; // optional "5m" / "1h"
+};
+
+bool parse_cache_control_ephemeral(const json::Value& obj, std::string& out_ttl) {
+    out_ttl.clear();
+    if (!obj.is_object()) return false;
+    const auto* cc = obj.get("cache_control");
+    if (!cc || !cc->is_object()) return false;
+    const auto* t = cc->get("type");
+    if (!t || !t->is_string() || t->s_val != "ephemeral") return false;
+    if (const auto* ttl = cc->get("ttl"); ttl && ttl->is_string()) {
+        out_ttl = ttl->s_val;
+    }
+    return true;
+}
+
+// Resolve parsed Anthropic `cache_control` breakpoints onto prompt token boundary
+// positions (pure integer token offsets; zero PII).
+std::vector<uint32_t> resolve_cache_control_token_boundaries(
+    const std::vector<int32_t>& prompt_ids,
+    const SpecialTokenIds& sp,
+    const std::vector<AnthropicCacheControlBreakpoint>& breakpoints) {
+    std::vector<uint32_t> out;
+    if (prompt_ids.empty() || breakpoints.empty()) return out;
+
+    uint32_t tools_end_pos = 0u;
+    uint32_t sys_end_pos   = 0u;
+    std::vector<uint32_t> turn_boundaries;
+    for (uint32_t i = 0u; i < static_cast<uint32_t>(prompt_ids.size()); ++i) {
+        const int32_t tok = prompt_ids[i];
+        if (tok == sp.available_tools_end && tools_end_pos == 0u) tools_end_pos = i + 1u;
+        else if (tok == sp.system_prompt_end && sys_end_pos == 0u) sys_end_pos = i + 1u;
+        else if (tok == sp.inst_end || tok == sp.tool_results_end || tok == sp.eos) {
+            turn_boundaries.push_back(i + 1u);
+        }
+    }
+
+    for (const auto& bp : breakpoints) {
+        if (bp.scope == AnthropicCacheControlBreakpoint::Scope::Tools && tools_end_pos > 0u) {
+            out.push_back(tools_end_pos);
+        } else if (bp.scope == AnthropicCacheControlBreakpoint::Scope::System && sys_end_pos > 0u) {
+            out.push_back(sys_end_pos);
+        } else if (bp.scope == AnthropicCacheControlBreakpoint::Scope::MessageBlock && !turn_boundaries.empty()) {
+            const size_t idx = std::min(bp.message_index, turn_boundaries.size() - 1u);
+            out.push_back(turn_boundaries[idx]);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+// Format zero-PII prefix-cache debug response headers.
+std::string format_spark_cache_headers(int32_t prefix_match_tokens,
+                                       int32_t cached_tokens,
+                                       size_t cache_control_blocks = 0) {
+    const int32_t pm = std::max<int32_t>(0, prefix_match_tokens);
+    const int32_t ct = std::max<int32_t>(0, cached_tokens);
+    std::string h;
+    h.reserve(160);
+    h += "X-Spark-Prefix-Match-Tokens: " + std::to_string(pm) + "\r\n";
+    h += "X-Spark-Cached-Tokens: " + std::to_string(ct) + "\r\n";
+    if (cache_control_blocks > 0) {
+        h += "X-Spark-Cache-Control-Blocks: " + std::to_string(cache_control_blocks) + "\r\n";
+    }
+    h += "Access-Control-Expose-Headers: X-Spark-Prefix-Match-Tokens, X-Spark-Cached-Tokens, X-Spark-Cache-Control-Blocks\r\n";
+    return h;
+}
+
+// ---------------------------------------------------------------------------
 // Low-Level Socket I/O Helpers
 // ---------------------------------------------------------------------------
 
@@ -173,14 +382,18 @@ bool send_all(int fd, std::string_view s) {
 }
 
 void send_http_response(int fd, int status_code, const char* status_text,
-                        const char* content_type, std::string_view body) {
+                        const char* content_type, std::string_view body,
+                        std::string_view extra_headers = {}) {
     std::string hdr;
-    hdr.reserve(256 + body.size());
+    hdr.reserve(256 + extra_headers.size() + body.size());
     hdr += "HTTP/1.1 " + std::to_string(status_code) + " " + status_text + "\r\n";
     hdr += "Content-Type: ";
     hdr += content_type;
     hdr += "\r\n";
     hdr += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    if (!extra_headers.empty()) {
+        hdr.append(extra_headers.data(), extra_headers.size());
+    }
     hdr += "Access-Control-Allow-Origin: *\r\n";
     hdr += "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n";
     hdr += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
@@ -209,16 +422,29 @@ void send_anthropic_error(int fd, int status, const char* status_text,
     send_http_response(fd, status, status_text, "application/json", body);
 }
 
-bool begin_sse_response(int fd) {
-    static constexpr const char kSseHdr[] =
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: text/event-stream; charset=utf-8\r\n"
-        "Cache-Control: no-cache\r\n"
-        "X-Accel-Buffering: no\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n"
-        "Connection: close\r\n\r\n";
-    return send_all(fd, kSseHdr, sizeof(kSseHdr) - 1);
+bool begin_sse_response(int fd, std::string_view extra_headers = {}) {
+    if (extra_headers.empty()) {
+        static constexpr const char kSseHdr[] =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream; charset=utf-8\r\n"
+            "Cache-Control: no-cache\r\n"
+            "X-Accel-Buffering: no\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n"
+            "Connection: close\r\n\r\n";
+        return send_all(fd, kSseHdr, sizeof(kSseHdr) - 1);
+    }
+    std::string hdr;
+    hdr.reserve(320 + extra_headers.size());
+    hdr += "HTTP/1.1 200 OK\r\n";
+    hdr += "Content-Type: text/event-stream; charset=utf-8\r\n";
+    hdr += "Cache-Control: no-cache\r\n";
+    hdr += "X-Accel-Buffering: no\r\n";
+    hdr.append(extra_headers.data(), extra_headers.size());
+    hdr += "Access-Control-Allow-Origin: *\r\n";
+    hdr += "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n";
+    hdr += "Connection: close\r\n\r\n";
+    return send_all(fd, hdr);
 }
 
 bool send_sse_data(int fd, std::string_view json_payload) {
@@ -380,8 +606,9 @@ bool read_http_request(int fd, HttpRequest& req, size_t max_body_bytes) {
     return true;
 }
 
-// Extract text from string OR OpenAI/Anthropic array of content parts.
-std::string extract_text_content(const json::Value& v) {
+// Extract text (and optional Anthropic `cache_control: {"type":"ephemeral"}`
+// boundaries) from a string OR OpenAI/Anthropic array of content parts.
+[[maybe_unused]] std::string extract_text_content(const json::Value& v) {
     if (v.is_string()) return v.s_val;
     if (v.is_array()) {
         std::string out;
@@ -591,6 +818,21 @@ std::string ensure_json_object(std::string_view raw) {
 }
 
 } // namespace
+
+// Runtime opt-in controls for `--canonical-tools` & prefix-match header probing
+// (zero-PII; wire from `main.cpp` once `HttpServerConfig::canonical_tools` is added).
+void set_canonical_tools_enabled(bool enabled) {
+    g_canonical_tools_override.store(enabled ? 1 : 0, std::memory_order_relaxed);
+}
+
+bool get_canonical_tools_enabled() {
+    return canonical_tools_enabled();
+}
+
+void set_prefix_match_probe_fn(std::function<int32_t(const std::vector<int32_t>&)> fn) {
+    std::lock_guard<std::mutex> lk(g_prefix_probe_mu);
+    g_prefix_probe_fn = std::move(fn);
+}
 
 // ---------------------------------------------------------------------------
 // HttpServer Lifecycle & Metrics
@@ -1263,6 +1505,7 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
 
     GenerationStats stats;
     stats.prompt_tokens = prompt_toks;
+    const int32_t probed_prefix = probe_prefix_match_tokens(req.prompt_ids);
 
     if (!req.stream) {
         std::vector<int32_t> generated_ids;
@@ -1299,12 +1542,14 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
         resp += ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens);
         resp += ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(std::max(0, stats.cached_prefix_tokens));
         resp += "}}}";
-        send_http_response(fd, 200, "OK", "application/json", resp);
+        const int32_t cached_toks = std::max(0, stats.cached_prefix_tokens);
+        const std::string cache_hdrs = format_spark_cache_headers(std::max(probed_prefix, cached_toks), cached_toks);
+        send_http_response(fd, 200, "OK", "application/json", resp, cache_hdrs);
         return;
     }
 
     // Streaming SSE path for /v1/completions (RigMark prefill & OpenAI completions)
-    if (!begin_sse_response(fd)) return;
+    if (!begin_sse_response(fd, format_spark_cache_headers(probed_prefix, probed_prefix))) return;
 
     const std::string chunk_hdr =
         "{\"id\":" + json_quote(req.request_id) +
@@ -1490,6 +1735,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     }
 
     // Tools & response_format json_schema
+    const bool use_canonical_tools = canonical_tools_enabled();
     if (req.format_opts.tool_choice != "none") {
         if (const auto* tools = root.get("tools"); tools && tools->is_array() && !tools->a_val.empty()) {
             if (tool_choice_named) {
@@ -1507,9 +1753,13 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
                                     "tool_choice names an unknown function: " + tool_choice_name);
                     return;
                 }
-                req.format_opts.tools_json = to_json_string(filtered);
+                req.format_opts.tools_json = use_canonical_tools
+                    ? canonicalize_openai_tools_array(filtered.a_val)
+                    : to_json_string(filtered);
             } else {
-                req.format_opts.tools_json = to_json_string(*tools);
+                req.format_opts.tools_json = use_canonical_tools
+                    ? canonicalize_openai_tools_array(tools->a_val)
+                    : to_json_string(*tools);
             }
         } else if (tool_choice_named) {
             send_json_error(fd, 400, "Bad Request", "invalid_request_error",
@@ -1520,7 +1770,9 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     if (const auto* rf = root.get("response_format"); rf && rf->is_object()) {
         if (const auto* js = rf->get("json_schema"); js && js->is_object()) {
             if (const auto* sch = js->get("schema"); sch && sch->is_object()) {
-                req.format_opts.json_schema_json = to_json_string(*sch);
+                req.format_opts.json_schema_json = use_canonical_tools
+                    ? canonicalize_json_keys(*sch)
+                    : to_json_string(*sch);
             }
         }
     }
@@ -1599,6 +1851,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     const int64_t created = now_epoch_sec();
     GenerationStats stats;
     stats.prompt_tokens = prompt_toks;
+    const int32_t probed_prefix = probe_prefix_match_tokens(req.prompt_ids);
 
     if (!req.stream) {
         std::vector<int32_t> generated_ids;
@@ -1654,12 +1907,14 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         resp += ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens);
         resp += ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(std::max(0, stats.cached_prefix_tokens)) + "}";
         resp += "}}";
-        send_http_response(fd, 200, "OK", "application/json", resp);
+        const int32_t cached_toks = std::max(0, stats.cached_prefix_tokens);
+        const std::string cache_hdrs = format_spark_cache_headers(std::max(probed_prefix, cached_toks), cached_toks);
+        send_http_response(fd, 200, "OK", "application/json", resp, cache_hdrs);
         return;
     }
 
     // Streaming SSE path (OpenAI / OpenClaw / Claudio parity)
-    if (!begin_sse_response(fd)) return;
+    if (!begin_sse_response(fd, format_spark_cache_headers(probed_prefix, probed_prefix))) return;
 
     const std::string chunk_hdr =
         "{\"id\":" + json_quote(req.request_id) +
@@ -1786,14 +2041,35 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         }
     }
 
-    // Convert Anthropic `tools` [{name, description, input_schema}] -> Mistral/OpenAI tools array
+    // Convert Anthropic `tools` [{name, description, input_schema, cache_control?}] -> Mistral/OpenAI tools array
+    const bool use_canonical_tools = canonical_tools_enabled();
+    std::vector<AnthropicCacheControlBreakpoint> cache_control_bps;
     if (req.format_opts.tool_choice != "none") {
         if (const auto* tools = root.get("tools"); tools && tools->is_array() && !tools->a_val.empty()) {
-            std::string tjson = "[";
-            bool first = true;
-            for (const auto& t : tools->a_val) {
+            std::vector<size_t> order;
+            order.reserve(tools->a_val.size());
+            for (size_t i = 0; i < tools->a_val.size(); ++i) {
+                const auto& t = tools->a_val[i];
                 if (!t.is_object() || !t.has("name")) continue;
                 if (tool_choice_named && t.at("name").as_string_or("") != tool_choice_name) continue;
+                order.push_back(i);
+            }
+            if (use_canonical_tools) {
+                std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                    return tools->a_val[a].at("name").as_string_or("") <
+                           tools->a_val[b].at("name").as_string_or("");
+                });
+            }
+
+            std::string tjson = "[";
+            bool first = true;
+            for (size_t idx : order) {
+                const auto& t = tools->a_val[idx];
+                std::string cc_ttl;
+                if (parse_cache_control_ephemeral(t, cc_ttl)) {
+                    cache_control_bps.push_back(AnthropicCacheControlBreakpoint{
+                        AnthropicCacheControlBreakpoint::Scope::Tools, 0, 0, std::move(cc_ttl)});
+                }
                 if (!first) tjson += ", ";
                 first = false;
                 tjson += "{\"type\": \"function\", \"function\": {\"name\": ";
@@ -1804,7 +2080,11 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
                 }
                 if (const auto* sch = t.get("input_schema"); sch && sch->is_object()) {
                     tjson += ", \"parameters\": ";
-                    serialize_json_value(*sch, tjson);
+                    if (use_canonical_tools) {
+                        canonicalize_json_keys(*sch, tjson, false);
+                    } else {
+                        serialize_json_value(*sch, tjson);
+                    }
                 }
                 tjson += "}}";
             }
@@ -1822,15 +2102,34 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         }
     }
 
-    // Optional top-level `system`
+    // Optional top-level `system` (string OR array of {type:"text", text, cache_control?})
     if (const auto* sys = root.get("system")) {
-        std::string sys_text = extract_text_content(*sys);
+        std::string sys_text;
+        if (sys->is_string()) {
+            sys_text = sys->s_val;
+        } else if (sys->is_array()) {
+            for (const auto& part : sys->a_val) {
+                if (part.is_string()) {
+                    sys_text += part.s_val;
+                } else if (part.is_object()) {
+                    std::string ptype = part.has("type") ? part.at("type").as_string_or("") : "";
+                    if (ptype == "text" && part.has("text")) {
+                        sys_text += part.at("text").as_string_or("");
+                    }
+                    std::string cc_ttl;
+                    if (parse_cache_control_ephemeral(part, cc_ttl)) {
+                        cache_control_bps.push_back(AnthropicCacheControlBreakpoint{
+                            AnthropicCacheControlBreakpoint::Scope::System, 0, sys_text.size(), std::move(cc_ttl)});
+                    }
+                }
+            }
+        }
         if (!sys_text.empty()) {
             req.messages.push_back(ChatMessage{"system", std::move(sys_text), "", {}, ""});
         }
     }
 
-    // Anthropic `messages` (handles text, image, thinking, tool_use, and user tool_result blocks)
+    // Anthropic `messages` (handles text, image, thinking, tool_use, tool_result, and cache_control blocks)
     const auto* msgs = root.get("messages");
     if (!msgs || !msgs->is_array() || msgs->a_val.empty()) {
         send_anthropic_error(fd, 400, "Bad Request", "invalid_request_error", "messages must be a non-empty array");
@@ -1850,6 +2149,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         if (role == "assistant") {
             ChatMessage cm;
             cm.role = "assistant";
+            const size_t msg_idx = req.messages.size();
             for (const auto& blk : content->a_val) {
                 if (!blk.is_object()) continue;
                 std::string bt = blk.has("type") ? blk.at("type").as_string_or("") : "";
@@ -1861,20 +2161,32 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
                     ToolCall tc;
                     tc.id = blk.has("id") ? blk.at("id").as_string_or("call00001") : "call00001";
                     tc.name = blk.has("name") ? blk.at("name").as_string_or("") : "";
-                    if (const auto* inp = blk.get("input")) tc.arguments_json = to_json_string(*inp);
-                    else tc.arguments_json = "{}";
+                    if (const auto* inp = blk.get("input")) {
+                        tc.arguments_json = use_canonical_tools
+                            ? canonicalize_json_keys(*inp)
+                            : to_json_string(*inp);
+                    } else {
+                        tc.arguments_json = "{}";
+                    }
                     if (!tc.name.empty()) cm.tool_calls.push_back(std::move(tc));
+                }
+                std::string cc_ttl;
+                if (parse_cache_control_ephemeral(blk, cc_ttl)) {
+                    cache_control_bps.push_back(AnthropicCacheControlBreakpoint{
+                        AnthropicCacheControlBreakpoint::Scope::MessageBlock, msg_idx, cm.content.size(), std::move(cc_ttl)});
                 }
             }
             req.messages.push_back(std::move(cm));
         } else {
             // User message may contain `tool_result` blocks (mapped to Mistral "tool" messages),
-            // `text` blocks, and/or `image` blocks.
+            // `text` blocks, `image` blocks, and `cache_control` breakpoints.
             ChatMessage user_msg;
             user_msg.role = "user";
             for (const auto& blk : content->a_val) {
                 if (!blk.is_object()) continue;
                 std::string bt = blk.has("type") ? blk.at("type").as_string_or("") : "";
+                std::string cc_ttl;
+                const bool has_cc = parse_cache_control_ephemeral(blk, cc_ttl);
                 if (bt == "tool_result") {
                     if (!user_msg.content.empty() || !user_msg.images.empty()) {
                         req.messages.push_back(std::move(user_msg));
@@ -1887,13 +2199,27 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
                     if (const auto* tc = blk.get("content")) {
                         extract_content_and_images(*tc, tm.content, tm.images);
                     }
+                    const size_t tm_idx = req.messages.size();
+                    const size_t tm_len = tm.content.size();
                     req.messages.push_back(std::move(tm));
+                    if (has_cc) {
+                        cache_control_bps.push_back(AnthropicCacheControlBreakpoint{
+                            AnthropicCacheControlBreakpoint::Scope::MessageBlock, tm_idx, tm_len, std::move(cc_ttl)});
+                    }
                 } else if (bt == "text" && blk.has("text")) {
                     user_msg.content += blk.at("text").as_string_or("");
+                    if (has_cc) {
+                        cache_control_bps.push_back(AnthropicCacheControlBreakpoint{
+                            AnthropicCacheControlBreakpoint::Scope::MessageBlock, req.messages.size(), user_msg.content.size(), std::move(cc_ttl)});
+                    }
                 } else {
                     ImageAttachment img;
                     if (parse_image_content_part(blk, user_msg.content.size(), img)) {
                         user_msg.images.push_back(std::move(img));
+                    }
+                    if (has_cc) {
+                        cache_control_bps.push_back(AnthropicCacheControlBreakpoint{
+                            AnthropicCacheControlBreakpoint::Scope::MessageBlock, req.messages.size(), user_msg.content.size(), std::move(cc_ttl)});
                     }
                 }
             }
@@ -1912,6 +2238,12 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
     req.image_spans = std::move(formatted.image_spans);
     collect_prompt_images(req.messages, req.image_spans, req.images);
 
+    // Resolve Anthropic `cache_control: {"type": "ephemeral"}` block boundaries (zero PII).
+    const std::vector<uint32_t> resolved_cc_toks =
+        resolve_cache_control_token_boundaries(req.prompt_ids, tokenizer_.special(), cache_control_bps);
+    const size_t cc_block_count = cache_control_bps.size();
+    (void)resolved_cc_toks;
+
     const int32_t limit = cfg_.max_model_len;
     const int32_t prompt_toks = static_cast<int32_t>(req.prompt_ids.size());
     if (limit > 0 && prompt_toks >= limit) {
@@ -1929,6 +2261,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
 
     GenerationStats stats;
     stats.prompt_tokens = prompt_toks;
+    const int32_t probed_prefix = probe_prefix_match_tokens(req.prompt_ids);
     auto map_stop_reason = [](const std::string& fr, bool has_tools) -> const char* {
         if (has_tools) return "tool_use";
         if (fr == "length") return "max_tokens";
@@ -1983,12 +2316,15 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
                 ",\"stop_sequence\":null,\"usage\":{\"input_tokens\":" + std::to_string(stats.prompt_tokens) +
                 ",\"cache_read_input_tokens\":" + std::to_string(std::max(0, stats.cached_prefix_tokens)) +
                 ",\"output_tokens\":" + std::to_string(stats.completion_tokens) + "}}";
-        send_http_response(fd, 200, "OK", "application/json", resp);
+        const int32_t cached_toks = std::max(0, stats.cached_prefix_tokens);
+        const std::string cache_hdrs = format_spark_cache_headers(
+            std::max(probed_prefix, cached_toks), cached_toks, cc_block_count);
+        send_http_response(fd, 200, "OK", "application/json", resp, cache_hdrs);
         return;
     }
 
     // Anthropic Messages Streaming SSE
-    if (!begin_sse_response(fd)) return;
+    if (!begin_sse_response(fd, format_spark_cache_headers(probed_prefix, probed_prefix, cc_block_count))) return;
 
     const std::string msg_start =
         "{\"type\":\"message_start\",\"message\":{\"id\":" + json_quote(req.request_id) +
