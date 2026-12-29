@@ -83,6 +83,9 @@ struct GenerationStats {
     int32_t tool_key_resamples = 0;
     int32_t tool_full_scans = 0;
     int32_t tool_envelope_changes = 0;
+    int32_t guard_budget = -1;
+    int32_t guard_tokens = -1;
+    bool think_repeated = false;
 };
 
 // Callback invoked by engine for each generated token ID.

@@ -17,6 +17,14 @@ int64_t now_steady_us() {
     return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
+void snapshot_guard_stats(GenerationStats& stats, const ThinkGuardState& guard) {
+    stats.guard_budget = guard.thinking_budget();
+    stats.guard_tokens = guard.think_tokens();
+    stats.think_guard_closed = guard.think_closed_by_guard();
+    stats.think_repeated = guard.think_rep_triggered();
+    stats.rep_guard_stopped = guard.visible_rep_triggered();
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -414,10 +422,7 @@ void ContinuousBatchScheduler::finish_slot(ActiveSlot& slot, const char* reason,
         st->stats.decode_ms = decode_ms;
         st->stats.finish_reason = reason;
         st->stats.cancelled = cancelled;
-        if (slot.use_think_guard) {
-            st->stats.think_guard_closed = slot.think_guard.think_closed_by_guard();
-            st->stats.rep_guard_stopped = slot.think_guard.visible_rep_triggered();
-        }
+        if (slot.use_think_guard) snapshot_guard_stats(st->stats, slot.think_guard);
         st->finished.store(true, std::memory_order_release);
     }
     st->cv.notify_all();
@@ -1503,10 +1508,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
                             slot.state->pending_tokens.push_back(batch_toks[k]);
                         }
                         slot.state->stats.completion_tokens = slot.desc.generated_tokens;
-                        if (slot.use_think_guard) {
-                            slot.state->stats.think_guard_closed = slot.think_guard.think_closed_by_guard();
-                            slot.state->stats.rep_guard_stopped = slot.think_guard.visible_rep_triggered();
-                        }
+                        if (slot.use_think_guard) snapshot_guard_stats(slot.state->stats, slot.think_guard);
                     }
                 }
                 if (n_batch > 0 && finish_reason == nullptr) {

@@ -61,6 +61,7 @@ static std::string http_body(const std::string& resp) {
 }
 
 int main(int argc, char** argv) {
+    CHECK(::unsetenv("SPARK_GUARD_STATS") == 0);
     // An untimed request contributes usage only. A fully cached request has zero compute.
     {
         TokenCounters counters;
@@ -374,6 +375,7 @@ int main(int argc, char** argv) {
 
         struct TestScheduler final : IRequestScheduler {
             std::atomic<int> calls{0};
+            std::atomic<bool> guard_enabled{false};
             std::atomic<bool> unique_only{false};
             std::atomic<bool> closed_keys{false};
             std::atomic<bool> has_schema{false};
@@ -387,6 +389,11 @@ int main(int argc, char** argv) {
             void submit_and_stream_request(const GenerationRequest& req, const TokenEmitFn& emit,
                                            GenerationStats& stats) override {
                 ++calls;
+                guard_enabled = req.enable_think_guard;
+                stats.guard_budget = 48;
+                stats.guard_tokens = 12;
+                stats.think_guard_closed = true;
+                stats.think_repeated = true;
                 const auto& prefix = req.sampling.tool_prefix;
                 prefix_enabled = static_cast<bool>(prefix);
                 prefix_matches = prefix && *prefix == expected_prefix;
@@ -458,6 +465,7 @@ int main(int argc, char** argv) {
         }
         CHECK(scheduler.calls == 0);
         auto response = chat(target, enabled + R"("tool_choice":"get_weather",)");
+        CHECK(!json::parse(http_body(response)).at("usage").has("eval_guard"));
         CHECK(json::parse(http_body(response)).at("usage").at("tool_key_resamples").as_int() == 3);
         CHECK(scheduler.unique_only);
         CHECK(!scheduler.has_schema);
@@ -468,6 +476,7 @@ int main(int argc, char** argv) {
         auto end = stream.find("\n\ndata: [DONE]", start);
         CHECK(end != std::string::npos);
         auto chunk = json::parse(stream.substr(start + 6, end - start - 6));
+        CHECK(!chunk.at("usage").has("eval_guard"));
         CHECK(chunk.at("usage").at("tool_key_resamples").as_int() == 3);
         CHECK(chunk.at("usage").at("tool_full_scans").as_int() == 1);
         CHECK(!chunk.at("usage").has("tool_envelope_changes"));
@@ -523,10 +532,41 @@ int main(int argc, char** argv) {
             CHECK(legacy.find(R"("arguments":"{}")") != std::string::npos);
         }
         guarded.stop();
+        srv.stop();
         std::printf("[PASS] Tool key validation and opt-in usage statistics\n");
-    }
 
-    srv.stop();
+        scheduler.emit_completion = false;
+        const std::string options = R"("eval_native_guard":false,"eval_guard":true,)";
+        for (const std::string mode : {"0", "1"}) {
+            CHECK(::setenv("SPARK_GUARD_STATS", mode.c_str(), 1) == 0);
+            HttpServer probe(cfg, tok, scheduler);
+            const int probe_port = probe.start(&err);
+            CHECK(probe_port > 0);
+            for (bool streaming : {false, true}) {
+                auto body = http_body(chat(probe_port, options + (streaming ? R"("stream":true,)" : "")));
+                CHECK(scheduler.guard_enabled);
+                if (streaming) {
+                    const auto begin = body.rfind("data: {");
+                    const auto done = body.find("\n\ndata: [DONE]", begin);
+                    CHECK(begin != std::string::npos && done != std::string::npos);
+                    body = body.substr(begin + 6, done - begin - 6);
+                }
+                const auto usage = json::parse(body).at("usage");
+                CHECK(usage.has("eval_guard") == (mode == "1"));
+                if (mode == "0") continue;
+                const auto& counters = usage.at("eval_guard");
+                CHECK(counters.as_object().size() == 5);
+                CHECK(counters.at("budget").as_int() == 48 && counters.at("tokens").as_int() == 12);
+                CHECK(counters.at("closed").as_int() == 1 && counters.at("repeat").as_int() == 1);
+                CHECK(counters.at("stopped").as_int(-1) == 0);
+            }
+            CHECK(chat(probe_port, R"("stream":true,"stream_options":{"include_usage":false},)")
+                  .find("eval_guard") == std::string::npos);
+            probe.stop();
+        }
+        CHECK(::unsetenv("SPARK_GUARD_STATS") == 0);
+        std::printf("[PASS] Operator-only guard counters in buffered and streaming chat usage\n");
+    }
 
     // 9. OpenAI/vLLM & Anthropic HTTP 400 Context-Overflow Wording + Reasoning/Budget/Multimodal + Concurrent SSE
     {

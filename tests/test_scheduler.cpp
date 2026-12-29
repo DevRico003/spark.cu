@@ -820,6 +820,8 @@ int main(int argc, char** argv) {
         }, stA);
 
         CHECK(stA.think_guard_closed);
+        CHECK(stA.guard_budget == 20 && stA.guard_tokens == 20);
+        CHECK(!stA.think_repeated && !stA.rep_guard_stopped);
         CHECK(backend.force_close_seen() >= 1);
         bool saw_forced_think_end = false;
         for (int32_t t : outA) {
@@ -860,8 +862,20 @@ int main(int argc, char** argv) {
         }, stB);
 
         CHECK(stB.rep_guard_stopped);
+        CHECK(stB.guard_budget == 150 && stB.guard_tokens == 0);
+        CHECK(!stB.think_repeated && !stB.think_guard_closed);
         CHECK(outB.size() == 35); // stopped at exact K=7 * 5 = 35 tokens!
         CHECK(stB.finish_reason == "stop");
+
+        backend.set_plan_for_seed(403, {34, 5000, 5001, 5000, 5001, 5000, 5001, 5000, 5001, 35, 2});
+        ScheduledRequest reqC;
+        reqC.prompt_ids = {1, 3, 1302, 4};
+        reqC.sampling.seed = 403;
+        reqC.sampling.max_tokens = 100;
+        reqC.sampling.thinking_budget = 20;
+        const auto stC = sched.submit(std::move(reqC))->wait();
+        CHECK(stC.guard_budget == 20 && stC.guard_tokens == 8);
+        CHECK(stC.think_repeated && stC.think_guard_closed && !stC.rep_guard_stopped);
 
         auto sst = sched.stats();
         CHECK(sst.total_think_guard_closes >= 1);
@@ -898,6 +912,7 @@ int main(int argc, char** argv) {
         sched.stop();
 
         CHECK(st.think_guard_closed);
+        CHECK(st.guard_budget == 5 && st.guard_tokens == 5);
         // [THINK] + 5 reasoning tokens + forced [/THINK], no leaked reasoning after it.
         CHECK(out.size() == 7);
         CHECK(out[0] == 34);

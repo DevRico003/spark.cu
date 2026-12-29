@@ -26,6 +26,18 @@ counters, truncation and time with identical inputs. To return to
 guarded EAGLE-3, restart without these flags or the DFlash2 weights.
 For a full rollback, omit the guard fields and restart the earlier binary.
 
+### Measure the reasoning guard
+
+Set `SPARK_GUARD_STATS=1` on the server to include `usage.eval_guard`
+in chat responses. For streaming requests, enable `stream_options.include_usage`
+and read the final usage chunk. The scheduler records the effective
+`budget` and the number of reasoning `tokens`. A value of -1 means the
+counter is unavailable. The flags `closed`, `repeat` and `stopped` report
+forced reasoning closure, detected reasoning repetition and a stop
+in visible output. The flags can overlap. These counters contain no
+generated text and leave decoding unchanged. The request cannot
+switch the guard off. Restart with the variable unset to omit the counters.
+
 ## Optional unique keys for function arguments
 
 This fork adds four request fields to the scheduled OpenAI

@@ -41,6 +41,16 @@ int64_t now_steady_ms() {
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
+std::string guard_usage_json(const GenerationStats& stats) {
+    const char* enabled = std::getenv("SPARK_GUARD_STATS");
+    if (!enabled || std::strcmp(enabled, "1") != 0) return {};
+    return ",\"eval_guard\":{\"budget\":" + std::to_string(stats.guard_budget) +
+           ",\"tokens\":" + std::to_string(stats.guard_tokens) +
+           ",\"closed\":" + std::to_string(stats.think_guard_closed) +
+           ",\"repeat\":" + std::to_string(stats.think_repeated) +
+           ",\"stopped\":" + std::to_string(stats.rep_guard_stopped) + "}";
+}
+
 const char* parse_tool_keys(const json::Value& root, bool has_scheduler, GenerationRequest& req) {
     const auto* enabled = root.get("unique_tool_keys");
     const auto* vocabulary = root.get("tool_key_vocabulary");
@@ -2503,6 +2513,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         if (req.sampling.tool_prefix) {
             resp += ",\"tool_envelope_changes\":" + std::to_string(stats.tool_envelope_changes);
         }
+        resp += guard_usage_json(stats);
         resp += ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(std::max(0, stats.cached_prefix_tokens)) + "}";
         resp += "}}";
         const int32_t cached_toks = std::max(0, stats.cached_prefix_tokens);
@@ -2614,6 +2625,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
                  ",\"tool_full_scans\":" + std::to_string(stats.tool_full_scans) : "") +
                 (req.sampling.tool_prefix ? ",\"tool_envelope_changes\":" +
                  std::to_string(stats.tool_envelope_changes) : "") +
+                guard_usage_json(stats) +
                 ",\"prompt_tokens_details\":{\"cached_tokens\":" +
                 std::to_string(std::max(0, stats.cached_prefix_tokens)) + "}}}";
             client_ok = send_sse_data(fd, usage_chunk);
