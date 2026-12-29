@@ -60,7 +60,9 @@ context fails before the first output token. Other slots can continue.
 
 The scheduler checks the proposed tokens before emitting them. On a
 veto the sampler masks invalid continuations in the same 512 target
-candidates, then draws a replacement. Greedy mode takes the best allowed
+candidates, then draws a replacement. Each candidate reads the current
+key sets. Only the chosen token commits changes to the parser and key
+sets. Greedy mode takes the best allowed
 candidate. Later speculative tokens depend on the vetoed token and are
 discarded. If the shortlist is exhausted, the filter can supply a
 required colon or the next ASCII byte shared by every matching name

@@ -186,9 +186,8 @@ static bool guard_tool_token(
     auto allowed = [&](int32_t id) {
         if (id < 0 || id >= tok.vocab_size()) return false;
         if (tok.is_special(id)) return id == tok.special().eos && filter.can_finish();
-        if (tok.token_bytes(id, false).empty()) return false;
-        auto trial = filter;
-        return trial.accept(tok, id);
+        const auto bytes = tok.token_bytes(id, false);
+        return !bytes.empty() && filter.allows(id, false, bytes);
     };
     float masked[512];
     int best = -1;

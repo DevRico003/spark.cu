@@ -1,7 +1,7 @@
 #pragma once
 
+#include <string>
 #include <string_view>
-#include <vector>
 
 namespace sparkcu {
 
@@ -13,7 +13,8 @@ class JsonPrefix {
         Minus, Zero, Integer, Dot, Fraction, Exponent, Sign, Power
     };
     State state_ = State::Value;
-    std::vector<char> closers_;
+    // Small-string storage keeps shallow parser snapshots allocation-free.
+    std::string closers_;
     std::string_view literal_;
     int hex_left_ = 0;
     bool key_ = false;

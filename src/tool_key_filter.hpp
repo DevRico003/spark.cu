@@ -4,6 +4,7 @@
 #include "json_prefix.hpp"
 #include "unique_keys.hpp"
 
+#include <functional>
 #include <memory>
 #include <set>
 #include <string>
@@ -34,6 +35,16 @@ public:
     }
 
     bool accept(int32_t id, bool special, std::string_view bytes) {
+        return process(id, special, bytes, true);
+    }
+
+    // Test a replacement without copying the key sets of every open object.
+    bool allows(int32_t id, bool special, std::string_view bytes) {
+        return process(id, special, bytes, false);
+    }
+
+private:
+    bool process(int32_t id, bool special, std::string_view bytes, bool commit) {
         if (schema_ && started_ && (id == eos_ || id == tool_calls_) && !syntax_.complete())
             return false;
         if (id == eos_ || (!parser_.in_tool_call() && id != tool_calls_)) return true;
@@ -45,7 +56,7 @@ public:
         bool ok = true;
         bool start = false, opened = opened_;
         auto syntax = syntax_;
-        parser.on_token(id, piece, [&](const chonk::StreamEvent& event) {
+        auto observe = [&](const chonk::StreamEvent& event) {
             if (event.kind == chonk::StreamEventKind::ToolCallStart) start = true;
             if (event.kind == chonk::StreamEventKind::ToolCallArgsDelta) {
                 if (object_only_ && !opened) {
@@ -53,11 +64,15 @@ public:
                     opened = first != std::string_view::npos;
                     if (opened && event.text[first] != '{') ok = false;
                 }
-                ok = ok && (!schema_ || syntax.append(event.text)) && keys_.append(event.text);
+                ok = ok && (!schema_ || syntax.append(event.text)) &&
+                     (commit ? keys_.append(event.text) : keys_.allows(event.text));
             }
-        });
+        };
+        // The parser invokes the callback synchronously.
+        parser.on_token(id, piece, std::ref(observe));
         // Legacy buffered arrays would discard duplicate keys during conversion.
         if (!ok || parser.legacy_tool_array()) return false;
+        if (!commit) return true;
         if (id == tool_calls_) {
             keys_.reset();
             syntax.reset();
@@ -71,6 +86,7 @@ public:
         return true;
     }
 
+public:
     bool can_finish() const { return schema_ && started_ && syntax_.complete(); }
 
     int32_t forced_token(const chonk::TekkenTokenizer& tok) const {

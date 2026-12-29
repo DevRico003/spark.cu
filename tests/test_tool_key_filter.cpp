@@ -118,6 +118,42 @@ static void schema_syntax() {
     CHECK(filter.accept(ids.eos, true, {}));
 }
 
+static void candidate_checks() {
+    chonk::SpecialTokenIds ids;
+    auto schema = std::make_shared<sparkcu::ToolKeySchema>(chonk::json::parse(
+        R"({"type":"object","additionalProperties":false,"properties":{"rows":{}}})"));
+    sparkcu::ToolKeyFilter filter(ids, std::make_shared<const Names>(), schema, true);
+    CHECK(filter.accept(ids.tool_calls, true, {}));
+    CHECK(filter.accept(1024, false, "show"));
+    CHECK(filter.accept(ids.args, true, {}));
+    const auto probe = [&](std::string_view bytes) {
+        const bool complete = filter.can_finish();
+        auto copy = filter;
+        const bool expected = copy.accept(1024, false, bytes);
+        for (int i = 0; i < 2; ++i) {
+            CHECK(filter.allows(1024, false, bytes) == expected);
+            CHECK(filter.can_finish() == complete);
+        }
+        return expected;
+    };
+    CHECK(probe(R"({"rows":[]})"));
+    CHECK(!probe("[]"));
+    CHECK(!probe(R"({"other":[])"));
+    CHECK(filter.accept(1024, false, R"({"rows":[{"ä":0,")"));
+    CHECK(filter.accept(1024, false, "\xC3"));
+    CHECK(!probe("\xA4\":1}]}"));
+    CHECK(probe("\xA5\":1}]}"));
+    CHECK(!filter.allows(ids.eos, true, {}));
+    CHECK(filter.accept(1024, false, "\xA5\":1"));
+    CHECK(!probe(R"(,"ä":2}]})"));
+    CHECK(!probe(R"(,"å":2}]})"));
+    CHECK(probe(R"(},{"ä":2}]})"));
+    CHECK(probe("}]}"));
+    CHECK(filter.accept(1024, false, "}]}"));
+    CHECK(filter.allows(ids.tool_calls, true, {}));
+    CHECK(filter.can_finish());
+}
+
 static void single_call() {
     chonk::SpecialTokenIds ids;
     auto prefix = std::make_shared<const std::vector<int32_t>>(
@@ -173,6 +209,7 @@ static void single_call() {
 }
 
 int main() {
+    candidate_checks();
     single_call();
     schema_syntax();
     tool_boundaries();

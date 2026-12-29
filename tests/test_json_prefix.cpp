@@ -41,6 +41,7 @@ static std::string generate(std::mt19937& rng, unsigned depth) {
 }
 
 int main() {
+    split_everywhere(std::string(128, '[') + R"({"x":0})" + std::string(128, ']'), true);
     for (const auto* valid : {
         "null", "false", " true\r\n", "-0", "10.45e-02", "1E+9", "-9e0", "0.0", "1e400",
         R"("")", R"("\"\\\/\b\f\n\r\t\u004F")", R"(["\uD834\uDD1E","ä","中","𝄞"])",
