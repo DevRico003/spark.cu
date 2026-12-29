@@ -251,9 +251,6 @@ static void test_zpack_dedup_and_bernstein_w1(std::mt19937& rng) {
         h_x_h[i]   = __float2half_rn(h_x_f32[i]);
         h_x_f32[i] = __half2float(h_x_h[i]);
     }
-    // Reference mean activation vector for inducing realistic ~85% ReLU^2 sparsity in W1
-    std::vector<float> x_ref(K_lat);
-    for (int d = 0; d < K_lat; ++d) x_ref[d] = h_x_f32[static_cast<size_t>(d)];
 
     // Allocate raw W1, split-plane bitplane W1, scales, and ZPack descriptors for all E experts
     uint8_t *d_w1_raw_slab = nullptr, *d_w1_bp_slab = nullptr, *d_s1_slab = nullptr;
@@ -347,14 +344,14 @@ static void test_zpack_dedup_and_bernstein_w1(std::mt19937& rng) {
         d_x, d_h_bp_exact, M, max_cnt_stride, N_mid, K_lat,
         1.0f, 0.0f, 16.0f, nullptr, nullptr, nullptr, 0, true, nullptr, d_nz_bp, false));
 
-    // D) V12 Bernstein-L2 3-Stage Bit-Plane (`c_conf = 0.45f, z_sigma = 3.0f, enable_stage0_c1 = true`)
+    // D) V12 Bernstein-L2 3-Stage Bit-Plane (`c_conf = 0.45f, z_sigma = 3.35f, enable_stage0_c1 = true`)
     CUDA_CHECK(cudaMemset(d_stats, 0, 4 * sizeof(uint64_t)));
     CUDA_CHECK(launch_moe_w1_v11_m9_16_hybrid_list(
         d_w1_bp_ptrs, d_w1_raw_ptrs, d_s1_ptrs,
         d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots,
         d_x, d_h_bp_bern, M, max_cnt_stride, N_mid, K_lat,
         0.45f, 0.0f, 16.0f, nullptr, nullptr, d_stats, 0, true, nullptr, d_nz_bp, false,
-        3.0f, true));
+        3.35f, true));
     CUDA_CHECK(cudaDeviceSynchronize());
 
     std::vector<__half> h_ref(h_elems), h_zp(h_elems), h_bp_ex(h_elems), h_bp_bn(h_elems);
@@ -379,8 +376,9 @@ static void test_zpack_dedup_and_bernstein_w1(std::mt19937& rng) {
         max_bp_ex_err = std::max(max_bp_ex_err, std::fabs(__half2float(h_ref[i]) - __half2float(h_bp_ex[i])));
     }
     // Note: cnt=5 expert uses TC MMA vs SIMT in ZPack -> tiny <=1e-2 FP16 rounding diff only on cnt>=5,
-    //       while ALL cnt=1..4 slots must be 0.0f exact!
+    //       while ALL cnt=1..4 slots must be 0.0f exact (both H values and 1-bit NZ mask)!
     float max_zp_c14_err = 0.0f;
+    size_t nz_mask_mismatches = 0;
     for (int u = 0; u < E; ++u) {
         if (h_u_cnt[u] > 4) continue;
         for (int c = 0; c < h_u_cnt[u]; ++c) {
@@ -388,6 +386,10 @@ static void test_zpack_dedup_and_bernstein_w1(std::mt19937& rng) {
             for (int r = 0; r < N_mid; ++r) {
                 const size_t idx = static_cast<size_t>(slot) * N_mid + r;
                 max_zp_c14_err = std::max(max_zp_c14_err, std::fabs(__half2float(h_ref[idx]) - __half2float(h_zp[idx])));
+            }
+            for (int kg = 0; kg < KG; ++kg) {
+                const size_t m_idx = static_cast<size_t>(slot) * KG + kg;
+                if (h_nz_ref[m_idx] != h_nz_zp[m_idx]) ++nz_mask_mismatches;
             }
         }
     }
@@ -419,13 +421,14 @@ static void test_zpack_dedup_and_bernstein_w1(std::mt19937& rng) {
     const double s0_pct   = (h_stats[0] > 0) ? (100.0 * static_cast<double>(h_stats[1]) / static_cast<double>(h_stats[0])) : 0.0;
     const double s1_pct   = (h_stats[0] > 0) ? (100.0 * static_cast<double>(h_stats[2]) / static_cast<double>(h_stats[0])) : 0.0;
 
-    std::printf("  [PASS] ZPack Dedup W1: cnt=1..4 max_err=%.2e (all max_err=%.2e) | BP exact (c=1.0) max_err=%.2e\n",
-                max_zp_c14_err, max_zp_err, max_bp_ex_err);
-    std::printf("  [PASS] Bernstein-L2 3-Stage (cnt=1..4): alive=%llu s0_skip=%.1f%% s1_skip=%.1f%% | FN=%zu/%zu (%.5f < 0.003) | cos=%.6f\n",
+    std::printf("  [PASS] ZPack Dedup W1: cnt=1..4 max_err=%.2e nz_mismatch=%zu (all max_err=%.2e) | BP exact (c=1.0) max_err=%.2e\n",
+                max_zp_c14_err, nz_mask_mismatches, max_zp_err, max_bp_ex_err);
+    std::printf("  [PASS] Bernstein-L2 3-Stage (cnt=1..4): alive=%llu s0_skip=%.1f%% s1_skip=%.1f%% | FN=%zu/%zu (pos=%zu, rate=%.5f < 0.003) | cos=%.6f\n",
                 static_cast<unsigned long long>(h_stats[0]), s0_pct, s1_pct,
-                bp_fn, bp_total, fn_rate, cosine);
+                bp_fn, bp_total, bp_pos, fn_rate, cosine);
 
     TEST_ASSERT(max_zp_c14_err == 0.0f, "ZPack dedup cnt=1..4 not 0.0f exact: %.3e", max_zp_c14_err);
+    TEST_ASSERT(nz_mask_mismatches == 0u, "ZPack dedup cnt=1..4 NZ mask mismatches: %zu", nz_mask_mismatches);
     TEST_ASSERT(max_bp_ex_err  == 0.0f, "Bit-Plane exact (c=1.0) cnt=1..4 not 0.0f exact: %.3e", max_bp_ex_err);
     TEST_ASSERT(fn_rate < 0.003, "Bernstein-L2 false-negative rate %.5f >= 0.003!", fn_rate);
     TEST_ASSERT(cosine >= 0.999, "Bernstein-L2 cosine %.6f < 0.999!", cosine);
@@ -438,11 +441,179 @@ static void test_zpack_dedup_and_bernstein_w1(std::mt19937& rng) {
     cudaFree(d_nz_ref); cudaFree(d_nz_zp); cudaFree(d_nz_bp); cudaFree(d_stats);
 }
 
+// ============================================================================
+// Test 4: GB10 Real-Silicon Timing Micro-Benchmark (M=16, U=72 & M=1, U=6)
+//   Compares `moe_w1_v12_zpack_dedup_kernel` vs `moe_w1_v11_m9_16_hybrid_list_kernel`
+//   (Raw MXFP4 baseline AND Bernstein-L2 3-Stage Bit-Plane)!
+// ============================================================================
+static void bench_zpack_vs_hybrid_w1(std::mt19937& rng) {
+    std::printf("[Test 4] GB10 Timing Benchmark: E2M1-ZPack vs Raw MXFP4 & Bernstein-L2 Bit-Plane W1...\n");
+
+    const int E_pool = 72;
+    const int N_mid  = 4096;
+    const int K_lat  = 768;
+    const int max_cnt_stride = 16;
+    const int KG     = N_mid / 32;
+    const size_t w1_exp_bytes = static_cast<size_t>(N_mid) * (K_lat / 2);
+    const size_t s1_exp_bytes = static_cast<size_t>(N_mid) * (K_lat / 32);
+
+    // Realistic M=16, TOP_K=6 -> 96 slots across U=72 unique experts:
+    //   54 experts with cnt=1, 13 with cnt=2, 4 with cnt=3, 1 with cnt=4 -> sum = 54+26+12+4 = 96!
+    const int M = 16, TOP_K = 6, U16 = 72;
+    std::vector<int32_t> h_u_exp(U16), h_u_cnt(U16), h_u_toks(U16 * max_cnt_stride, 0), h_u_slots(U16 * max_cnt_stride, 0);
+    int slot_cur = 0;
+    for (int u = 0; u < U16; ++u) {
+        const int cnt = (u < 1) ? 4 : ((u < 5) ? 3 : ((u < 18) ? 2 : 1));
+        h_u_exp[u] = u;
+        h_u_cnt[u] = cnt;
+        for (int c = 0; c < cnt; ++c) {
+            h_u_toks[u * max_cnt_stride + c]  = slot_cur % M;
+            h_u_slots[u * max_cnt_stride + c] = slot_cur;
+            ++slot_cur;
+        }
+    }
+    TEST_ASSERT(slot_cur == M * TOP_K, "Benchmark M=16 slot count mismatch");
+
+    // Generate activations & 72 distinct heavy-tailed MXFP4 experts (realistic ~2.9 bpw + ~85% ReLU^2 sparsity)
+    std::normal_distribution<float> norm(0.0f, 1.0f);
+    std::vector<float> h_x_f32(static_cast<size_t>(M) * K_lat);
+    std::vector<__half> h_x_h(static_cast<size_t>(M) * K_lat);
+    for (size_t i = 0; i < h_x_f32.size(); ++i) {
+        h_x_f32[i] = norm(rng);
+        h_x_h[i]   = __float2half_rn(h_x_f32[i]);
+        h_x_f32[i] = __half2float(h_x_h[i]);
+    }
+
+    uint8_t *d_w1_raw_slab = nullptr, *d_w1_bp_slab = nullptr, *d_s1_slab = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_w1_raw_slab, static_cast<size_t>(E_pool) * w1_exp_bytes));
+    CUDA_CHECK(cudaMalloc(&d_w1_bp_slab,  static_cast<size_t>(E_pool) * w1_exp_bytes));
+    CUDA_CHECK(cudaMalloc(&d_s1_slab,     static_cast<size_t>(E_pool) * s1_exp_bytes));
+
+    std::vector<const uint8_t*> h_w1_raw_ptrs(E_pool), h_w1_bp_ptrs(E_pool), h_s1_ptrs(E_pool);
+    std::vector<ZPackW1ExpertDesc> h_zpack(E_pool);
+    size_t total_zpack_payload = 0;
+
+    // Build 12 distinct expert weight patterns and replicate across 72 experts (distinct device buffers
+    // so L2 cache footprint matches real 72-expert DRAM streaming: 72 * 1.5 MiB = 108 MiB >> 24 MiB L2!)
+    std::vector<std::vector<uint8_t>> proto_w(12), proto_s(12);
+    for (int p = 0; p < 12; ++p) {
+        std::vector<float> xp(K_lat);
+        for (int d = 0; d < K_lat; ++d) xp[d] = h_x_f32[static_cast<size_t>(p % M) * K_lat + d];
+        generate_laplacian_mxfp4_expert(rng, N_mid, K_lat, 0.60, proto_w[p], proto_s[p], &xp, 0.55f);
+    }
+    for (int e = 0; e < E_pool; ++e) {
+        uint8_t* raw_e = d_w1_raw_slab + static_cast<size_t>(e) * w1_exp_bytes;
+        uint8_t* bp_e  = d_w1_bp_slab  + static_cast<size_t>(e) * w1_exp_bytes;
+        uint8_t* s1_e  = d_s1_slab     + static_cast<size_t>(e) * s1_exp_bytes;
+        CUDA_CHECK(cudaMemcpy(raw_e, proto_w[e % 12].data(), w1_exp_bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(bp_e,  proto_w[e % 12].data(), w1_exp_bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(s1_e,  proto_s[e % 12].data(), s1_exp_bytes, cudaMemcpyHostToDevice));
+        h_w1_raw_ptrs[e] = raw_e;
+        h_w1_bp_ptrs[e]  = bp_e;
+        h_s1_ptrs[e]     = s1_e;
+        CUDA_CHECK(encode_w1_mxfp4_to_zpack_v12(raw_e, N_mid, K_lat, h_zpack[e]));
+        total_zpack_payload += h_zpack[e].payload_bytes;
+    }
+    CUDA_CHECK(repack_w1_mxfp4_to_split_bitplane_v10(d_w1_bp_slab, E_pool, N_mid, K_lat));
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    const uint8_t **d_w1_raw_ptrs, **d_w1_bp_ptrs, **d_s1_ptrs;
+    ZPackW1ExpertDesc* d_zpack = nullptr;
+    int32_t *d_num_u, *d_u_exp, *d_u_cnt, *d_u_toks, *d_u_slots;
+    __half *d_x, *d_h;
+    uint32_t *d_nz;
+
+    CUDA_CHECK(cudaMalloc(&d_w1_raw_ptrs, E_pool * sizeof(uint8_t*)));
+    CUDA_CHECK(cudaMalloc(&d_w1_bp_ptrs,  E_pool * sizeof(uint8_t*)));
+    CUDA_CHECK(cudaMalloc(&d_s1_ptrs,     E_pool * sizeof(uint8_t*)));
+    CUDA_CHECK(cudaMalloc(&d_zpack,       E_pool * sizeof(ZPackW1ExpertDesc)));
+    CUDA_CHECK(cudaMalloc(&d_num_u,       sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_u_exp,       U16 * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_u_cnt,       U16 * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_u_toks,      U16 * max_cnt_stride * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_u_slots,     U16 * max_cnt_stride * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_x,           h_x_h.size() * sizeof(__half)));
+    CUDA_CHECK(cudaMalloc(&d_h,           static_cast<size_t>(M * TOP_K) * N_mid * sizeof(__half)));
+    CUDA_CHECK(cudaMalloc(&d_nz,          static_cast<size_t>(M * TOP_K) * KG * sizeof(uint32_t)));
+
+    CUDA_CHECK(cudaMemcpy(d_w1_raw_ptrs, h_w1_raw_ptrs.data(), E_pool * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w1_bp_ptrs,  h_w1_bp_ptrs.data(),  E_pool * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_s1_ptrs,     h_s1_ptrs.data(),     E_pool * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_zpack,       h_zpack.data(),       E_pool * sizeof(ZPackW1ExpertDesc), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_num_u,       &U16,                 sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_u_exp,       h_u_exp.data(),       U16 * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_u_cnt,       h_u_cnt.data(),       U16 * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_u_toks,      h_u_toks.data(),      h_u_toks.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_u_slots,     h_u_slots.data(),     h_u_slots.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_x,           h_x_h.data(),         h_x_h.size() * sizeof(__half), cudaMemcpyHostToDevice));
+
+    cudaEvent_t ev0, ev1;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+    auto time_ms = [&](auto fn, int warmup = 4, int iters = 30) -> float {
+        for (int i = 0; i < warmup; ++i) fn();
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaEventRecord(ev0));
+        for (int i = 0; i < iters; ++i) fn();
+        CUDA_CHECK(cudaEventRecord(ev1));
+        CUDA_CHECK(cudaEventSynchronize(ev1));
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+        return ms / static_cast<float>(iters);
+    };
+
+    const float ms_raw = time_ms([&]() {
+        CUDA_CHECK(launch_moe_w1_v11_m9_16_hybrid_list(
+            nullptr, d_w1_raw_ptrs, d_s1_ptrs,
+            d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots,
+            d_x, d_h, M, max_cnt_stride, N_mid, K_lat,
+            0.0f, 0.0f, 16.0f, nullptr, nullptr, nullptr, 0, true, nullptr, d_nz, false));
+    });
+    const float ms_bp = time_ms([&]() {
+        CUDA_CHECK(launch_moe_w1_v11_m9_16_hybrid_list(
+            d_w1_bp_ptrs, d_w1_raw_ptrs, d_s1_ptrs,
+            d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots,
+            d_x, d_h, M, max_cnt_stride, N_mid, K_lat,
+            0.45f, 0.0f, 16.0f, nullptr, nullptr, nullptr, 0, true, nullptr, d_nz, false,
+            3.35f, true));
+    });
+    const float ms_zpack = time_ms([&]() {
+        CUDA_CHECK(launch_moe_w1_v12_zpack_dedup(
+            d_zpack, d_s1_ptrs,
+            d_num_u, d_u_exp, d_u_cnt, d_u_toks, d_u_slots,
+            d_x, d_h, M, max_cnt_stride, N_mid, K_lat,
+            16.0f, nullptr, nullptr, 0, nullptr, d_nz, false));
+    });
+
+    const double raw_bytes_tot   = static_cast<double>(U16) * static_cast<double>(w1_exp_bytes + s1_exp_bytes);
+    const double zpack_bytes_tot = static_cast<double>(total_zpack_payload) +
+                                   static_cast<double>(U16) * static_cast<double>(N_mid * (sizeof(uint4) + sizeof(uint32_t)) + s1_exp_bytes);
+    const double raw_mb   = raw_bytes_tot / (1024.0 * 1024.0);
+    const double zpack_mb = zpack_bytes_tot / (1024.0 * 1024.0);
+    std::printf("  [M=16, U=72, 4096x768] Footprint: Raw=%.1f MiB | ZPack=%.1f MiB (-%.1f%% DRAM)\n",
+                raw_mb, zpack_mb, 100.0 * (1.0 - zpack_mb / raw_mb));
+    std::printf("  [M=16, U=72] Raw-MXFP4=%.3f ms (%.1f GB/s) | Bernstein-BP=%.3f ms (%.2fx vs Raw) | ZPack-Exact=%.3f ms (%.1f GB/s eff, %.2fx vs Raw, %.2fx vs BP)\n",
+                ms_raw,   raw_bytes_tot / (ms_raw * 1e6),
+                ms_bp,    ms_raw / std::fmax(ms_bp, 1e-6f),
+                ms_zpack, zpack_bytes_tot / (ms_zpack * 1e6),
+                ms_raw / std::fmax(ms_zpack, 1e-6f),
+                ms_bp / std::fmax(ms_zpack, 1e-6f));
+
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    for (int e = 0; e < E_pool; ++e) free_zpack_w1_expert_v12(h_zpack[e]);
+    cudaFree(d_w1_raw_slab); cudaFree(d_w1_bp_slab); cudaFree(d_s1_slab);
+    cudaFree(d_w1_raw_ptrs); cudaFree(d_w1_bp_ptrs); cudaFree(d_s1_ptrs); cudaFree(d_zpack);
+    cudaFree(d_num_u); cudaFree(d_u_exp); cudaFree(d_u_cnt); cudaFree(d_u_toks); cudaFree(d_u_slots);
+    cudaFree(d_x); cudaFree(d_h); cudaFree(d_nz);
+}
+
 int main() {
     std::printf("=== spark.cu v12: E2M1-ZPack + Bernstein-L2 3-Stage Bit-Plane W1 Test ===\n");
     std::mt19937 rng(20261229u);
     test_e2m1_zpack_roundtrip_and_bpw(rng);
     test_zpack_dedup_and_bernstein_w1(rng);
+    bench_zpack_vs_hybrid_w1(rng);
     std::printf("ALL V12 E2M1-ZPACK & BERNSTEIN-L2 TESTS PASSED!\n");
     return 0;
 }

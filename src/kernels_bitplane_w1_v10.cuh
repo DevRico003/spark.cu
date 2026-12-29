@@ -334,24 +334,25 @@ __device__ __forceinline__ __half2 bpw1_hfma2_abs_word8(
     return acc;
 }
 
-// Stage 1 Hardware Exact MMSE Coarse Unpack (v12 Bernstein-L2 Upgrade):
-//   Replaces b2=1 midpoint 4.00f -> 3.75f (exact MMSE mean of {2, 3, 4, 6}):
+// Stage 1 Hardware Exact Heavy-Tailed MMSE Coarse Unpack (v12 Bernstein-L2 Polish):
+//   Heavy-tailed MXFP4 weights have ~43% zeros, so E[|w||b2=0] ~= 0.38 and E[|w||b2=1] ~= 3.09
+//   (using uniform midpoints 0.75/3.75 creates a large negative bias on negative rows!).
 //     lo = e2m1(b3, b2, 0, 0) in {+/-0.0, +/-2.0}
 //     hi = e2m1(b3, b2, 1, 1) in {+/-1.5, +/-6.0}
-//     w_sum2   = hi + 0.75 * lo = 2 * w_mmse in {+/-1.5, +/-7.5} (exact FP16!)
-//       -> 0.5 * w_sum2 = +/-0.75 (b2=0), +/-3.75 (b2=1)
-//     w_abs_lo = |lo|           in {0.0, 2.0}                   (exact FP16!)
+//     w_sum4   = hi + 3.0 * lo = 4 * w_mmse in {+/-1.5, +/-12.0} (exact FP16, 1 hfma2!)
+//       -> 0.25 * w_sum4 = +/-0.375 (b2=0), +/-3.00 (b2=1)
+//     w_abs_lo = |lo|          in {0.0, 2.0}                    (exact FP16!)
 //       -> dot(w_abs_lo, x^2) = 2 * sum_{b2=1} x_i^2
 __device__ __forceinline__ void bpw1_unpack_coarse_mmse_word8(
-    uint32_t w_hi_word, __half2 (&w_sum2)[4], __half2 (&w_abs_lo)[4]) {
+    uint32_t w_hi_word, __half2 (&w_sum4)[4], __half2 (&w_abs_lo)[4]) {
     using chonk::kernels::unpack_e2m1x2_h2;
-    const __half2 k075 = __float2half2_rn(0.75f);
+    const __half2 k300 = __float2half2_rn(3.0f);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const uint8_t b_lo = static_cast<uint8_t>((w_hi_word >> (j * 8)) & 0xFFu);
         const __half2 lo   = unpack_e2m1x2_h2(b_lo);
         const __half2 hi   = unpack_e2m1x2_h2(static_cast<uint8_t>(b_lo | 0x33u));
-        w_sum2[j]          = __hfma2(lo, k075, hi);
+        w_sum4[j]          = __hfma2(lo, k300, hi);
         w_abs_lo[j]        = bpw1_habs2(lo);
     }
 }
@@ -1311,10 +1312,12 @@ __device__ __forceinline__ void bpw1_s97_stage2_blk_2tok_ptrs(
 }
 
 // ============================================================================
-// 3c. V12 Bernstein-L2 3-Stage Bit-Plane Helpers (3.75f MMSE midpoint + sXSqSum)
-//     Exact per-block residual variance:
-//       Var(Delta y_b) = s_b^2 * ( (5/16) * sum_{b2=0} x_i^2 + (35/16) * sum_{b2=1} x_i^2 )
-//                      = s_b^2 * ( (5/16) * sXSqSum[c][b] + (15/16) * dot(|w_lo|, x^2) )
+// 3c. V12 Bernstein-L2 3-Stage Bit-Plane Helpers (0.375/3.00 MMSE + Hoeffding Sub-Gaussian L2)
+//     Distribution-safe per-block Hoeffding sub-Gaussian residual variance:
+//       b2=0 in [0, 1.5] -> (1.5)^2 / 4 = 9/16 = 0.5625
+//       b2=1 in [2, 6.0] -> (4.0)^2 / 4 = 4.0000
+//       Var(Delta y_b) = s_b^2 * ( 0.5625 * sum_{b2=0} x_i^2 + 4.0 * sum_{b2=1} x_i^2 )
+//                      = s_b^2 * ( 0.5625 * sXSqSum[c][b] + 1.71875 * dot(|w_lo|, x^2) )
 //     where |w_lo| = 0 for b2=0 and 2.0 for b2=1.
 // ============================================================================
 
@@ -1338,12 +1341,13 @@ __device__ __forceinline__ void bpw1_s96_stage0_bernstein_1tok(
         yd = bpw1_hfma2_word8(ws, sX0[w * 24 + blk], yd);
     }
     const float2 yf = __half22float2(yd);
-    // w_sgn = +/-2.0 -> 0.75 * dot(w_sgn, x) = 1.5 * sum(sign * x); E[(|w|-1.5)^2] = 4.0625
-    y_sign   = fmaf(0.75f * (yf.x + yf.y), sc, y_sign);
-    var_sign = fmaf(sc * sc, 4.0625f * x_sq_sum, var_sign);
+    // w_sgn = +/-2.0 -> 0.375 * dot(w_sgn, x) = 0.75 * sum(sign * x) (matches heavy-tailed E[|w|]~=0.73,
+    // zero negative bias on negative rows!); conservative sub-Gaussian variance 4.5 (> 3.6875 exact uniform)
+    y_sign   = fmaf(0.375f * (yf.x + yf.y), sc, y_sign);
+    var_sign = fmaf(sc * sc, 4.5f * x_sq_sum, var_sign);
 }
 
-// Stage-1 Bernstein-L2 Block Helper (1 token, 3.75f MMSE midpoint):
+// Stage-1 Bernstein-L2 Block Helper (1 token, 0.375/3.00 MMSE + Hoeffding L2 variance):
 __device__ __forceinline__ void bpw1_s96_stage1_bernstein_1tok(
     uint32_t p0, uint32_t p1, float sc, float x_sq_sum,
     const uint4* __restrict__ sX0, int blk,
@@ -1367,9 +1371,9 @@ __device__ __forceinline__ void bpw1_s96_stage1_bernstein_1tok(
     const float2 vf = __half22float2(v_hi);
     const float v_hi_f = vf.x + vf.y; // = 2 * sum_{b2=1} x_i^2
     const float blk_var = isfinite(v_hi_f)
-        ? fmaf(0.9375f, v_hi_f, 0.3125f * x_sq_sum) // 5/16 sum_{b2=0} x^2 + 35/16 sum_{b2=1} x^2
-        : (2.1875f * x_sq_sum);                     // overflow-safe upper bound (35/16 * sum x^2)
-    y_tot   = fmaf(0.5f * (yf.x + yf.y), sc, y_tot);
+        ? fmaf(1.71875f, v_hi_f, 0.5625f * x_sq_sum) // 9/16 sum_{b2=0} x^2 + 4.0 sum_{b2=1} x^2
+        : (4.0f * x_sq_sum);                         // overflow-safe upper bound
+    y_tot   = fmaf(0.25f * (yf.x + yf.y), sc, y_tot);
     var_tot = fmaf(sc * sc, blk_var, var_tot);
 }
 
@@ -1405,16 +1409,16 @@ __device__ __forceinline__ void bpw1_s96_stage1_bernstein_2tok(
         const float2 yf = __half22float2(y0);
         const float2 vf = __half22float2(v0);
         const float vh  = vf.x + vf.y;
-        const float bv  = isfinite(vh) ? fmaf(0.9375f, vh, 0.3125f * x_sq0) : (2.1875f * x_sq0);
-        y0_tot = fmaf(0.5f * (yf.x + yf.y), sc, y0_tot);
+        const float bv  = isfinite(vh) ? fmaf(1.71875f, vh, 0.5625f * x_sq0) : (4.0f * x_sq0);
+        y0_tot = fmaf(0.25f * (yf.x + yf.y), sc, y0_tot);
         v0_tot = fmaf(sc2, bv, v0_tot);
     }
     {
         const float2 yf = __half22float2(y1);
         const float2 vf = __half22float2(v1);
         const float vh  = vf.x + vf.y;
-        const float bv  = isfinite(vh) ? fmaf(0.9375f, vh, 0.3125f * x_sq1) : (2.1875f * x_sq1);
-        y1_tot = fmaf(0.5f * (yf.x + yf.y), sc, y1_tot);
+        const float bv  = isfinite(vh) ? fmaf(1.71875f, vh, 0.5625f * x_sq1) : (4.0f * x_sq1);
+        y1_tot = fmaf(0.25f * (yf.x + yf.y), sc, y1_tot);
         v1_tot = fmaf(sc2, bv, v1_tot);
     }
 }
@@ -1458,8 +1462,8 @@ __device__ __forceinline__ void bpw1_s96_stage1_bernstein_4tok(
             const float2 vf = __half22float2(v[c]);
             const float vh  = vf.x + vf.y;
             const float xsq = sXSqSum[c][blk];
-            const float bv  = isfinite(vh) ? fmaf(0.9375f, vh, 0.3125f * xsq) : (2.1875f * xsq);
-            y_tot[c]   = fmaf(0.5f * (yf.x + yf.y), sc, y_tot[c]);
+            const float bv  = isfinite(vh) ? fmaf(1.71875f, vh, 0.5625f * xsq) : (4.0f * xsq);
+            y_tot[c]   = fmaf(0.25f * (yf.x + yf.y), sc, y_tot[c]);
             var_tot[c] = fmaf(sc2, bv, var_tot[c]);
         }
     }
@@ -4536,11 +4540,12 @@ __global__ void __launch_bounds__(128, 6) moe_w1_v11_m9_16_hybrid_list_kernel(
     const int32_t* __restrict__ d_n_mid_alive      = nullptr,
     uint32_t* __restrict__ d_h_nz_mask_out         = nullptr,
     uint32_t pdl_mode                              = 0u,
-    float z_sigma                                  = 3.0f,
+    float z_sigma                                  = 3.35f,
     bool enable_stage0_c1                          = true) {
 
     (void)M_tokens; (void)K_lat; (void)W1_bp_ptrs;
     (void)c_conf; (void)tau_z; (void)d_skip_stats; (void)d_h_nz_mask_out;
+    (void)z_sigma; (void)enable_stage0_c1;
 
     bpw1_pdl_wait(pdl_mode);
 
@@ -4561,8 +4566,8 @@ __global__ void __launch_bounds__(128, 6) moe_w1_v11_m9_16_hybrid_list_kernel(
 
     const bool do_stage1     = (c_conf > 0.0f && c_conf < 50.0f);
     const bool use_bernstein = do_stage1 && (c_conf < 1.0f);
-    const float z_bern       = (z_sigma > 0.0f) ? z_sigma : fmaxf(2.75f, 6.5f * c_conf);
-    const float z_s0_bern    = z_bern + 0.75f;
+    const float z_bern       = (z_sigma > 0.0f) ? z_sigma : fmaxf(3.35f, 6.5f * c_conf);
+    const float z_s0_bern    = fmaxf(3.50f, z_bern + 0.15f);
     const float c_eff        = (c_conf >= 1.0f) ? (c_conf * 1.008f) : c_conf;
     const float eps_e        = (c_conf >= 1.0f) ? 1e-5f : 0.0f;
     const float c_e_scale    = 0.625f * c_eff;
@@ -4650,7 +4655,8 @@ __global__ void __launch_bounds__(128, 6) moe_w1_v11_m9_16_hybrid_list_kernel(
     const int b1 = lane + 8;
     const int b2 = lane + 16;
     (void)m4; (void)b0; (void)b1; (void)b2;
-    (void)do_stage1; (void)eps_e; (void)c_e_scale; (void)c_b_scale;
+    (void)do_stage1; (void)use_bernstein; (void)z_bern; (void)z_s0_bern;
+    (void)eps_e; (void)c_e_scale; (void)c_b_scale;
 
     bool pdl_launched = false;
 
@@ -5602,7 +5608,7 @@ inline cudaError_t launch_moe_w1_v11_m9_16_hybrid_list(
     const int32_t*         d_n_mid_alive      = nullptr,
     uint32_t*              d_h_nz_mask_out    = nullptr,
     bool                   enable_pdl         = false,
-    float                  z_sigma            = 3.0f,
+    float                  z_sigma            = 3.35f,
     bool                   enable_stage0_c1   = true) {
 
     if (M < 1 || M > 16 || K_lat != kBitplaneKLat || N_mid <= 0) return cudaErrorInvalidValue;
@@ -6727,6 +6733,7 @@ __global__ void __launch_bounds__(128, 6) encode_e2m1_zpack_pass1_kernel(
                     const uint32_t cd = zpack_extract_desc5_u4(meta, sb * 4 + sub);
                     uint8_t m = 0u, b = 0u;
                     zpack_unpack_desc5(cd, m, b);
+                    (void)m;
                     sd |= (cd << (sub * 5));
                     sb_bytes += static_cast<uint32_t>(b);
                 }
@@ -6778,6 +6785,7 @@ __global__ void __launch_bounds__(128, 6) encode_e2m1_zpack_kernel(
     for (int k = 0; k < 3; ++k) {
         uint8_t mode = 0u;
         zpack_encode_block32_words(raw_row[lane * 3 + k], words[k], mode, nb[k]);
+        (void)mode;
         my_bytes += static_cast<uint32_t>(nb[k]);
     }
 
@@ -6952,6 +6960,7 @@ __global__ void __launch_bounds__(128, 6) moe_w1_v12_zpack_dedup_kernel(
     __shared__ int32_t  s_slot[4];
     __shared__ alignas(16) uint4    sX[4][96];        // 6,144 B (chunk of <=4 tokens, high occupancy!)
     __shared__ uint32_t s_nz_part[4][4];              //    64 B
+    (void)warp; (void)wlane; (void)s_nz_part;
 
     // Chunk each unique expert into <= 4-token slices so registers & SMEM stay minimal (0 spills!)
     if (tid == 0) {
