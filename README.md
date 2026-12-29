@@ -5,14 +5,26 @@
 This branch builds on upstream tag `v12.0.0` at `ec12ece`.
 Use `--preset v12-lossless` for fixed expert routing or `--preset v12-crown`
 for adaptive expert routing. Keep the model, EAGLE-3 draft weights, sampling
-options, image cache and batch settings fixed when comparing them. The guarded
-path uses the batched target candidates even at concurrency one.
-It bypasses solo DFlash2. If any slot needs a guard, the whole batch
-uses the checked path even when batched DFlash2 is enabled. Run
+options, image cache and batch settings fixed when comparing them. Run
 `make test_host TEKKEN_JSON=/path/to/tekken.json` before building on a Spark.
-The upstream performance figures
-and precision claims for the unguarded path do not qualify this fork.
-Omit all guard fields and restart with the previous binary to roll back.
+Upstream benchmarks describe the unguarded path.
+
+### Test guarded DFlash2
+
+The default path checks speculative EAGLE-3 tokens. To opt in to guarded
+DFlash2, pass `--dflash /path/to/drafter --dflash-block 16` alongside
+the EAGLE-3 weights and set `SPARK_V12_BATCH_DFLASH=1`. The linear solo
+and batched paths validate each emitted token. A changed token ends the
+verified prefix. The engine discards dependent proposals. Ineligible
+requests use the regular guarded path. A reused slot starts with cleared
+draft state.
+
+Set `SPARK_GUARDED_DFLASH_STATS=1` and check for `[guarded-dflash]`
+messages on actual requests. Loading the draft weights alone does not
+demonstrate that the path ran. Compare complete tool arguments, usage
+counters, truncation and time with identical inputs. To return to
+guarded EAGLE-3, restart without these flags or the DFlash2 weights.
+For a full rollback, omit the guard fields and restart the earlier binary.
 
 ## Optional unique keys for function arguments
 

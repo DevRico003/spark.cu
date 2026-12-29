@@ -6,6 +6,7 @@
 #include "scheduler.hpp"
 #include "tool_key_filter.hpp"
 #include "tool_envelope.hpp"
+#include "guarded_dflash.hpp"
 #include <limits>
 #include "suffix_automaton.hpp"
 #include "batched_suffix.hpp"
@@ -228,6 +229,34 @@ static bool guard_tool_token(
     }
     ++out.tool_key_resamples;
     return filter.accept(tok, chosen);
+}
+
+static int guard_dflash_tokens(
+    sparkcu::ToolKeyFilter& filter, sparkcu::ToolEnvelope& envelope, const chonk::TekkenTokenizer& tok,
+    int32_t* emitted, int count, const int32_t* ids, const float* vals, const chonk::SamplingParams& sp,
+    std::mt19937_64& rng, chonk::BatchStepOutput& out, chonk::NemoChonkEngine& engine, int slot) {
+    return sparkcu::guarded_dflash_prefix(filter, envelope, tok.special(), emitted, count, ids, vals, out,
+        [&](int32_t& token, const int32_t* row_ids, const float* row_vals, int row) {
+            return guard_tool_token(filter, tok, token, row_ids, row_vals, sp, rng, out, engine, slot, row);
+        });
+}
+
+static void log_guarded_dflash(int batch, int guarded, int emitted) {
+    static const bool enabled = env_bool("SPARK_GUARDED_DFLASH_STATS", false);
+    if (!enabled || !guarded) return;
+    struct Counts {
+        uint64_t rounds = 0, slots = 0, tokens = 0;
+    };
+    static thread_local Counts paths[2];
+    auto& count = paths[batch > 1];
+    ++count.rounds;
+    count.slots += guarded;
+    count.tokens += emitted;
+    if (count.rounds == 1 || count.rounds % 100 == 0) {
+        std::fprintf(stderr, "[guarded-dflash] path=%s rounds=%llu slots=%llu emitted=%llu\n",
+                     batch > 1 ? "batch" : "solo", static_cast<unsigned long long>(count.rounds),
+                     static_cast<unsigned long long>(count.slots), static_cast<unsigned long long>(count.tokens));
+    }
 }
 
 // Mathematically 100% Exact Lossless Leviathan Theorem 1 Speculative Rejection Sampling
@@ -2289,7 +2318,9 @@ public:
         //   V10.6 Unified Dual-Drafter Router: starts greedy C=1 in EAGLE-3 DynMorph (faster on prose/code!)
         //   and seamlessly promotes to DFlash2 B=16 on structured/high-acceptance bursts (and demotes back)!
         // ====================================================================
-        if (fast_solo && eng_.dflash_loaded()) {
+        const bool guarded_solo = B == 1 && active_slots[0].sampling.tool_keys &&
+                                  slots_[active_slots[0].slot_id].key_filter && eng_.dflash_batch_enabled();
+        if ((fast_solo || guarded_solo) && eng_.dflash_loaded()) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
             const int max_rem = effective_max_emit_tokens(sd);
@@ -2306,7 +2337,7 @@ public:
             static const float df_tree_prob = env_float("SPARK_V11_TREE_DFLASH_PROB", 0.55f);
             static const int df_tree_max_forks = std::max(1, std::min(4, env_int("SPARK_V11_TREE_DFLASH_MAX_FORKS", 3)));
             static const float df_tree_struct_bypass_ema = env_float("SPARK_V11_TREE_STRUCT_BYPASS_EMA", 6.0f);
-            const bool hybrid_dflash = (df_hybrid_env && ss.use_mtp && eng_.options().load_mtp &&
+            const bool hybrid_dflash = (!guarded_solo && df_hybrid_env && ss.use_mtp && eng_.options().load_mtp &&
                                         mtp_depth_ >= 3 && eng_.options().v10_dyn_morph &&
                                         sd.sampling.temperature <= 0.0f &&
                                         eng_.options().spec_tree_nodes == 0 && !eng_.options().mtp_while &&
@@ -2320,7 +2351,11 @@ public:
                 : std::min({df_target_B, df_B_cfg, max_rem, kv_avail + 1});
             const bool allow_df_now = (!hybrid_dflash || ss.prefer_dflash ||
                                        (v12_multistem && ss.dflash_cooldown == 0));
-            if (allow_df_now && !sd.force_close_think && sd.think_end_logit_bias <= 0.0f &&
+            // Pending batch taps live in a different buffer. Fall back until the solo cache aligns.
+            const bool solo_ready = !guarded_solo ||
+                (ss.dflash_pending_ingest == 0 && ss.dflash_staged_taps == 0 &&
+                 df_B <= eng_.gdp_rollback_capacity(sd.slot_id) && sd.kv_pos + df_B < eng_.options().max_seq_len);
+            if (solo_ready && allow_df_now && !sd.force_close_think && sd.think_end_logit_bias <= 0.0f &&
                 df_B >= 2 && eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps)) {
                 if (ss.dflash_staged_taps > 0) {
                     eng_.dflash_flush_staged_taps(
@@ -2336,13 +2371,18 @@ public:
                 int     win_path[16] = {};
                 for (int j = 0; j < 16; ++j) win_path[j] = j;
                 int n_acc = 0;
-                const bool use_tree_now =
+                // Guard row indices must match the linear target prefix.
+                const bool use_tree_now = !guarded_solo && (
                     (v12_multistem && df_B >= 4) ||
                     (df_tree_v11 && df_B >= 4 &&
                      ss.dflash_probe_rounds == 0 && !ss.dflash_json_burst &&
-                     !(df_B >= 16 && df_tree_struct_bypass_ema > 0.0f && ss.dflash_ema_acc >= df_tree_struct_bypass_ema));
+                     !(df_B >= 16 && df_tree_struct_bypass_ema > 0.0f && ss.dflash_ema_acc >= df_tree_struct_bypass_ema)));
                 bool used_eagle_alt_now = false;
                 const auto df_t0 = std::chrono::steady_clock::now();
+                const size_t linear_candidates = (!use_tree_now && (guarded_solo || sd.sampling.temperature > 0.0f))
+                    ? static_cast<size_t>(df_B) * 512 : 0;
+                std::vector<int32_t> linear_ids(linear_candidates);
+                std::vector<float> linear_vals(linear_candidates);
 
                 if (use_tree_now) {
                     int8_t node_parents[16] = {};
@@ -2485,26 +2525,25 @@ public:
                     eng_.step_dflash_fused_c1(
                         sd.slot_id, sd.last_token, sd.kv_pos, ss.dflash_pending_ingest, df_B, 0.0f, 0ULL,
                         ss.allow_shortlist, verify_toks, target_toks,
-                        nullptr, nullptr, nullptr, nullptr, &df_conf);
+                        nullptr, nullptr, guarded_solo ? linear_ids.data() : nullptr,
+                        guarded_solo ? linear_vals.data() : nullptr, &df_conf);
                     while (n_acc < K && target_toks[n_acc] == verify_toks[n_acc + 1]) ++n_acc;
                     for (int j = 0; j < n_acc; ++j) emitted[j] = verify_toks[j + 1];
                     emitted[n_acc] = target_toks[n_acc];
                 } else {
                     int32_t df_cand_ids[kMaxV * 32];
                     float   df_cand_probs[kMaxV * 32];
-                    std::vector<int32_t> t_ids(static_cast<size_t>(df_B) * 512);
-                    std::vector<float>   t_vals(static_cast<size_t>(df_B) * 512);
                     const uint64_t rseed = ss.rng();
                     eng_.step_dflash_fused_c1(
                         sd.slot_id, sd.last_token, sd.kv_pos, ss.dflash_pending_ingest, df_B,
                         sd.sampling.temperature, rseed, ss.allow_shortlist,
                         verify_toks, target_toks, df_cand_ids, df_cand_probs,
-                        t_ids.data(), t_vals.data(), &df_conf);
+                        linear_ids.data(), linear_vals.data(), &df_conf);
 
                     std::vector<std::pair<int32_t, float>> probs;
                     probs.reserve(512);
                     for (int j = 0; j < K; ++j) {
-                        build_top512_probs(t_ids.data() + j * 512, t_vals.data() + j * 512, sd.sampling, probs);
+                        build_top512_probs(linear_ids.data() + j * 512, linear_vals.data() + j * 512, sd.sampling, probs);
                         int32_t chosen = 0;
                         if (spec_verify_stochastic_draft_k(
                                 probs, df_cand_ids + j * 32, df_cand_probs + j * 32,
@@ -2517,7 +2556,7 @@ public:
                         }
                     }
                     if (n_acc == K) {
-                        build_top512_probs(t_ids.data() + K * 512, t_vals.data() + K * 512, sd.sampling, probs);
+                        build_top512_probs(linear_ids.data() + K * 512, linear_vals.data() + K * 512, sd.sampling, probs);
                         emitted[K] = sample_from_probs(probs, ss.rng);
                     }
                 }
@@ -2530,6 +2569,19 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                chonk::BatchStepOutput bo{};
+                bo.slot_id = sd.slot_id;
+                if (guarded_solo) {
+                    n_emit = guard_dflash_tokens(*ss.key_filter, ss.envelope, tok_, emitted, n_emit,
+                        linear_ids.data(), linear_vals.data(), sd.sampling, ss.rng, bo, eng_, sd.slot_id);
+                    log_guarded_dflash(1, 1, bo.tool_key_failed ? 0 : n_emit);
+                    if (bo.tool_key_failed) {
+                        eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, df_B);
+                        results[0] = bo;
+                        return results;
+                    }
+                    n_acc = std::min(n_acc, n_emit - 1);
+                }
                 ss.observe_content_hint(tok_, emitted, n_emit);
                 if (ss.content_hint.json_promote_pending) {
                     ss.content_hint.json_promote_pending = false;
@@ -2554,7 +2606,13 @@ public:
                 }
                 ss.dflash_pending_ingest = n_emit;
                 static const int probe_sum_limit = env_int("SPARK_HYBRID_PROBE_SUM", 2);
-                if (v11_df_router || v12_evict || v12_multistem) {
+                if (guarded_solo) {
+                    // Finish the solo ingest before another request can reuse the tap buffer.
+                    eng_.dflash_ingest_from_last_taps(sd.slot_id, n_emit, sd.kv_pos);
+                    ss.dflash_pending_ingest = 0;
+                    ss.n_sync = n_emit;
+                    for (int j = 0; j < n_emit; ++j) ss.sync_toks[j] = emitted[j];
+                } else if (v11_df_router || v12_evict || v12_multistem) {
                     if (hybrid_dflash || (v12_multistem && ss.use_mtp && eng_.options().load_mtp)) {
                         // Keep EAGLE-3 verify hidden/taps & sync_toks warm for instant demotion or EAGLE-3 d0 alt-arm!
                         ss.n_sync = n_emit;
@@ -2650,8 +2708,6 @@ public:
                 eng_.update_slot_draft_context(sd.slot_id, emitted, n_emit);
                 ss.last_hidden_row = n_emit - 1;
 
-                chonk::BatchStepOutput bo;
-                bo.slot_id = sd.slot_id;
                 bo.token_id = emitted[0];
                 bo.mtp_proposed = K;
                 bo.mtp_accepted = std::min(n_acc, n_emit - 1);
@@ -3345,8 +3401,7 @@ public:
             bool can_batch_dflash = (df_blk >= 2 && B * df_blk <= chonk::NemoChonkEngine::kMaxDflashBatchM);
             for (int b = 0; b < B && can_batch_dflash; ++b) {
                 const auto& sd = active_slots[b];
-                // The batch verifier cannot veto invalid tool tokens. Keep guarded slots on MTP.
-                if (sd.sampling.tool_keys || sd.slot_id < 0 ||
+                if (sd.slot_id < 0 ||
                     sd.slot_id >= chonk::NemoChonkEngine::kMaxDflashBatchSlots ||
                     sd.kv_pos + df_blk >= eng_.options().max_seq_len ||
                     sd.kv_pos >= df_max_ctx ||
@@ -3361,8 +3416,10 @@ public:
                 chonk::NemoChonkEngine::DFlashBatchSlotIn  df_in[kMaxDfB]{};
                 chonk::NemoChonkEngine::DFlashBatchSlotOut df_out[kMaxDfB]{};
                 bool any_stoch = false;
-                for (int b = 0; b < B; ++b) {
-                    if (active_slots[b].sampling.temperature > 0.0f) any_stoch = true;
+                int guarded_slots = 0, guarded_emitted = 0;
+                for (const auto& sd : active_slots) {
+                    if (sd.sampling.temperature > 0.0f) any_stoch = true;
+                    if (sd.sampling.tool_keys) ++guarded_slots;
                 }
                 std::vector<int32_t> df_cids;
                 std::vector<float>   df_cprobs;
@@ -3371,6 +3428,9 @@ public:
                 if (any_stoch) {
                     df_cids.resize(static_cast<size_t>(B) * df_K * 32);
                     df_cprobs.resize(static_cast<size_t>(B) * df_K * 32);
+                }
+                // Greedy tool calls need target candidates only, with one row per verified input.
+                if (any_stoch || guarded_slots) {
                     t_cids.resize(static_cast<size_t>(B) * df_blk * 512);
                     t_cvals.resize(static_cast<size_t>(B) * df_blk * 512);
                 }
@@ -3397,6 +3457,8 @@ public:
                     if (sd.sampling.temperature > 0.0f) {
                         df_out[b].out_df_cand_ids   = df_cids.data() + static_cast<size_t>(b) * df_K * 32;
                         df_out[b].out_df_cand_probs = df_cprobs.data() + static_cast<size_t>(b) * df_K * 32;
+                    }
+                    if (sd.sampling.temperature > 0.0f || sd.sampling.tool_keys) {
                         df_out[b].out_t_cand_ids    = t_cids.data() + static_cast<size_t>(b) * df_blk * 512;
                         df_out[b].out_t_cand_vals   = t_cvals.data() + static_cast<size_t>(b) * df_blk * 512;
                     }
@@ -3454,9 +3516,22 @@ public:
                     n_emit = chonk::truncate_spec_emit_for_think_budget(
                         emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
 
-                    ss.observe_content_hint(tok_, emitted, n_emit);
+                    chonk::BatchStepOutput bo;
+                    bo.slot_id = sd.slot_id;
+                    if (ss.key_filter) {
+                        n_emit = guard_dflash_tokens(*ss.key_filter, ss.envelope, tok_, emitted, n_emit,
+                            df_out[b].out_t_cand_ids, df_out[b].out_t_cand_vals, sd.sampling,
+                            ss.rng, bo, eng_, sd.slot_id);
+                        if (!bo.tool_key_failed) guarded_emitted += n_emit;
+                    }
+                    // Row i consumes the previous token. Roll back all inputs after the last valid row.
                     cgb_acc[b]  = n_emit - 1;
                     cgb_mver[b] = df_blk;
+                    if (bo.tool_key_failed) {
+                        results[b] = bo;
+                        continue;
+                    }
+                    ss.observe_content_hint(tok_, emitted, n_emit);
                     ss.dflash_pending_ingest = n_emit;
                     ss.dflash_staged_taps    = 0;
                     for (int i = 0; i < n_emit; ++i) {
@@ -3468,8 +3543,6 @@ public:
                     ss.n_sync = n_emit;
                     ss.last_hidden_row = n_emit - 1;
 
-                    chonk::BatchStepOutput bo;
-                    bo.slot_id          = sd.slot_id;
                     bo.token_id         = emitted[0];
                     bo.mtp_proposed     = df_K;
                     bo.mtp_accepted     = std::min(n_acc, n_emit - 1);
@@ -3478,6 +3551,7 @@ public:
                     results[b] = bo;
                 }
                 eng_.commit_gdp_batch(B, slot_arr, cgb_acc, cgb_mver);
+                log_guarded_dflash(B, guarded_slots, guarded_emitted);
                 return results;
             }
         }

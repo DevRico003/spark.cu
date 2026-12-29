@@ -6153,6 +6153,7 @@ void NemoChonkEngine::free_slot(int slot) {
 
 void NemoChonkEngine::reset_slot(int slot, bool sync) {
     if (slot < 0 || slot >= kMaxBatchSlots) return;
+    dflash_batch_reset_slot(slot);
     if (dflash_cache_slot_ == slot) {
         dflash_cache_slot_ = -1;
         dflash_cache_ctx_len_ = 0;

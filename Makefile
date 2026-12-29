@@ -67,7 +67,7 @@ KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DI
 
 all: engine
 
-host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_scheduler $(BUILD_DIR)/test_suffix_automaton $(BUILD_DIR)/test_scratch_policy $(BUILD_DIR)/test_scratch_vram_budget $(BUILD_DIR)/test_json_min $(BUILD_DIR)/test_think_guard $(BUILD_DIR)/test_stop_sequences $(BUILD_DIR)/test_mtp_adaptive $(BUILD_DIR)/test_v11_env_chunk $(BUILD_DIR)/test_prefix_plan $(BUILD_DIR)/test_kv_headroom $(BUILD_DIR)/test_draft_context $(BUILD_DIR)/test_batched_suffix $(BUILD_DIR)/test_v12_evict $(BUILD_DIR)/test_v12_prefix_plan $(BUILD_DIR)/test_v12_sam_tree $(BUILD_DIR)/test_hybrid_radix_cache $(BUILD_DIR)/test_image_embed_cache $(BUILD_DIR)/test_json_prefix $(BUILD_DIR)/test_tool_key_schema $(BUILD_DIR)/unique_keys $(BUILD_DIR)/test_tool_key_filter
+host: $(BUILD_DIR)/test_guarded_dflash $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_scheduler $(BUILD_DIR)/test_suffix_automaton $(BUILD_DIR)/test_scratch_policy $(BUILD_DIR)/test_scratch_vram_budget $(BUILD_DIR)/test_json_min $(BUILD_DIR)/test_think_guard $(BUILD_DIR)/test_stop_sequences $(BUILD_DIR)/test_mtp_adaptive $(BUILD_DIR)/test_v11_env_chunk $(BUILD_DIR)/test_prefix_plan $(BUILD_DIR)/test_kv_headroom $(BUILD_DIR)/test_draft_context $(BUILD_DIR)/test_batched_suffix $(BUILD_DIR)/test_v12_evict $(BUILD_DIR)/test_v12_prefix_plan $(BUILD_DIR)/test_v12_sam_tree $(BUILD_DIR)/test_hybrid_radix_cache $(BUILD_DIR)/test_image_embed_cache $(BUILD_DIR)/test_json_prefix $(BUILD_DIR)/test_tool_key_schema $(BUILD_DIR)/unique_keys $(BUILD_DIR)/test_tool_key_filter
 
 cuda: bench engine
 
@@ -140,6 +140,9 @@ $(BUILD_DIR)/test_image_embed_cache: $(TEST_DIR)/test_image_embed_cache.cpp $(SR
 $(BUILD_DIR)/test_json_prefix: $(TEST_DIR)/test_json_prefix.cpp $(SRC_DIR)/json_prefix.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< $(LDFLAGS) -o $@
 
+$(BUILD_DIR)/test_guarded_dflash: $(TEST_DIR)/test_guarded_dflash.cpp $(SRC_DIR)/guarded_dflash.hpp $(SRC_DIR)/tool_envelope.hpp $(SRC_DIR)/tekken.hpp $(SRC_DIR)/think_guard.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $< $(LDFLAGS) -o $@
+
 $(BUILD_DIR)/test_tool_key_schema: $(TEST_DIR)/test_tool_key_schema.cpp $(SRC_DIR)/tool_key_schema.hpp $(SRC_DIR)/json_min.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< $(LDFLAGS) -o $@
 
@@ -204,12 +207,13 @@ $(BUILD_DIR)/test_stop_sequences: $(TEST_DIR)/test_stop_sequences.cpp $(SRC_DIR)
 
 TEKKEN_JSON ?= $(firstword $(wildcard ../meta/tekken.json) $(wildcard models/NemoChonk-Nano-95B-A7B-Preview/tekken.json))
 
-test_host: $(BUILD_DIR)/test_image_embed_cache $(BUILD_DIR)/test_json_prefix $(BUILD_DIR)/test_tool_key_schema $(BUILD_DIR)/unique_keys $(BUILD_DIR)/test_tool_key_filter $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_scheduler $(BUILD_DIR)/test_suffix_automaton $(BUILD_DIR)/test_prefix_plan $(BUILD_DIR)/test_kv_headroom $(BUILD_DIR)/test_draft_context $(BUILD_DIR)/test_batched_suffix $(BUILD_DIR)/test_mtp_adaptive $(BUILD_DIR)/test_v11_env_chunk $(BUILD_DIR)/test_scratch_policy $(BUILD_DIR)/test_scratch_vram_budget $(BUILD_DIR)/test_json_min $(BUILD_DIR)/test_think_guard $(BUILD_DIR)/test_stop_sequences $(BUILD_DIR)/test_v12_evict $(BUILD_DIR)/test_v12_prefix_plan $(BUILD_DIR)/test_v12_sam_tree $(BUILD_DIR)/test_hybrid_radix_cache
+test_host: $(BUILD_DIR)/test_guarded_dflash $(BUILD_DIR)/test_image_embed_cache $(BUILD_DIR)/test_json_prefix $(BUILD_DIR)/test_tool_key_schema $(BUILD_DIR)/unique_keys $(BUILD_DIR)/test_tool_key_filter $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_scheduler $(BUILD_DIR)/test_suffix_automaton $(BUILD_DIR)/test_prefix_plan $(BUILD_DIR)/test_kv_headroom $(BUILD_DIR)/test_draft_context $(BUILD_DIR)/test_batched_suffix $(BUILD_DIR)/test_mtp_adaptive $(BUILD_DIR)/test_v11_env_chunk $(BUILD_DIR)/test_scratch_policy $(BUILD_DIR)/test_scratch_vram_budget $(BUILD_DIR)/test_json_min $(BUILD_DIR)/test_think_guard $(BUILD_DIR)/test_stop_sequences $(BUILD_DIR)/test_v12_evict $(BUILD_DIR)/test_v12_prefix_plan $(BUILD_DIR)/test_v12_sam_tree $(BUILD_DIR)/test_hybrid_radix_cache
 	./$(BUILD_DIR)/test_loader
 	./$(BUILD_DIR)/test_suffix_automaton
 	./$(BUILD_DIR)/test_prefix_plan
 	./$(BUILD_DIR)/test_kv_headroom
 	./$(BUILD_DIR)/test_image_embed_cache
+	./$(BUILD_DIR)/test_guarded_dflash
 	./$(BUILD_DIR)/test_json_prefix
 	./$(BUILD_DIR)/test_tool_key_schema
 	./$(BUILD_DIR)/unique_keys
@@ -241,7 +245,7 @@ $(BUILD_DIR)/bench_mxfp4_fp8: $(TEST_DIR)/bench_mxfp4_fp8.cu $(KERNEL_HDRS) | $(
 $(BUILD_DIR)/bench_mxfp4_fp8_exact: $(TEST_DIR)/bench_mxfp4_fp8.cu $(KERNEL_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCC_EXACT) $< -o $@
 
-$(BUILD_DIR)/spark-cu: $(SRC_DIR)/image_embed_cache.hpp $(SRC_DIR)/tool_key_schema.hpp $(SRC_DIR)/tool_key_filter.hpp $(SRC_DIR)/tool_envelope.hpp $(SRC_DIR)/json_prefix.hpp $(SRC_DIR)/unique_keys.hpp $(SRC_DIR)/main.cpp $(SRC_DIR)/model.cu $(SRC_DIR)/vision.cu $(CORE_SRCS) $(HOST_SRCS) $(SRC_DIR)/model.hpp $(SRC_DIR)/tekken.hpp $(SRC_DIR)/http_server.hpp $(CORE_HDRS) $(KERNEL_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/spark-cu: $(SRC_DIR)/guarded_dflash.hpp $(SRC_DIR)/image_embed_cache.hpp $(SRC_DIR)/tool_key_schema.hpp $(SRC_DIR)/tool_key_filter.hpp $(SRC_DIR)/tool_envelope.hpp $(SRC_DIR)/json_prefix.hpp $(SRC_DIR)/unique_keys.hpp $(SRC_DIR)/main.cpp $(SRC_DIR)/model.cu $(SRC_DIR)/vision.cu $(CORE_SRCS) $(HOST_SRCS) $(SRC_DIR)/model.hpp $(SRC_DIR)/tekken.hpp $(SRC_DIR)/http_server.hpp $(CORE_HDRS) $(KERNEL_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $(SRC_DIR)/model.cu $(SRC_DIR)/vision.cu $(SRC_DIR)/main.cpp $(CORE_SRCS) $(HOST_SRCS) -lcublas -lcublasLt -o $@
 
 $(BUILD_DIR)/bench_prefill_v2: $(TEST_DIR)/bench_prefill_v2.cu $(KERNEL_HDRS) | $(BUILD_DIR)
