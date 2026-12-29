@@ -7165,8 +7165,16 @@ void NemoChonkEngine::run_linear_on_stream(
             }
         }
         if (is_wht16) {
-            // Safe fallback for unaligned M > 16 (e.g. 17..31 or non-mult-16 tail): native HMMA WHT16-NVFP4!
-            launch_linear_wht16_nvfp4<__nv_bfloat16>(lw.wht16, X, fp8_x_h, Y, M, apply_act, s, false);
+            // Safe fallback for unaligned M > 16 or --no-nvfp4-prefill: chunk <= kDecodeScratchCap for capped fp8_x_h!
+            for (int off = 0; off < M; off += chonk::kDecodeScratchCap) {
+                const int chunk = std::min(chonk::kDecodeScratchCap, M - off);
+                launch_linear_wht16_nvfp4<__nv_bfloat16>(
+                    lw.wht16,
+                    X + static_cast<size_t>(off) * lw.in_dim,
+                    fp8_x_h,
+                    Y + static_cast<size_t>(off) * lw.out_dim,
+                    chunk, apply_act, s, false);
+            }
             return;
         }
         if ((opts_.use_fp8_prefill && lw.out_dim >= 256) || is_qnl) {
