@@ -125,7 +125,14 @@ struct HttpServerConfig {
     bool serialize_generation = true;
     // Max incoming HTTP request body size (default 32 MiB to accommodate 1M token-ID completion prompts).
     size_t max_body_bytes = 32u * 1024u * 1024u;
+    // V12: Canonicalize tool schemas & tool-call argument JSON keys for higher prefix-cache hit rates.
+    bool canonical_tools = false;
 };
+
+// V12 runtime controls for `--canonical-tools` and `X-Spark-Prefix-Match-Tokens` probing.
+void set_canonical_tools_enabled(bool enabled);
+bool get_canonical_tools_enabled();
+void set_prefix_match_probe_fn(std::function<int32_t(const std::vector<int32_t>&)> fn);
 
 struct KvPoolMetrics {
     int64_t kv_pool_used_tokens = 0;

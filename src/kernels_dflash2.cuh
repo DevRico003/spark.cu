@@ -2666,25 +2666,30 @@ __global__ void __launch_bounds__(256, 2) dflash_candidate_selector_kernel(
                         chosen_k = k;
                     }
                 }
-                if (out_conf != nullptr && isfinite(best)) {
-                    float z = 0.0f;
+                float z = 0.0f;
+                if (isfinite(best) && (out_conf != nullptr || out_probs != nullptr || (out_slot_meta != nullptr && p < 4))) {
                     for (int k = 0; k < 32; ++k) {
                         const float sk = s_scores[k];
-                        if (isfinite(sk)) z += __expf(sk - best);
+                        if (isfinite(sk)) z += expf(sk - best);
                     }
+                }
+                if (out_conf != nullptr && isfinite(best)) {
                     q_p = (z > 0.0f) ? __frcp_rn(z) : 0.0f;
                 }
                 if (out_probs != nullptr) {
                     float* p_probs = out_probs + static_cast<size_t>(p) * 32;
-                    for (int k = 0; k < 32; ++k) p_probs[k] = (k == chosen_k) ? 1.0f : 0.0f;
+                    if (isfinite(best) && z > 0.0f) {
+                        const float inv_z = 1.0f / z;
+                        for (int k = 0; k < 32; ++k) {
+                            const float sk = s_scores[k];
+                            p_probs[k] = isfinite(sk) ? (expf(sk - best) * inv_z) : 0.0f;
+                        }
+                    } else {
+                        for (int k = 0; k < 32; ++k) p_probs[k] = (k == chosen_k) ? 1.0f : 0.0f;
+                    }
                 }
                 if (out_slot_meta != nullptr && p < 4 && isfinite(best)) {
-                    float sum_e = 0.0f;
-                    for (int k = 0; k < 32; ++k) {
-                        const float sk = s_scores[k];
-                        if (isfinite(sk)) sum_e += expf(sk - best);
-                    }
-                    chosen_prob = (sum_e > 0.0f) ? (1.0f / sum_e) : 1.0f;
+                    chosen_prob = (z > 0.0f) ? (1.0f / z) : 1.0f;
                 }
             } else {
                 float max_s = s_scores[0];

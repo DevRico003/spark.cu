@@ -644,11 +644,19 @@ static void run_generation_core(
             if (!keep_going) break;
         }
     } else if (use_dflash) {
-        // Native CUDA 13 DFlash 2 Parallel Block-Diffusion Speculative Decode (V11 Adaptive B in {8,12,16}, 100% Lossless!)
+        // Native CUDA 13 DFlash 2 Parallel Block-Diffusion Speculative Decode (V11 Adaptive B in {8,12,16} + V12 EVICT B in {4,6,8,12,16}, 100% Lossless!)
         const int df_B_cfg = eng.dflash_block_size();
         static const bool df_fixed_block = env_bool("SPARK_DFLASH_FIXED_BLOCK", false);
         static const bool v11_df_router = env_bool("SPARK_V11_DFLASH_ROUTER", true);
-        int df_cur_block = (!df_fixed_block && df_B_cfg >= 8) ? std::min(8, df_B_cfg) : df_B_cfg;
+        static const bool v12_evict = chonk::HybridDrafterController::env_evict_prose_enabled();
+        chonk::HybridDrafterController df_ctrl{};
+        df_ctrl.configure_from_env(df_B_cfg);
+        df_ctrl.fixed_block = df_fixed_block;
+        df_ctrl.hybrid_dflash = false;
+        df_ctrl.reset(/*start_dflash=*/true, df_B_cfg);
+        int df_cur_block = v12_evict
+            ? df_ctrl.state.dflash_cur_block
+            : ((!df_fixed_block && df_B_cfg >= 8) ? std::min(8, df_B_cfg) : df_B_cfg);
         float df_ema_acc = 4.0f;
         int32_t df_cand_ids[kMaxV * 32];
         float   df_cand_probs[kMaxV * 32];
@@ -656,8 +664,8 @@ static void run_generation_core(
         while (stats.completion_tokens < sp.max_tokens) {
             const int max_rem = std::max(1, sp.max_tokens - stats.completion_tokens);
             const int kv_avail = eng.options().max_seq_len - kv_pos - 1;
-            const int B = (v11_df_router || df_fixed_block)
-                ? chonk::quantize_dflash_block(df_cur_block, df_B_cfg, max_rem, kv_avail, df_fixed_block)
+            const int B = (v11_df_router || df_fixed_block || v12_evict)
+                ? chonk::quantize_dflash_block(df_cur_block, df_B_cfg, max_rem, kv_avail, df_fixed_block, v12_evict)
                 : std::min({df_cur_block, df_B_cfg, max_rem, kv_avail + 1});
             if (B < 2 || !eng.dflash_slot_ready(0, kv_pos - df_pending_ingest)) {
                 if (df_pending_ingest > 0) {
@@ -716,7 +724,13 @@ static void run_generation_core(
             stats.mtp_proposed += K;
             stats.mtp_accepted += n_acc;
             if (!df_fixed_block) {
-                if (v11_df_router && df_B_cfg >= 8) {
+                if (v12_evict && df_B_cfg >= 4) {
+                    df_ctrl.state.dflash_cur_block = df_cur_block;
+                    df_ctrl.state.dflash_ema_acc = df_ema_acc;
+                    df_ctrl.on_dflash_round(n_acc, B, df_conf.e_acc, df_conf.tail_surv, df_conf.e_acc_proj15);
+                    df_cur_block = df_ctrl.state.dflash_cur_block;
+                    df_ema_acc = df_ctrl.state.dflash_ema_acc;
+                } else if (v11_df_router && df_B_cfg >= 8) {
                     chonk::dflash_update_adaptive_block(
                         n_acc, B, df_B_cfg,
                         df_conf.e_acc, df_conf.tail_surv, df_conf.e_acc_proj15,
@@ -2205,9 +2219,10 @@ public:
                                         sd.sampling.temperature <= 0.0f &&
                                         eng_.options().spec_tree_nodes == 0 && !eng_.options().mtp_while &&
                                         eng_.options().max_mtp_depth < 2);
-            const int df_target_B = (!df_fixed_block && df_B_cfg >= (v11_df_router ? 8 : 12)) ? ss.dflash_cur_block : df_B_cfg;
-            const int df_B = (v11_df_router || df_fixed_block)
-                ? chonk::quantize_dflash_block(df_target_B, df_B_cfg, max_rem, kv_avail, df_fixed_block)
+            const bool v12_evict = ss.hybrid_ctrl.evict_prose_enabled;
+            const int df_target_B = (!df_fixed_block && df_B_cfg >= (v12_evict ? 4 : (v11_df_router ? 8 : 12))) ? ss.dflash_cur_block : df_B_cfg;
+            const int df_B = (v11_df_router || df_fixed_block || v12_evict)
+                ? chonk::quantize_dflash_block(df_target_B, df_B_cfg, max_rem, kv_avail, df_fixed_block, v12_evict)
                 : std::min({df_target_B, df_B_cfg, max_rem, kv_avail + 1});
             if ((!hybrid_dflash || ss.prefer_dflash) && !sd.force_close_think && sd.think_end_logit_bias <= 0.0f &&
                 df_B >= 2 && eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps)) {
@@ -2392,43 +2407,22 @@ public:
                 }
                 ss.dflash_pending_ingest = n_emit;
                 static const int probe_sum_limit = env_int("SPARK_HYBRID_PROBE_SUM", 2);
-                if (v11_df_router) {
+                if (v11_df_router || v12_evict) {
                     if (hybrid_dflash) {
                         // Keep EAGLE-3 verify hidden/taps & sync_toks warm for instant demotion or B>=2 transition!
                         ss.n_sync = n_emit;
                         for (int j = 0; j < n_emit; ++j) ss.sync_toks[j] = emitted[j];
                     }
-                    chonk::DualDrafterState dst{};
-                    dst.prefer_dflash          = ss.prefer_dflash;
-                    dst.dflash_cur_block       = ss.dflash_cur_block;
-                    dst.dflash_ema_acc         = ss.dflash_ema_acc;
-                    dst.eagle_ema_acc          = ss.eagle_ema_acc;
-                    dst.dflash_cooldown        = ss.dflash_cooldown;
-                    dst.dflash_low_streak      = ss.dflash_low_streak;
-                    dst.dflash_marginal_streak = ss.dflash_marginal_streak;
-                    dst.dflash_rounds_in_burst = ss.dflash_rounds_in_burst;
-                    dst.dflash_total_rounds    = ss.dflash_total_rounds;
-                    dst.eagle_high_streak      = ss.eagle_high_streak;
-                    dst.dflash_probe_rounds    = ss.dflash_probe_rounds;
-                    dst.dflash_probe_acc       = ss.dflash_probe_acc;
-                    dst.dflash_json_burst      = ss.dflash_json_burst;
-                    const bool demote_df = chonk::dual_drafter_on_dflash_round(
-                        dst, n_acc, df_B, df_B_cfg,
-                        df_conf.e_acc, df_conf.tail_surv, df_conf.e_acc_proj15,
-                        df_fixed_block, hybrid_dflash, probe_sum_limit);
-                    ss.prefer_dflash          = dst.prefer_dflash;
-                    ss.dflash_cur_block       = dst.dflash_cur_block;
-                    ss.dflash_ema_acc         = dst.dflash_ema_acc;
-                    ss.eagle_ema_acc          = dst.eagle_ema_acc;
-                    ss.dflash_cooldown        = dst.dflash_cooldown;
-                    ss.dflash_low_streak      = dst.dflash_low_streak;
-                    ss.dflash_marginal_streak = dst.dflash_marginal_streak;
-                    ss.dflash_rounds_in_burst = dst.dflash_rounds_in_burst;
-                    ss.dflash_total_rounds    = dst.dflash_total_rounds;
-                    ss.eagle_high_streak      = dst.eagle_high_streak;
-                    ss.dflash_probe_rounds    = dst.dflash_probe_rounds;
-                    ss.dflash_probe_acc       = dst.dflash_probe_acc;
-                    ss.dflash_json_burst      = dst.dflash_json_burst;
+                    ss.sync_to_hybrid_ctrl();
+                    ss.hybrid_ctrl.df_B_cfg = df_B_cfg;
+                    ss.hybrid_ctrl.evict_cfg.max_b = df_B_cfg;
+                    ss.hybrid_ctrl.fixed_block = df_fixed_block;
+                    ss.hybrid_ctrl.hybrid_dflash = hybrid_dflash;
+                    ss.hybrid_ctrl.probe_sum_limit = probe_sum_limit;
+                    const bool demote_df = ss.hybrid_ctrl.on_dflash_round(
+                        n_acc, df_B,
+                        df_conf.e_acc, df_conf.tail_surv, df_conf.e_acc_proj15);
+                    ss.sync_from_hybrid_ctrl();
                     if (demote_df) {
                         // Always zero-overhead tap staging (0.004 ms) & NEVER reset ss.mtp_pos (100% NoPE KV preserved!)
                         eng_.dflash_stage_last_taps(sd.slot_id, n_emit, ss.dflash_staged_taps);
@@ -2849,38 +2843,16 @@ public:
                     const bool json_promote = ss.json_promote_pending;
                     ss.json_promote_pending = false;
                     bool promote_df = false;
-                    if (v11_df_router) {
-                        chonk::DualDrafterState dst{};
-                        dst.prefer_dflash          = ss.prefer_dflash;
-                        dst.dflash_cur_block       = ss.dflash_cur_block;
-                        dst.dflash_ema_acc         = ss.dflash_ema_acc;
-                        dst.eagle_ema_acc          = ss.eagle_ema_acc;
-                        dst.dflash_cooldown        = ss.dflash_cooldown;
-                        dst.dflash_low_streak      = ss.dflash_low_streak;
-                        dst.dflash_marginal_streak = ss.dflash_marginal_streak;
-                        dst.dflash_rounds_in_burst = ss.dflash_rounds_in_burst;
-                        dst.dflash_total_rounds    = ss.dflash_total_rounds;
-                        dst.eagle_high_streak      = ss.eagle_high_streak;
-                        dst.dflash_probe_rounds    = ss.dflash_probe_rounds;
-                        dst.dflash_probe_acc       = ss.dflash_probe_acc;
-                        dst.dflash_json_burst      = ss.dflash_json_burst;
+                    if (v11_df_router || ss.hybrid_ctrl.evict_prose_enabled) {
                         static const int eagle_promo_mode = env_int("SPARK_V11_EAGLE_PROMO_MODE", 0);
-                        promote_df = chonk::dual_drafter_on_eagle_round(
-                            dst, n_acc, eng_.dflash_block_size(), eagle_promo_mode,
-                            json_promote, promote_min_acc, promote_streak);
-                        ss.prefer_dflash          = dst.prefer_dflash;
-                        ss.dflash_cur_block       = dst.dflash_cur_block;
-                        ss.dflash_ema_acc         = dst.dflash_ema_acc;
-                        ss.eagle_ema_acc          = dst.eagle_ema_acc;
-                        ss.dflash_cooldown        = dst.dflash_cooldown;
-                        ss.dflash_low_streak      = dst.dflash_low_streak;
-                        ss.dflash_marginal_streak = dst.dflash_marginal_streak;
-                        ss.dflash_rounds_in_burst = dst.dflash_rounds_in_burst;
-                        ss.dflash_total_rounds    = dst.dflash_total_rounds;
-                        ss.eagle_high_streak      = dst.eagle_high_streak;
-                        ss.dflash_probe_rounds    = dst.dflash_probe_rounds;
-                        ss.dflash_probe_acc       = dst.dflash_probe_acc;
-                        ss.dflash_json_burst      = dst.dflash_json_burst;
+                        ss.sync_to_hybrid_ctrl();
+                        ss.hybrid_ctrl.df_B_cfg = eng_.dflash_block_size();
+                        ss.hybrid_ctrl.evict_cfg.max_b = eng_.dflash_block_size();
+                        ss.hybrid_ctrl.promo_mode = eagle_promo_mode;
+                        ss.hybrid_ctrl.promote_min_acc = promote_min_acc;
+                        ss.hybrid_ctrl.promote_streak = promote_streak;
+                        promote_df = ss.hybrid_ctrl.on_eagle_round(n_acc, json_promote);
+                        ss.sync_from_hybrid_ctrl();
                     } else {
                         if (ss.dflash_cooldown > 0 && !json_promote) {
                             --ss.dflash_cooldown;
@@ -3690,12 +3662,47 @@ private:
         bool json_promote_pending = false;
         bool dflash_json_burst = false;
         std::string content_sniff;
+        chonk::HybridDrafterController hybrid_ctrl;
         chonk::MtpAcceptanceEma mtp_accept_ema;
         int32_t sync_toks[chonk::NemoChonkEngine::kMaxVerifySlots] = {};
         std::vector<int32_t> processed_tokens;
         std::vector<int32_t> prompt_key; // cache key of a prompt with images (empty: the tokens are the key)
         chonk::HybridSuffixDrafter sam{chonk::SuffixAutomaton::kDefaultMaxTokens};
         std::mt19937_64 rng;
+
+        void sync_to_hybrid_ctrl() {
+            auto& dst = hybrid_ctrl.state;
+            dst.prefer_dflash          = prefer_dflash;
+            dst.dflash_cur_block       = dflash_cur_block;
+            dst.dflash_ema_acc         = dflash_ema_acc;
+            dst.eagle_ema_acc          = eagle_ema_acc;
+            dst.dflash_cooldown        = dflash_cooldown;
+            dst.dflash_low_streak      = dflash_low_streak;
+            dst.dflash_marginal_streak = dflash_marginal_streak;
+            dst.dflash_rounds_in_burst = dflash_rounds_in_burst;
+            dst.dflash_total_rounds    = dflash_total_rounds;
+            dst.eagle_high_streak      = eagle_high_streak;
+            dst.dflash_probe_rounds    = dflash_probe_rounds;
+            dst.dflash_probe_acc       = dflash_probe_acc;
+            dst.dflash_json_burst      = dflash_json_burst;
+        }
+
+        void sync_from_hybrid_ctrl() {
+            const auto& dst = hybrid_ctrl.state;
+            prefer_dflash          = dst.prefer_dflash;
+            dflash_cur_block       = dst.dflash_cur_block;
+            dflash_ema_acc         = dst.dflash_ema_acc;
+            eagle_ema_acc          = dst.eagle_ema_acc;
+            dflash_cooldown        = dst.dflash_cooldown;
+            dflash_low_streak      = dst.dflash_low_streak;
+            dflash_marginal_streak = dst.dflash_marginal_streak;
+            dflash_rounds_in_burst = dst.dflash_rounds_in_burst;
+            dflash_total_rounds    = dst.dflash_total_rounds;
+            eagle_high_streak      = dst.eagle_high_streak;
+            dflash_probe_rounds    = dst.dflash_probe_rounds;
+            dflash_probe_acc       = dst.dflash_probe_acc;
+            dflash_json_burst      = dst.dflash_json_burst;
+        }
 
         void observe_content_hint(const chonk::TekkenTokenizer& tok, const int32_t* emitted, int n_emit) {
             if (content_hint_checked) return;
@@ -3729,18 +3736,26 @@ private:
             dflash_staged_taps = 0;
             static const bool v11_df_router = env_bool("SPARK_V11_DFLASH_ROUTER", true);
             static const bool df_start_on = env_bool("SPARK_HYBRID_START_DFLASH", false);
-            dflash_cur_block = df_start_on ? 16 : 8;
-            dflash_ema_acc = df_start_on ? (v11_df_router ? 6.5f : 5.5f) : (v11_df_router ? 4.0f : 3.5f);
-            eagle_ema_acc = v11_df_router ? 2.5f : 2.0f;
-            prefer_dflash = df_start_on;
-            eagle_high_streak = 0;
-            dflash_low_streak = 0;
-            dflash_marginal_streak = 0;
-            dflash_probe_rounds = df_start_on ? 3 : 0;
-            dflash_probe_acc = 0;
-            dflash_rounds_in_burst = 0;
-            dflash_total_rounds = 0;
-            dflash_cooldown = 0;
+            hybrid_ctrl.configure_from_env(16);
+            hybrid_ctrl.reset(df_start_on, 16);
+            if (hybrid_ctrl.evict_prose_enabled) {
+                sync_from_hybrid_ctrl();
+            } else {
+                dflash_cur_block = df_start_on ? 16 : 8;
+                dflash_ema_acc = df_start_on ? (v11_df_router ? 6.5f : 5.5f) : (v11_df_router ? 4.0f : 3.5f);
+                eagle_ema_acc = v11_df_router ? 2.5f : 2.0f;
+                prefer_dflash = df_start_on;
+                eagle_high_streak = 0;
+                dflash_low_streak = 0;
+                dflash_marginal_streak = 0;
+                dflash_probe_rounds = df_start_on ? 3 : 0;
+                dflash_probe_acc = 0;
+                dflash_rounds_in_burst = 0;
+                dflash_total_rounds = 0;
+                dflash_cooldown = 0;
+                dflash_json_burst = false;
+                sync_to_hybrid_ctrl();
+            }
             n_sync = 0;
             last_hidden_row = 0;
             last_snapped_len = 0;
@@ -3926,6 +3941,7 @@ int main(int argc, char** argv) {
     bool set_global_sam = false; bool val_global_sam = true;
     bool set_stoch_draft_t_scale = false; float val_stoch_draft_t_scale = 0.80f;
     bool set_v11_pf_wht16_shadows = false; bool val_v11_pf_wht16_shadows = false;
+    bool canonical_tools = false; bool set_canonical_tools = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -4239,6 +4255,8 @@ int main(int argc, char** argv) {
         else if (a == "--host" && i + 1 < argc) host = argv[++i];
         else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
         else if (a == "--served-model-name" && i + 1 < argc) model_id = argv[++i];
+        else if (a == "--canonical-tools") { canonical_tools = true; set_canonical_tools = true; }
+        else if (a == "--no-canonical-tools") { canonical_tools = false; set_canonical_tools = true; }
         else {
             const bool is_help = (a == "--help" || a == "-h");
             std::fprintf(is_help ? stdout : stderr,
@@ -4263,6 +4281,7 @@ int main(int argc, char** argv) {
                 "       [--quant-{gdp,dsa,shared,dense,latent,lm-head} bf16|fp8|mxfp4|int4|nvfp4|w3|q3nl|q2nl] [--sym-int4|--no-sym-int4]\n"
                 "       [--quant-moe mxfp4|q3nl|q2nl] [--moe-wht64-file <path>] [--free-mxfp4-prefill]\n"
                 "       [--dflash <dir>] [--dflash-block 4..16 (default 8; 16 on v11-*)] [--quant-dflash bf16|fp8|int4|q3nl]\n"
+                "       [--canonical-tools|--no-canonical-tools]\n"
                 "       [--verify-golden <dir>] [--verify-vision <png> <bin>] [--profile] [--profile-prefill]\n"
                 "       [--mtp 0|3|4|5|6] [--max-seq 16384..1048576] [--prompt \"Hello\"] [--max-tokens 64]\n", argv[0]);
             return is_help ? 0 : 1;
@@ -4438,6 +4457,10 @@ int main(int argc, char** argv) {
             scfg.model_id = model_id;
             scfg.max_model_len = opts.max_seq_len;
             scfg.serialize_generation = (max_batch <= 1);
+            scfg.canonical_tools = canonical_tools;
+            if (set_canonical_tools) {
+                chonk::set_canonical_tools_enabled(scfg.canonical_tools);
+            }
 
             chonk::SchedulerConfig sched_cfg;
             sched_cfg.max_batch = std::max(1, std::min(max_batch, chonk::NemoChonkEngine::kMaxBatchSlots));
@@ -4478,6 +4501,9 @@ int main(int argc, char** argv) {
                 km.kv_pool_total_tokens = eng.kv_pool_total_tokens();
                 km.prefix_cache_entries = eng.prefix_cache_count();
                 return km;
+            });
+            chonk::set_prefix_match_probe_fn([&eng](const std::vector<int32_t>& prompt_ids) -> int32_t {
+                return static_cast<int32_t>(eng.find_prefix_cache_match_len(prompt_ids));
             });
             g_stop_requested.store(false);
             std::signal(SIGINT, signal_handler);
@@ -4520,6 +4546,7 @@ int main(int argc, char** argv) {
             std::printf("[spark.cu v2] Shutdown requested, stopping HTTP server & scheduler cleanly...\n");
             std::fflush(stdout);
             server.stop();
+            chonk::set_prefix_match_probe_fn(nullptr);
             sched.stop();
             return 0;
         }

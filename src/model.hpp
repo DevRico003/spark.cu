@@ -14,10 +14,14 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
 namespace spark_v10 {
+namespace bitplane_w1 {
+struct ZPackW1ExpertDesc;
+}
 namespace qtip_eora_w1 {
 struct U16HybRow;
 }
@@ -28,6 +32,7 @@ namespace chonk {
 namespace kernels {
 struct Fp8KvRow528;
 struct AffQ4CertState;
+struct DosaPageBallBound;
 
 #ifndef CHONK_WHT16_NVFP4_WEIGHT_DEFINED
 #define CHONK_WHT16_NVFP4_WEIGHT_DEFINED
@@ -840,6 +845,9 @@ struct ShortcutMoeWeights {
     // V11-Turbo (`FITQ-EoRA`, FITQ11V1): Family B MoE W1 + Family C MoE W2!
     FitqMoeW1LayerGpu fitq_w1;
     FitqMoeW2LayerGpu fitq_w2;
+    // V12 E2M1-ZPack lossless MoE W1 compression (SPARK_V12_E2M1_ZPACK=1)
+    spark_v10::bitplane_w1::ZPackW1ExpertDesc* d_w1_zpack = nullptr; // [E] device descriptor array
+    int w1_zpack_count = 0;
 };
 
 struct MtpWeights {
@@ -944,6 +952,8 @@ struct DsaLayerState {
     VmmSlab idx_s_slab;                       // Demand-paged VMM backing idx_k_scale (when using_vmm)
     __half2* dosa_page_minmax = nullptr;      // V10 DoSA++ [total_kv_pages, 128] directed-rounding FP16 {k_min, k_max}
     VmmSlab dosa_mm_slab;                     // Demand-paged VMM backing dosa_page_minmax (when using_vmm)
+    kernels::DosaPageBallBound* dosa_page_ball = nullptr; // V12 Box∩Ball DoSA++ [total_kv_pages] (144 B/page)
+    VmmSlab dosa_ball_slab;                   // Demand-paged VMM backing dosa_page_ball (when using_vmm)
     __half2* dosa_superbox_minmax = nullptr;  // V11 DoSA++ Level-2 Super-Box [kMaxBatchSlots, dosa_superbox_stride, 128]
     int dosa_superbox_stride = 0;             // max_superboxes_per_seq (16 pages = 1024 tokens per super-box)
     __half2* dosa_slot_superbox(int slot) const {
@@ -1768,6 +1778,7 @@ private:
         __nv_bfloat16* last_taps = nullptr;    // [3 * 3072] (only allocated when mtp_w_.has_3tap)
     };
     PrefixSnapshot prefix_snap_[kMaxPrefixSlots];
+    mutable std::mutex prefix_snap_mutex_;
     uint64_t prefix_lru_tick_ = 0;
     int last_restored_slot_ = 0;
     void ensure_prefix_slot_allocated(int pslot);
@@ -2094,6 +2105,10 @@ private:
     float*   d_dflash_top_v_ = nullptr;             // [16 * 32]
     int32_t* d_dflash_top_i_ = nullptr;             // [16 * 32]
     float*   d_dflash_probs_ = nullptr;             // [16 * 32]
+    float*   d_dflash_survival_ = nullptr;          // [64] V12 PA-MoE-Spec cumulative survival S_t
+    float*   d_pa_moe_drift_ = nullptr;             // [16] V12 PA-MoE-Spec per-token drift accumulator
+    bool     pa_moe_spec_active_ = false;
+    float    pa_moe_drift_cap_ = 0.15f;
     int32_t* d_dflash_out_toks_ = nullptr;          // [16]
     int32_t* d_dflash_block_ids_ = nullptr;         // [16]
     int32_t* d_dflash_pos_ = nullptr;               // [1]
