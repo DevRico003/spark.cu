@@ -11,10 +11,13 @@
 #   SPARK_PROFILE / SPARK_PORT / SPARK_EXTRA_FLAGS control profile, port, extra flags.
 #   Precedence: shell env > SPARK_ENV_FILE > .env.local > .env > .env.example > built-ins.
 #
-# Flagship v11 Profiles (1x NVIDIA DGX Spark GB10 sm_121a):
-#   v11-crown    (ZERO-EXTRA-FILE FRONTIER) : Native MXFP4 + Bit-Plane W1 + Adaptive Routing + Unified DFlash2/EAGLE-3 + Prefill 12K+ + DoSA++ Super-Box (0 extra quant files)
-#   v11-lossless (CERTIFIED EXACT k=10)     : Pure Native 4-bit MXFP4 Exact k=10 + 0-ULP Certified Bijective AffQ4 LM Head + Unified DFlash2/EAGLE-3 + Prefill 12K+ (0 extra quant files)
-#   v11-turbo    (NONMOE HESSIAN-FITQ)      : 1.15 GiB NonMoE Hessian-FITQ patch + Native MXFP4 MoE + Adaptive Routing + Unified DFlash2/EAGLE-3 (requires FITQ_EORA_FILE)
+# Flagship v12 Profiles (1x NVIDIA DGX Spark GB10 sm_121a):
+#   v12-crown    (ZERO-EXTRA-FILE #1 FRONTIER): SparkIndex 99.4 — GDP PTX 8.10 ring fix, PA-MoE-Spec + EVICT + 118 tok/s rate bandit, M<=32 sparse W2, C4 14.25s, C8 354.9, 120 tok/s @ temp=1.0 (0 extra quant files)
+#   v12-turbo    (NONMOE HESSIAN-FITQ)        : SparkIndex 99.0 — 1.15 GiB NonMoE Hessian-FITQ + Native MXFP4 MoE, 12/12 Quality, 117.5 tok/s Prose, 121.2 tok/s @ temp=1.0, 10,589 128K prefill (requires FITQ_EORA_FILE)
+#   v12-lossless (CERTIFIED EXACT k=10)       : SparkIndex 95.8 — Pure Native 4-bit MXFP4 Exact k=10 + 0-ULP Certified Bijective AffQ4 LM Head + 12/12 Quality + 98/100 GSM8K (0 extra quant files)
+#
+# Flagship v11 Profiles (preserved for A/B comparison):
+#   v11-crown / v11-lossless / v11-turbo
 #
 # Flagship v10.7 Profiles (1x NVIDIA DGX Spark GB10 sm_121a):
 #   v10-crown    (RECOMMENDED DEFAULT)      : #1 SparkModelBench Protocol 5 (SparkIndex 97.7) — Native MXFP4 + Bit-Plane W1 + Adaptive Routing + Hybrid DFlash2/EAGLE-3 + u8-Rank DSA + FP8 Vision (0 extra quant files)
@@ -103,7 +106,7 @@ if [ -z "$MODEL_DIR" ]; then
   exit 1
 fi
 
-MODE="${1:-${SPARK_PROFILE:-v11-crown}}"
+MODE="${1:-${SPARK_PROFILE:-v12-crown}}"
 PORT="${2:-${SPARK_PORT:-8080}}"
 HOST="${SPARK_HOST:-0.0.0.0}"
 MAX_SEQ="${SPARK_MAX_SEQ:-1048576}"
@@ -115,7 +118,7 @@ SERVED_NAME="${SPARK_SERVED_NAME:-mistralai/NemoChonk-Nano-95B-A7B-Preview}"
 require_fitq_eora() {
   if [ -z "$FITQ_EORA_FILE" ] || [ ! -f "$FITQ_EORA_FILE" ]; then
     echo "ERROR: Profile '$MODE' requires FITQ_EORA_FILE=/path/to/v11_fitq_nonmoe_hessian_patch.bin" >&2
-    echo "       Download it from HuggingFace or run 'v11-crown' / 'v11-lossless' (0 extra quant files)." >&2
+    echo "       Download it from HuggingFace or run 'v12-crown' / 'v12-lossless' (0 extra quant files)." >&2
     exit 1
   fi
 }
@@ -168,6 +171,13 @@ V10_BMTP="${BATCH_MTP:-8}"
 LEGACY_BMTP="${BATCH_MTP:-2}"
 
 case "$MODE" in
+  v12-crown)
+    FLAGS=(--preset v12-crown --mtp 4 --batch-mtp "$V10_BMTP" "${E3_FLAGS[@]}" "${DF_FLAGS[@]}") ;;
+  v12-lossless)
+    FLAGS=(--preset v12-lossless --mtp 4 --batch-mtp "$V10_BMTP" "${E3_FLAGS[@]}" "${DF_FLAGS[@]}") ;;
+  v12-turbo)
+    require_fitq_eora
+    FLAGS=(--preset v12-turbo --fitq-eora "$FITQ_EORA_FILE" --mtp 4 --batch-mtp "$V10_BMTP" "${E3_FLAGS[@]}" "${DF_FLAGS[@]}") ;;
   v11-crown)
     FLAGS=(--preset v11-crown --mtp 4 --batch-mtp "$V10_BMTP" "${E3_FLAGS[@]}" "${DF_FLAGS[@]}") ;;
   v11-lossless)
@@ -216,7 +226,7 @@ case "$MODE" in
   lossless)
     FLAGS=(--preset hyper --mtp 3 --batch-mtp "$LEGACY_BMTP" --fast-lm-head --prompt-lookup) ;;
   *)
-    echo "Unknown profile: $MODE (use v11-crown|v11-lossless|v11-turbo|v10-crown|v10-lossless|v10-turbo|v10-turbo-adaptive|v10-exact|v9-lossless|v9-lossless-turbo|v7-lossless|v7-turbo)" >&2
+    echo "Unknown profile: $MODE (use v12-crown|v12-lossless|v12-turbo|v11-crown|v11-lossless|v11-turbo|v10-crown|v10-lossless|v10-turbo|v10-turbo-adaptive|v10-exact|v9-lossless|v9-lossless-turbo|v7-lossless|v7-turbo)" >&2
     exit 1 ;;
 esac
 

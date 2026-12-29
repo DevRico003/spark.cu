@@ -587,24 +587,6 @@ struct EngineOptions {
             o.moe_mass_thresh = 0.955f;
             o.moe_adaptive_ratio = 0.045f;
             o.moe_tail_thresh = 0.09f;
-        } else if (name == "v12-exact") {
-            // V12 Near-Zero-Drift Native FP8 Champion:
-            //   - Native FP8 GDP + FP8 Shared + FP8 DSA/Dense/Latent/LM (ZERO 4-bit dense quantization!)
-            //   - Native MXFP4 exact k=10 MoE + exact W1 bitplane (c=1.0, 0.0 err) + 0-ULP Certified AffQ4 LM head
-            //   - FP8/MXFP8 prefill only (use_nvfp4_prefill=false, v9_kl_arbitrage=false, v11_pf_wht16_shadows=false)
-            o = from_preset("v12-lossless");
-            o.quant_gdp = WeightDType::FP8;
-            o.quant_shared = WeightDType::FP8;
-            o.quant_dsa = WeightDType::FP8;
-            o.quant_dense = WeightDType::FP8;
-            o.quant_latent = WeightDType::FP8;
-            o.quant_lm_head = WeightDType::FP8;
-            o.v9_kl_arbitrage = false;
-            o.use_nvfp4_prefill = false;
-            o.w1_bitplane_c = 1.0f;
-            o.cert_lm_head = true;
-            o.v11_pf_wht16_shadows = false;
-            o.relu2_tau = 0.0f;
         } else if (name == "v12-lossless") {
             // V12 Certified True-Lossless Champion:
             //   - Exact k=10 routing + 0-ULP Certified Bijective AffQ4 LM Head + GDP PTX 8.10 deterministic ring WY
