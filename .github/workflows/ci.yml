@@ -41,6 +41,7 @@ jobs:
           ./build/test_scratch_vram_budget
           ./build/test_json_min
           ./build/test_think_guard
+          ./build/test_stop_sequences
           ./build/test_prefix_plan
           ./build/test_kv_headroom
           ./build/test_draft_context
