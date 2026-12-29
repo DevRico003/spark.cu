@@ -8672,8 +8672,10 @@ inline void launch_moe_prefill_w1_w4a8_v106(
 //          `d_sorted_w`), plus exact `Y_f32` fallback!
 // ============================================================================
 
-static constexpr uint32_t kV107MoeW1Bn256SmemBytes = 97280u; // 95 KiB <= 99 KiB (101,376 B)
-static constexpr uint32_t kV107MoeW2Bn256SmemBytes = 86016u; // 84 KiB <= 99 KiB (101,376 B)
+static constexpr uint32_t kV107MoeW1Bn256SmemBytes          = 97280u;  // 95.0 KiB <= 99.0 KiB (101,376 B)
+static constexpr uint32_t kV107MoeW2Bn256SmemBytes          = 86016u;  // 84.0 KiB <= 99.0 KiB (101,376 B)
+static constexpr uint32_t kV107MoeW2Bn256CoalescedSmemBytes = 100864u; // 98.5 KiB <= 99.0 KiB (101,376 B)
+static_assert(kV107MoeW2Bn256CoalescedSmemBytes <= 101376u, "W2 v107 BN256 coalesced SMEM must fit 99 KiB on SM121");
 
 namespace detail_prefill_v8 {
 
@@ -9347,7 +9349,7 @@ inline void launch_moe_prefill_w1_omma_bn256_v107(
 }
 
 // --- 1e-v10.7b: Tile-Parallel BM=128 BN=256 Dual-TMA (W2 + H_fp4) W2 Kernel ---
-template <bool APPLY_RW, bool USE_S2, bool TMA_H>
+template <bool APPLY_RW, bool USE_S2, bool TMA_H, bool COALESCED_SH = false>
 __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bn256_v107_kernel(
     const __grid_constant__ CUtensorMap tmapW,
     const __grid_constant__ CUtensorMap tmapH,        // used when TMA_H=true (H_fp4 [H_rows, K_mid/2] SWIZZLE_64B)
@@ -9410,13 +9412,15 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bn256_v107_ker
             struct {
                 alignas(128) uint4    s_w[3][128][8];                   // 49,152 B (3-stage TMA W2 SWIZZLE_128B)
                 alignas(128) uint4    s_x_hi[TMA_H ? 3 : 2][128][4];    // 24,576 B (3-stage TMA H_fp4 SWIZZLE_64B!) or 16,384 B
-                alignas(16)  uint32_t s_x_sf[2][128];                   //  1,024 B (2-stage plain cp.async SH_ue8m0)
-            } p;                                                        // 74,752 B
+                alignas(128) uint32_t s_x_sf[COALESCED_SH ? 32 : 2][128]; // 16,384 B (coalesced 128B preload) or 1,024 B (2-stage cp.async)
+            } p;                                                        // 90,112 B (COALESCED_SH) or 74,752 B
             alignas(128) uint32_t s_out_bf16[128][132];                 // 67,584 B (1-pass 128-tok x 256-col BF16x2 epilogue!)
             alignas(128) float    s_out_f32[64][260];                   // 66,560 B (2-subpass FP32 fallback epilogue)
         } u;
-        alignas(16) uint8_t  s_del[USE_S2 ? 32 : 1][USE_S2 ? 256 : 1];  //  8,192 B (FULL 4096 K loaded once/expert!)
-        alignas(16) uint32_t s_wsb[USE_S2 ? 1 : 256][USE_S2 ? 1 : 8];   //  8,192 B (only when !USE_S2)
+        union {
+            alignas(16) uint8_t  s_del[USE_S2 ? 32 : 1][USE_S2 ? 256 : 1];  //  8,192 B (FULL 4096 K loaded once/expert!)
+            alignas(16) uint32_t s_wsb[USE_S2 ? 1 : 256][USE_S2 ? 1 : 8];   //  8,192 B (only when !USE_S2)
+        } sc;
         uint8_t  s_base[USE_S2 ? 256 : 1];
         uint32_t s_toks[256];
         float    s_rw[APPLY_RW ? 256 : 1];
@@ -9424,7 +9428,8 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bn256_v107_ker
         uint32_t s_n_active;
         uint64_t mb[3];
     };
-    static_assert(sizeof(Sm) <= kV107MoeW2Bn256SmemBytes, "W2 v107 BN256 Sm exceeds kV107MoeW2Bn256SmemBytes");
+    static_assert(sizeof(Sm) <= (COALESCED_SH ? kV107MoeW2Bn256CoalescedSmemBytes : kV107MoeW2Bn256SmemBytes),
+                  "W2 v107 BN256 Sm exceeds configured SMEM budget");
     Sm& sm = *reinterpret_cast<Sm*>(dsm);
 
     if (tid == 0u) {
@@ -9510,7 +9515,7 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bn256_v107_ker
                             v = make_uint2(lo, hi);
                         }
                     }
-                    *reinterpret_cast<uint2*>(&sm.s_del[sub][d8]) = v;
+                    *reinterpret_cast<uint2*>(&sm.sc.s_del[sub][d8]) = v;
                 }
             } else {
                 if (warp < 8u) {
@@ -9533,10 +9538,10 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bn256_v107_ker
                     uint32_t c0, c1, c2, c3, c4, c5, c6, c7;
                     detail_prefill_v8::col_transpose_4x4_u8(r0.x, r1.x, r2.x, r3.x, c0, c1, c2, c3);
                     detail_prefill_v8::col_transpose_4x4_u8(r0.y, r1.y, r2.y, r3.y, c4, c5, c6, c7);
-                    sm.s_wsb[sb_dloc + 0u][warp] = c0; sm.s_wsb[sb_dloc + 1u][warp] = c1;
-                    sm.s_wsb[sb_dloc + 2u][warp] = c2; sm.s_wsb[sb_dloc + 3u][warp] = c3;
-                    sm.s_wsb[sb_dloc + 4u][warp] = c4; sm.s_wsb[sb_dloc + 5u][warp] = c5;
-                    sm.s_wsb[sb_dloc + 6u][warp] = c6; sm.s_wsb[sb_dloc + 7u][warp] = c7;
+                    sm.sc.s_wsb[sb_dloc + 0u][warp] = c0; sm.sc.s_wsb[sb_dloc + 1u][warp] = c1;
+                    sm.sc.s_wsb[sb_dloc + 2u][warp] = c2; sm.sc.s_wsb[sb_dloc + 3u][warp] = c3;
+                    sm.sc.s_wsb[sb_dloc + 4u][warp] = c4; sm.sc.s_wsb[sb_dloc + 5u][warp] = c5;
+                    sm.sc.s_wsb[sb_dloc + 6u][warp] = c6; sm.sc.s_wsb[sb_dloc + 7u][warp] = c7;
                 }
             }
         };
@@ -9691,8 +9696,45 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bn256_v107_ker
             issue_wh(0u, first_k128);
             if (n_active > 1u) issue_wh(1u, active_k(1u));
             if (n_active > 2u) issue_wh(2u, active_k(2u));
-            issue_sf(0u, first_k128);
-            if (n_active > 1u) issue_sf(1u, active_k(1u));
+
+            if constexpr (COALESCED_SH) {
+                (void)issue_sf;
+                // V12 Coalesced 128B uint4 SH_ue8m0 burst preload overlapped with 3-stage TMA prologue (0 bank conflicts!)
+                const bool sh_fast_128 = (scale_j == 128u) && ((reinterpret_cast<uintptr_t>(SH_tile) & 15u) == 0u);
+                if (sh_fast_128) {
+                    const uint32_t c4    = tid & 7u;  // 0..7 -> k128 = c4*4 .. c4*4+3 (128B/tok = 8 threads x uint4!)
+                    const uint32_t sh_t0 = tid >> 3;  // 0..63
+#pragma unroll
+                    for (uint32_t half = 0u; half < 2u; ++half) {
+                        const uint32_t t = sh_t0 + (half << 6);
+                        if (t < p_cnt) {
+                            const uint4 v = detail_prefill_v8::ld_pol_u4(
+                                SH_tile + static_cast<size_t>(tok_off + t) * 128u + c4 * 16u, h_pol);
+                            const uint32_t sw_t = t ^ (c4 << 2);
+                            sm.u.p.s_x_sf[c4 * 4u + 0u][sw_t] = v.x;
+                            sm.u.p.s_x_sf[c4 * 4u + 1u][sw_t] = v.y;
+                            sm.u.p.s_x_sf[c4 * 4u + 2u][sw_t] = v.z;
+                            sm.u.p.s_x_sf[c4 * 4u + 3u][sw_t] = v.w;
+                        }
+                    }
+                } else {
+                    const uint32_t total_u32 = p_cnt * n_k128;
+                    for (uint32_t idx = tid; idx < total_u32; idx += 512u) {
+                        const uint32_t t  = idx / n_k128;
+                        const uint32_t k  = idx - t * n_k128;
+                        const uint32_t c4 = k >> 2;
+                        const uint8_t* p  = SH_tile + static_cast<size_t>(tok_off + t) * scale_j + (k << 2);
+                        const uint32_t v  = ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u)
+                                                ? detail_prefill_v8::ld_pol_u32(p, h_pol)
+                                                : (static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+                                                   (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24));
+                        sm.u.p.s_x_sf[k][t ^ (c4 << 2)] = v;
+                    }
+                }
+            } else {
+                issue_sf(0u, first_k128);
+                if (n_active > 1u) issue_sf(1u, active_k(1u));
+            }
 
             // 64 FP32 accumulators/thread (2 M-tiles x 8 N8-tiles x 4 floats) -> ~98 regs << 128, ZERO spills!
             float d0[2][8], d1[2][8], d2[2][8], d3[2][8];
@@ -9723,38 +9765,45 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bn256_v107_ker
                 const uint32_t cur_xs = xs_cur;
                 detail_prefill_v8::mbar_wait(&sm.mb[cur_st], (ph_mask >> cur_st) & 1u);
                 ph_mask ^= (1u << cur_st);
-                if (ai == 0u && n_active > 1u) {
-                    detail_prefill_v8::cp_async_wait<1>();
-                } else {
-                    detail_prefill_v8::cp_async_wait<0>();
+                if constexpr (!COALESCED_SH) {
+                    if (ai == 0u && n_active > 1u) {
+                        detail_prefill_v8::cp_async_wait<1>();
+                    } else {
+                        detail_prefill_v8::cp_async_wait<0>();
+                    }
                 }
                 __syncthreads();
 
                 if (ai > 0u && ai + 2u < n_active) {
                     issue_wh(st_prev, active_k(ai + 2u));
                 }
-                if (ai > 0u && ai + 1u < n_active) {
-                    issue_sf(cur_xs ^ 1u, active_k(ai + 1u));
+                if constexpr (!COALESCED_SH) {
+                    if (ai > 0u && ai + 1u < n_active) {
+                        issue_sf(cur_xs ^ 1u, active_k(ai + 1u));
+                    }
                 }
 
                 xs_cur  = cur_xs ^ 1u;
                 st_prev = cur_st;
                 st      = (cur_st == 2u) ? 0u : (cur_st + 1u);
 
+                const uint32_t sh_xor = COALESCED_SH ? (((k128 >> 2) & 7u) << 2) : 0u;
                 if (!has_k128_mask) {
-                    const int nz_sf = (tid < p_cnt) ? (sm.u.p.s_x_sf[cur_xs][tid] != 0u) : 0;
-                    if (__syncthreads_or(nz_sf) == 0) continue;
+                    const uint32_t sf_v = (tid < p_cnt)
+                        ? (COALESCED_SH ? sm.u.p.s_x_sf[k128][tid ^ sh_xor] : sm.u.p.s_x_sf[cur_xs][tid])
+                        : 0u;
+                    if (__syncthreads_or(sf_v != 0u) == 0) continue;
                 }
 
                 uint32_t sfa0 = 0u, sfa1 = 0u;
                 if constexpr (USE_S2) {
                     const uint32_t k128_loc = k128 & 31u;
-                    if (v_sf0) sfa0 = decode_s2_col_s2_k128_u32(sm.s_base[lr_sf0], sm.s_del[k128_loc][lr_sf0], oidx_sf0, s2_view.outliers, static_cast<uint32_t>(s2_view.KG), k128);
-                    if (v_sf1) sfa1 = decode_s2_col_s2_k128_u32(sm.s_base[lr_sf1], sm.s_del[k128_loc][lr_sf1], oidx_sf1, s2_view.outliers, static_cast<uint32_t>(s2_view.KG), k128);
+                    if (v_sf0) sfa0 = decode_s2_col_s2_k128_u32(sm.s_base[lr_sf0], sm.sc.s_del[k128_loc][lr_sf0], oidx_sf0, s2_view.outliers, static_cast<uint32_t>(s2_view.KG), k128);
+                    if (v_sf1) sfa1 = decode_s2_col_s2_k128_u32(sm.s_base[lr_sf1], sm.sc.s_del[k128_loc][lr_sf1], oidx_sf1, s2_view.outliers, static_cast<uint32_t>(s2_view.KG), k128);
                 } else {
                     const uint32_t sf_idx = k128 & 7u;
-                    sfa0 = v_sf0 ? sm.s_wsb[lr_sf0][sf_idx] : 0u;
-                    sfa1 = v_sf1 ? sm.s_wsb[lr_sf1][sf_idx] : 0u;
+                    sfa0 = v_sf0 ? sm.sc.s_wsb[lr_sf0][sf_idx] : 0u;
+                    sfa1 = v_sf1 ? sm.sc.s_wsb[lr_sf1][sf_idx] : 0u;
                 }
 
                 const uint32_t xh_st = TMA_H ? cur_st : cur_xs;
@@ -9776,8 +9825,10 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_col_omma_bn256_v107_ker
                 for (int q4 = 0; q4 < 2; ++q4) {
                     const uint32_t tok_q4 = (static_cast<uint32_t>(q4) << 6) + (wn << 5);
                     const bool     has_rb = (tok_q4 + 16u < p_cnt);
-                    sfb_hi_q[q4] = (tok_q4 < p_cnt && (tid4 < 2u || has_rb))
-                                       ? sm.u.p.s_x_sf[cur_xs][tok_q4 + tid4 * 8u + gid] : 0u;
+                    const uint32_t sf_t   = tok_q4 + tid4 * 8u + gid;
+                    sfb_hi_q[q4] = (tok_q4 < p_cnt && (tid4 < 2u || has_rb) && sf_t < p_cnt)
+                                       ? (COALESCED_SH ? sm.u.p.s_x_sf[k128][sf_t ^ sh_xor] : sm.u.p.s_x_sf[cur_xs][sf_t])
+                                       : 0u;
                 }
 
                 // --- First k64 half (B=0) ---
@@ -10596,6 +10647,10 @@ inline void launch_moe_prefill_w2_col_omma_bn256_v107(
         const char* e = std::getenv("SPARK_V107_MOE_W2_16W");
         return e ? std::atoi(e) : 0;
     }();
+    static const int use_w2_coalesced_sh = []() {
+        const char* e = std::getenv("SPARK_V12_PF_W2_COALESCED_SH");
+        return e ? std::atoi(e) : 0;
+    }();
 
     const bool eff_t128 = w2_is_t128 && ((N_lat & 255) == 0);
     const uint32_t n_d_tiles = static_cast<uint32_t>((N_lat + 255) / 256);
@@ -10655,33 +10710,37 @@ inline void launch_moe_prefill_w2_col_omma_bn256_v107(
                               : max_ws_tiles;
     const dim3 grid(n_d_tiles, grid_y);
 
-#define CHONK_LAUNCH_W2_BN256_V107(RW, S2, TH)                                                          \
-    do {                                                                                                \
-        detail_prefill_v8::configure_smem_once<moe_prefill_w2_col_omma_bn256_v107_kernel<RW, S2, TH>>(  \
-            kV107MoeW2Bn256SmemBytes);                                                                  \
-        moe_prefill_w2_col_omma_bn256_v107_kernel<RW, S2, TH>                                           \
-            <<<grid, 512, kV107MoeW2Bn256SmemBytes, stream>>>(                                          \
-                tmapW, tmapH, s2_view, d_s2_col_unpacked, d_ws_tiles, d_num_ws_tiles,                   \
-                d_sorted_tok, d_sorted_w, d_H_fp4, d_SH_ue8m0, d_ws_k128_mask, d_Y_f32,                 \
-                static_cast<uint32_t>(N_lat), static_cast<uint32_t>(K_mid),                             \
-                static_cast<uint32_t>(eff_e_beg), static_cast<uint32_t>(eff_e_end),                     \
-                h_l2_resident, static_cast<uint32_t>(h_row_base > 0 ? h_row_base : 0),                  \
-                d_exp_offsets, d_tile_offsets, static_cast<uint32_t>(E), d_Y_bf16, eff_t128);           \
+    const bool use_coalesced_sh = (use_w2_coalesced_sh != 0) && use_tma_h &&
+                                  (K_mid <= 4096) && ((K_mid & 127) == 0);
+
+#define CHONK_LAUNCH_W2_BN256_V107(RW, S2, TH, CSH, SMEM_B)                                                 \
+    do {                                                                                                    \
+        detail_prefill_v8::configure_smem_once<moe_prefill_w2_col_omma_bn256_v107_kernel<RW, S2, TH, CSH>>( \
+            SMEM_B);                                                                                        \
+        moe_prefill_w2_col_omma_bn256_v107_kernel<RW, S2, TH, CSH>                                          \
+            <<<grid, 512, SMEM_B, stream>>>(                                                                \
+                tmapW, tmapH, s2_view, d_s2_col_unpacked, d_ws_tiles, d_num_ws_tiles,                       \
+                d_sorted_tok, d_sorted_w, d_H_fp4, d_SH_ue8m0, d_ws_k128_mask, d_Y_f32,                     \
+                static_cast<uint32_t>(N_lat), static_cast<uint32_t>(K_mid),                                 \
+                static_cast<uint32_t>(eff_e_beg), static_cast<uint32_t>(eff_e_end),                         \
+                h_l2_resident, static_cast<uint32_t>(h_row_base > 0 ? h_row_base : 0),                      \
+                d_exp_offsets, d_tile_offsets, static_cast<uint32_t>(E), d_Y_bf16, eff_t128);               \
     } while (0)
 
-#define CHONK_DISPATCH_W2_BN256_V107_TH(TH)                               \
-    do {                                                                  \
-        if (apply_rw) {                                                   \
-            if (use_s2) CHONK_LAUNCH_W2_BN256_V107(true, true, TH);       \
-            else        CHONK_LAUNCH_W2_BN256_V107(true, false, TH);      \
-        } else {                                                          \
-            if (use_s2) CHONK_LAUNCH_W2_BN256_V107(false, true, TH);      \
-            else        CHONK_LAUNCH_W2_BN256_V107(false, false, TH);     \
-        }                                                                 \
+#define CHONK_DISPATCH_W2_BN256_V107_TH(TH, CSH, SMEM_B)                               \
+    do {                                                                               \
+        if (apply_rw) {                                                                \
+            if (use_s2) CHONK_LAUNCH_W2_BN256_V107(true, true, TH, CSH, SMEM_B);       \
+            else        CHONK_LAUNCH_W2_BN256_V107(true, false, TH, CSH, SMEM_B);      \
+        } else {                                                                       \
+            if (use_s2) CHONK_LAUNCH_W2_BN256_V107(false, true, TH, CSH, SMEM_B);      \
+            else        CHONK_LAUNCH_W2_BN256_V107(false, false, TH, CSH, SMEM_B);     \
+        }                                                                              \
     } while (0)
 
-    if (use_tma_h) CHONK_DISPATCH_W2_BN256_V107_TH(true);
-    else           CHONK_DISPATCH_W2_BN256_V107_TH(false);
+    if (use_coalesced_sh) CHONK_DISPATCH_W2_BN256_V107_TH(true, true, kV107MoeW2Bn256CoalescedSmemBytes);
+    else if (use_tma_h)   CHONK_DISPATCH_W2_BN256_V107_TH(true, false, kV107MoeW2Bn256SmemBytes);
+    else                  CHONK_DISPATCH_W2_BN256_V107_TH(false, false, kV107MoeW2Bn256SmemBytes);
 
 #undef CHONK_DISPATCH_W2_BN256_V107_TH
 #undef CHONK_LAUNCH_W2_BN256_V107

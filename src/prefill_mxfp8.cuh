@@ -1857,6 +1857,11 @@ private:
                 cublasLtMatmulPreferenceSetAttribute(
                     pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                     &workspace_bytes_, sizeof(workspace_bytes_));
+                const uint32_t red_mask =
+                    CUBLASLT_REDUCTION_SCHEME_NONE | CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+                cublasLtMatmulPreferenceSetAttribute(
+                    pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
+                    &red_mask, sizeof(red_mask));
                 cublasLtMatmulHeuristicResult_t heurs[16]{};
                 int returned = 0;
                 cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
@@ -2030,6 +2035,11 @@ private:
                 cublasLtMatmulPreferenceSetAttribute(
                     pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                     &workspace_bytes_, sizeof(workspace_bytes_));
+                const uint32_t red_mask =
+                    CUBLASLT_REDUCTION_SCHEME_NONE | CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+                cublasLtMatmulPreferenceSetAttribute(
+                    pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
+                    &red_mask, sizeof(red_mask));
 
                 cublasLtMatmulHeuristicResult_t heurs[64]{};
                 int returned = 0;
@@ -2095,6 +2105,11 @@ private:
         cublasLtMatmulPreferenceSetAttribute(
             pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
             &workspace_bytes_, sizeof(workspace_bytes_));
+        const uint32_t red_mask =
+            CUBLASLT_REDUCTION_SCHEME_NONE | CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+        cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
+            &red_mask, sizeof(red_mask));
         cublasLtMatmulHeuristicResult_t heurs[64]{};
         int returned = 0;
         cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(

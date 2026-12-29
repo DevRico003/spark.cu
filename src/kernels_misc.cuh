@@ -280,7 +280,7 @@ __global__ void f32_to_rmsnorm_bf16_kernel(
         float sum_sq = 0.0f;
         int k = 0;
         for (int i = tid; i < n_f4; i += blockDim.x) {
-            const float4 xv = ld_nc_f4(x_f4 + i);
+            const float4 xv = x_f4[i];
             const float r0 = __bfloat162float(__float2bfloat16_rn(xv.x));
             const float r1 = __bfloat162float(__float2bfloat16_rn(xv.y));
             const float r2 = __bfloat162float(__float2bfloat16_rn(xv.z));
