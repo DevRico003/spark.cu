@@ -900,19 +900,20 @@ struct HybridDrafterController {
                 return false;
             }
 
-            // Opening 4 DFlash2 rounds: skip EAGLE-3 probe on JSON burst or fast Structured (>= 145 tok/s)
+            // Opening 4 DFlash2 rounds: skip EAGLE-3 probe on JSON burst or when DFlash2 >= 118 tok/s
+            // (zero EAGLE-3 calibration detour on short Tech2Wild prompts where DFlash2 already beats EAGLE-3's ~119 ceiling)
             if (!eagle_probe_done) {
                 if (state.dflash_json_burst) {
                     eagle_probe_done = true;
                     return false;
                 }
                 if (dflash_bandit_rounds >= 4) {
-                    if (dflash_rate_ema >= 145.0f) {
+                    if (dflash_rate_ema >= 118.0f) {
                         eagle_probe_done = true;
                         return false;
                     }
-                    // Trigger 4-round EAGLE-3 probe
-                    eagle_probe_rem = 4;
+                    // Trigger 3-round EAGLE-3 probe
+                    eagle_probe_rem = 3;
                     eagle_rate_init = false;
                     eagle_rate_ema = 0.0f;
                     state.prefer_dflash = false;
@@ -933,8 +934,8 @@ struct HybridDrafterController {
                 return false;
             }
 
-            // Steady-state DFlash2: never demote during JSON burst or >= 145 tok/s
-            if (state.dflash_json_burst || dflash_rate_ema >= 145.0f) {
+            // Steady-state DFlash2: never demote during JSON burst or >= 118 tok/s
+            if (state.dflash_json_burst || dflash_rate_ema >= 118.0f) {
                 dflash_under_streak = 0;
                 return false;
             }
@@ -1066,7 +1067,7 @@ struct HybridDrafterController {
                 return true;
             }
 
-            // Active 4-round EAGLE-3 opening probe
+            // Active 3-round EAGLE-3 opening probe
             if (eagle_probe_rem > 0) {
                 --eagle_probe_rem;
                 if (eagle_probe_rem == 0) {

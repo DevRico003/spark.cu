@@ -472,20 +472,20 @@ int main() {
             return 1000.0f * static_cast<float>(n_acc + 1) / rate_tok_s;
         };
 
-        // 9a. Prose (df=105, eg=91 -> 4-round EAGLE probe -> returns to & stays in DFlash2)
+        // 9a. Prose (df=105, eg=91 -> 3-round EAGLE probe -> returns to & stays in DFlash2)
         {
             auto ctrl = make_bandit_ctrl();
             float p[15]; fill_const(p, 15, 0.65f);
-            // Opening 4 DFlash2 rounds at 105 tok/s -> triggers probe on round 4
+            // Opening 4 DFlash2 rounds at 105 tok/s (< 118.0f) -> triggers 3-round probe on round 4
             for (int r = 0; r < 3; ++r) {
                 assert(!ctrl.on_dflash_round(2, ctrl.state.dflash_cur_block, 2.2f, 0.1f, 2.4f, p, 5, round_ms_for_rate(2, 105.0f)));
                 assert(ctrl.state.prefer_dflash);
             }
             assert(ctrl.on_dflash_round(2, ctrl.state.dflash_cur_block, 2.2f, 0.1f, 2.4f, p, 5, round_ms_for_rate(2, 105.0f)));
-            assert(!ctrl.state.prefer_dflash && ctrl.eagle_probe_rem == 4);
+            assert(!ctrl.state.prefer_dflash && ctrl.eagle_probe_rem == 3);
 
-            // 4-round EAGLE-3 probe at 91 tok/s -> immediately promotes back to DFlash2 on round 4!
-            for (int r = 0; r < 3; ++r) {
+            // 3-round EAGLE-3 probe at 91 tok/s -> immediately promotes back to DFlash2 on round 3!
+            for (int r = 0; r < 2; ++r) {
                 assert(!ctrl.on_eagle_round(2, false, round_ms_for_rate(2, 91.0f)));
                 assert(!ctrl.state.prefer_dflash);
             }
@@ -497,10 +497,10 @@ int main() {
                 assert(!ctrl.on_dflash_round(2, ctrl.state.dflash_cur_block, 2.2f, 0.1f, 2.4f, p, 5, round_ms_for_rate(2, 105.0f)));
                 assert(ctrl.state.prefer_dflash);
             }
-            std::puts("  [Bandit Prose df=105 eg=91] -> stays DFlash2 OK");
+            std::puts("  [Bandit Prose df=105 eg=91] -> 3-round probe, stays DFlash2 OK");
         }
 
-        // 9b. tlwu Code (df=114, eg=120 -> switches to & stays in EAGLE-3)
+        // 9b. tlwu Code (df=114, eg=120 -> 3-round probe -> switches to & stays in EAGLE-3)
         {
             auto ctrl = make_bandit_ctrl();
             float p[15]; fill_const(p, 15, 0.74f);
@@ -508,10 +508,10 @@ int main() {
                 assert(!ctrl.on_dflash_round(3, ctrl.state.dflash_cur_block, 3.0f, 0.12f, 3.2f, p, 7, round_ms_for_rate(3, 114.0f)));
             }
             assert(ctrl.on_dflash_round(3, ctrl.state.dflash_cur_block, 3.0f, 0.12f, 3.2f, p, 7, round_ms_for_rate(3, 114.0f)));
-            assert(!ctrl.state.prefer_dflash && ctrl.eagle_probe_rem == 4);
+            assert(!ctrl.state.prefer_dflash && ctrl.eagle_probe_rem == 3);
 
-            // 4-round EAGLE-3 probe at 120 tok/s (120 > 114 * 1.02 = 116.28) -> stays in EAGLE-3!
-            for (int r = 0; r < 4; ++r) {
+            // 3-round EAGLE-3 probe at 120 tok/s (120 > 114 * 1.02 = 116.28) -> stays in EAGLE-3!
+            for (int r = 0; r < 3; ++r) {
                 assert(!ctrl.on_eagle_round(3, false, round_ms_for_rate(3, 120.0f)));
                 assert(!ctrl.state.prefer_dflash);
             }
@@ -532,27 +532,21 @@ int main() {
             std::puts("  [Bandit tlwu Code df=114 eg=120] -> switches to EAGLE-3 OK");
         }
 
-        // 9c. Wave 3 Code (df=132, eg=119 -> stays DFlash2)
+        // 9c. Wave 3 Code (df=132 >= 118 -> 0 EAGLE rounds, stays directly in DFlash2!)
         {
             auto ctrl = make_bandit_ctrl();
             float p[15]; fill_const(p, 15, 0.80f);
-            for (int r = 0; r < 3; ++r) {
-                assert(!ctrl.on_dflash_round(4, ctrl.state.dflash_cur_block, 4.0f, 0.18f, 4.3f, p, 7, round_ms_for_rate(4, 132.0f)));
-            }
-            assert(ctrl.on_dflash_round(4, ctrl.state.dflash_cur_block, 4.0f, 0.18f, 4.3f, p, 7, round_ms_for_rate(4, 132.0f)));
-            assert(!ctrl.state.prefer_dflash && ctrl.eagle_probe_rem == 4);
-
-            for (int r = 0; r < 3; ++r) {
-                assert(!ctrl.on_eagle_round(3, false, round_ms_for_rate(3, 119.0f)));
-            }
-            // 119 <= 132 * 1.02 -> immediately promotes back to DFlash2!
-            assert(ctrl.on_eagle_round(3, false, round_ms_for_rate(3, 119.0f)));
-            assert(ctrl.state.prefer_dflash && ctrl.eagle_probe_done);
-            for (int r = 0; r < 20; ++r) {
-                assert(!ctrl.on_dflash_round(4, ctrl.state.dflash_cur_block, 4.0f, 0.18f, 4.3f, p, 7, round_ms_for_rate(4, 132.0f)));
+            int eagle_rounds = 0;
+            for (int r = 0; r < 24; ++r) {
+                const bool demote = ctrl.on_dflash_round(
+                    4, ctrl.state.dflash_cur_block, 4.0f, 0.18f, 4.3f, p, 7, round_ms_for_rate(4, 132.0f));
+                assert(!demote);
                 assert(ctrl.state.prefer_dflash);
+                if (!ctrl.state.prefer_dflash) ++eagle_rounds;
             }
-            std::puts("  [Bandit Wave3 Code df=132 eg=119] -> stays DFlash2 OK");
+            assert(eagle_rounds == 0);
+            assert(ctrl.eagle_probe_done && !ctrl.eagle_rate_init);
+            std::puts("  [Bandit Wave3 Code df=132] -> 0 EAGLE rounds, stays DFlash2 OK");
         }
 
         // 9d. Structured (df=265 -> 0 EAGLE rounds!)
@@ -581,7 +575,7 @@ int main() {
             for (int r = 0; r < 4; ++r) {
                 ctrl.on_dflash_round(3, ctrl.state.dflash_cur_block, 3.0f, 0.12f, 3.2f, p_code, 7, round_ms_for_rate(3, 114.0f));
             }
-            for (int r = 0; r < 4; ++r) {
+            for (int r = 0; r < 3; ++r) {
                 ctrl.on_eagle_round(3, false, round_ms_for_rate(3, 120.0f));
             }
             assert(!ctrl.state.prefer_dflash);
@@ -601,7 +595,7 @@ int main() {
             for (int r = 0; r < 4; ++r) {
                 ctrl2.on_dflash_round(3, ctrl2.state.dflash_cur_block, 3.0f, 0.12f, 3.2f, p_code, 7, round_ms_for_rate(3, 105.0f));
             }
-            for (int r = 0; r < 4; ++r) {
+            for (int r = 0; r < 3; ++r) {
                 ctrl2.on_eagle_round(3, false, round_ms_for_rate(3, 120.0f));
             }
             assert(!ctrl2.state.prefer_dflash);
@@ -626,7 +620,7 @@ int main() {
             for (int r = 0; r < 4; ++r) {
                 ctrl.on_dflash_round(3, ctrl.state.dflash_cur_block, 3.0f, 0.12f, 3.2f, p_think, 7, round_ms_for_rate(3, 114.0f));
             }
-            for (int r = 0; r < 4; ++r) {
+            for (int r = 0; r < 3; ++r) {
                 ctrl.on_eagle_round(3, false, round_ms_for_rate(3, 120.0f));
             }
             assert(!ctrl.state.prefer_dflash);
@@ -655,7 +649,7 @@ int main() {
             for (int r = 0; r < 4; ++r) {
                 ctrl_hi.on_dflash_round(3, ctrl_hi.state.dflash_cur_block, 3.0f, 0.12f, 3.2f, p_think, 7, round_ms_for_rate(3, 114.0f));
             }
-            for (int r = 0; r < 4; ++r) {
+            for (int r = 0; r < 3; ++r) {
                 ctrl_hi.on_eagle_round(3, false, round_ms_for_rate(3, 120.0f));
             }
             assert(!ctrl_hi.on_eagle_round(7, false, round_ms_for_rate(7, 150.0f)));
@@ -667,7 +661,7 @@ int main() {
             for (int r = 0; r < 4; ++r) {
                 ctrl_drop.on_dflash_round(3, ctrl_drop.state.dflash_cur_block, 3.0f, 0.12f, 3.2f, p_think, 7, round_ms_for_rate(3, 110.0f));
             }
-            for (int r = 0; r < 4; ++r) {
+            for (int r = 0; r < 3; ++r) {
                 ctrl_drop.on_eagle_round(2, false, round_ms_for_rate(2, 105.0f));
             }
             assert(ctrl_drop.state.prefer_dflash && ctrl_drop.eagle_probe_done);
@@ -679,6 +673,24 @@ int main() {
             }
             assert(demoted_steady && !ctrl_drop.state.prefer_dflash);
             std::puts("  [Bandit [THINK]->JSON + high-acc promo + steady demote] OK");
+        }
+
+        // 9g. Tech2Wild short-turn regression: df=135 tok/s triggers 0 EAGLE rounds (zero detour tax!)
+        {
+            auto ctrl = make_bandit_ctrl();
+            float p[15]; fill_const(p, 15, 0.82f);
+            int eagle_rounds = 0;
+            for (int r = 0; r < 15; ++r) {
+                const bool demote = ctrl.on_dflash_round(
+                    4, ctrl.state.dflash_cur_block, 4.1f, 0.19f, 4.4f, p, 7, round_ms_for_rate(4, 135.0f));
+                assert(!demote);
+                assert(ctrl.state.prefer_dflash);
+                if (!ctrl.state.prefer_dflash) ++eagle_rounds;
+            }
+            assert(eagle_rounds == 0);
+            assert(ctrl.eagle_probe_done);
+            assert(!ctrl.eagle_rate_init);
+            std::puts("  [Bandit Tech2Wild short-turn df=135] -> 0 EAGLE rounds OK");
         }
     }
 

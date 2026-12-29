@@ -4239,27 +4239,23 @@ int main(int argc, char** argv) {
                 preset_name == "v10-crown" || preset_name == "v10-lossless-turbo" ||
                 preset_name == "v10-turbo" || preset_name == "v10-fitq-turbo" ||
                 preset_name == "v11-lossless" || preset_name == "v11-crown" || preset_name == "v11-turbo" ||
-                preset_name == "v12-lossless" || preset_name == "v12-crown" || preset_name == "v12-turbo") {
+                preset_name == "v12-exact" || preset_name == "v12-lossless" || preset_name == "v12-crown" || preset_name == "v12-turbo") {
                 // Wave 2C: v9 depth-3 Tree-5 (0->a0->a1->a2, 0->b0, max_emitted=4, draft_top_p=1.0)
                 // beats Bushy Tree-5 (max_emitted=3) on eagle3_v9_stock_20k at T=1.0 top_p=0.95;
                 // keep --bushy-tree5 opt-in for high-entropy T>=1.0 top_p=1.0!
                 opts.bushy_tree5 = false;
             }
-            if (preset_name == "v12-lossless" || preset_name == "v12-crown" || preset_name == "v12-turbo") {
+            if (preset_name == "v12-exact" || preset_name == "v12-lossless" || preset_name == "v12-crown" || preset_name == "v12-turbo") {
                 // Bake proven V12 silicon winners natively (overwrite=0 so explicit user env vars always win!)
                 setenv("SPARK_V11_PF_DSA_DROP_NORM", "1", 0);
-                setenv("SPARK_V11_PF_FUSED_GDP_BD", "2", 0);
+                setenv("SPARK_V11_PF_FUSED_GDP_BD", (preset_name == "v12-exact") ? "0" : "2", 0);
                 setenv("SPARK_V11_PF_WHT16_SHW2", "0", 0);
                 setenv("SPARK_V12_DOSA_BALL", "0", 0);
                 setenv("SPARK_V11_DFLASH_FC_NV4", "1", 0);
                 setenv("SPARK_V11_DFLASH_FP8_KV", "1", 0);
-                if (preset_name == "v12-crown" || preset_name == "v12-turbo") {
-                    setenv("SPARK_V12_PA_MOE_SPEC", "1", 0);
-                    setenv("SPARK_V12_EVICT_DFLASH", "1", 0);
-                } else {
-                    setenv("SPARK_V12_PA_MOE_SPEC", "0", 0);
-                    setenv("SPARK_V12_EVICT_DFLASH", "0", 0);
-                }
+                // v12-crown enables PA-MoE-Spec + EVICT; v12-turbo disables PA-MoE-Spec on top of FITQ NonMoE (12/12 quality)
+                setenv("SPARK_V12_PA_MOE_SPEC", (preset_name == "v12-crown") ? "1" : "0", 0);
+                setenv("SPARK_V12_EVICT_DFLASH", (preset_name == "v12-crown" || preset_name == "v12-turbo") ? "1" : "0", 0);
             }
             if (set_max_seq) opts.max_seq_len = saved_max_seq;
             if (saved_kv != 0) opts.kv_pool_tokens = saved_kv;
@@ -4535,7 +4531,7 @@ int main(int argc, char** argv) {
         else {
             const bool is_help = (a == "--help" || a == "-h");
             std::fprintf(is_help ? stdout : stderr,
-                "Usage: %s --model <dir> [--preset exact|fp8|turbo|e32|ultra|hyper|v4|v6-lossless|v6-lossless-k10|v6-crown|v6-turbo|v7-lossless|v7-lossless-k10|v8-lossless|v8-lossless-k10|v8-lossless-turbo|v9-exact|v9-lossless|v9-lossless-turbo|v10-exact|v10-lossless|v10-crown|v10-turbo|v10-fitq-turbo|v11-lossless|v11-crown|v11-turbo] [--serve --port 8091]\n"
+                "Usage: %s --model <dir> [--preset exact|fp8|turbo|e32|ultra|hyper|v4|v6-lossless|v6-lossless-k10|v6-crown|v6-turbo|v7-lossless|v7-lossless-k10|v8-lossless|v8-lossless-k10|v8-lossless-turbo|v9-exact|v9-lossless|v9-lossless-turbo|v10-exact|v10-lossless|v10-crown|v10-turbo|v10-fitq-turbo|v11-lossless|v11-crown|v11-turbo|v12-exact|v12-lossless|v12-crown|v12-turbo] [--serve --port 8091]\n"
                 "       [--fitq-eora <path.bin>] [--fitq-c <f>] [--fitq-nonmoe 0|1] [--fitq-w1 0|1] [--fitq-w2 0|1] [--fitq-max-m 1..16]\n"
                 "       [--qtip-eora-w1 <path.bin>] [--qtip-eora-c <f>] [--v10-turbo-adaptive]\n"
                 "       [--w1-bitplane-c <f>] [--w1-bitplane-csign <f>] [--w1-bitplane-inplace] [--gdp-state-fp16] [--shared-w2-sparse-v10] [--w2-mlp768-det]\n"
