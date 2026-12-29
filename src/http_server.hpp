@@ -3,6 +3,7 @@
 #include "tekken.hpp"
 
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -124,6 +125,7 @@ struct MetricHistogram {
     uint64_t total = 0;
     double sum = 0.0;
     void observe(double v) {
+        if (!std::isfinite(v)) return; // a NaN/Inf would permanently poison _sum
         if (v < 0.0) v = 0.0;
         for (size_t i = 0; i < buckets.size(); ++i) {
             if (v <= buckets[i]) ++counts[i];
@@ -164,7 +166,7 @@ struct HttpServerConfig {
     std::string host = "0.0.0.0";
     int port = 8000;
     std::string model_id = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
-    std::string metrics_namespace = "spark_cu";
+    std::string metrics_namespace = "spark_cu"; // Prometheus prefix for spark_* metrics (see /metrics)
     int32_t max_model_len = 1048576;
     // Serialize calls into GenerateFn with a mutex (safe for single-stream GPU engine).
     // Ignored (non-blocking concurrent) when a ContinuousBatchScheduler is attached.

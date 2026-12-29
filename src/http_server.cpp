@@ -830,9 +830,11 @@ void HttpServer::record_metrics(const GenerationStats& st, const std::string& re
     // prefill_ms would inflate throughput on cache hits.
     const double prefill_ms = std::max(0.0, st.prefill_ms);
     const double decode_ms = std::max(0.0, st.decode_ms);
-    // Labelled histogram: every request contributes an observation, even when
-    // measured 0.0. The unlabelled summary _count/_sum in handle_metrics comes
-    // from the merged TokenCounters snapshot (timed prefills only, live).
+    // Namespaced histogram (<ns>_request_prefill_time_seconds): every request
+    // contributes an observation, even when measured 0.0. The unlabelled
+    // vllm:request_prefill_time_seconds summary _count/_sum in handle_metrics
+    // comes from the merged TokenCounters snapshot (timed prefills only, live).
+    // Separate names keep each family a single # TYPE in the exposition.
     prefill_seconds_.observe(prefill_ms / 1000.0);
     decode_seconds_.observe(decode_ms / 1000.0);
     if (decode_ms > 0.0 && completion > 0) {
@@ -1088,11 +1090,12 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
     while (!ns.empty() && ns.back() == '_') ns.pop_back();
     if (ns.empty() || (ns[0] >= '0' && ns[0] <= '9')) ns = "spark_cu";
     const std::string model_label = prom_escape_label(cfg_.model_id);
-    // When the configured namespace is itself "vllm", the spark metrics
-    // already carry the vllm prefix (vllm_waiting_requests, ...), so emitting
-    // the vllm:* aliases for the same values would duplicate them. Suppress
-    // only those five aliases; histograms, request_success, and
-    // kv_cache_usage_perc have no vllm_* counterpart and are always emitted.
+    // When the configured namespace is itself "vllm", spark metrics carry the
+    // vllm_ prefix (vllm_waiting_requests, ...). The five vllm:* aliases and
+    // two legacy bare aliases report the same values under distinct names;
+    // hide them so each value has one name. Histograms, request_success,
+    // and kv_cache_usage_perc have no vllm_* counterpart and are always
+    // emitted.
     const bool suppress_vllm_aliases = (ns == "vllm");
     std::ostringstream oss;
     // Preserve small time deltas even after days of cumulative prefill time.
@@ -1249,7 +1252,7 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
         << "# TYPE " << ns << "_scheduler_max_concurrent_batch gauge\n"
         << ns << "_scheduler_max_concurrent_batch " << m.scheduler.max_concurrent_batch_observed << "\n";
     // Labelled latency/token histograms (vLLM shape: _bucket{le=..}, _sum, _count).
-    auto emit_hist = [&](const char* name, const char* help, const MetricHistogram& h) {
+    auto emit_hist = [&](const std::string& name, const char* help, const MetricHistogram& h) {
         oss << "# HELP " << name << " " << help << "\n# TYPE " << name << " histogram\n";
         char le_buf[32];
         for (size_t i = 0; i < h.buckets.size(); ++i) {
@@ -1264,7 +1267,7 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
     emit_hist("vllm:time_to_first_token_seconds", "Time to first token in seconds", m.ttft_seconds);
     emit_hist("vllm:e2e_request_latency_seconds", "End-to-end request latency in seconds", m.e2e_seconds);
     emit_hist("vllm:request_queue_time_seconds", "Time spent waiting in the scheduler queue", m.queue_seconds);
-    emit_hist("vllm:request_prefill_time_seconds", "Time spent in prefill", m.prefill_seconds);
+    emit_hist(ns + "_request_prefill_time_seconds", "Time spent in prefill (per completed request)", m.prefill_seconds);
     emit_hist("vllm:request_decode_time_seconds", "Time spent in decode", m.decode_seconds);
     emit_hist("vllm:request_prompt_tokens", "Number of prompt tokens per request", m.request_prompt_tokens);
     emit_hist("vllm:request_generation_tokens", "Number of generation tokens per request", m.request_generation_tokens);
@@ -1315,8 +1318,6 @@ void HttpServer::handle_tokenize(int fd, const std::string& body) {
 // POST /v1/completions (OpenAI Completions: string/token-ID prompts, SSE,
 //                       ignore_eos, and teacher-forced echo/prompt_logprobs)
 // ---------------------------------------------------------------------------
-
-
 void HttpServer::handle_completions(int fd, const std::string& body) {
     json::Value root;
     try {
@@ -1454,7 +1455,6 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
     }
 
     const int64_t created = now_epoch_sec();
-    // Same active-request accounting as chat/Anthropic handlers (was missing here).
     ActiveGuard active_guard(active_requests_);
     // Teacher-forced prompt logprobs path (`echo=true, logprobs=1` or `prompt_logprobs>=0`)
     if ((want_echo && want_logprobs) || want_prompt_logprobs) {
@@ -1649,8 +1649,6 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
 // ---------------------------------------------------------------------------
 // POST /v1/chat/completions (OpenAI-Compatible Streaming & Non-Streaming)
 // ---------------------------------------------------------------------------
-
-
 void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     json::Value root;
     try {

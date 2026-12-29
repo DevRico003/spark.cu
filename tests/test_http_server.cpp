@@ -265,10 +265,11 @@ int main(int argc, char** argv) {
         CHECK(r_prom.find("vllm:spec_decode_draft_acceptance_rate 0.75") != std::string::npos);
         CHECK(r_prom.find("vllm:num_requests_waiting 0") != std::string::npos);
         CHECK(r_prom.find("vllm:prompt_tokens_cached_total 0\n") != std::string::npos);
-        // Labelled histogram _count/_sum (all requests); the unlabelled
-        // summary _count/_sum (timed-only, live) is asserted in test_scheduler.
-        CHECK(r_prom.find("vllm:request_prefill_time_seconds_count{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
-        CHECK(r_prom.find("vllm:request_prefill_time_seconds_sum{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 0.02") != std::string::npos);
+        // Namespaced histogram _count/_sum (all requests); the unlabelled
+        // vllm:request_prefill_time_seconds summary _count/_sum (timed-only,
+        // live) is asserted in test_scheduler. Separate names, single # TYPE.
+        CHECK(r_prom.find("spark_cu_request_prefill_time_seconds_count{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
+        CHECK(r_prom.find("spark_cu_request_prefill_time_seconds_sum{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 0.02") != std::string::npos);
         CHECK(r_prom.find("vllm:num_requests_running 0") != std::string::npos);
         CHECK(r_prom.find("vllm:request_success{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
         // Engine finish_reason is recorded before handler-side tool_calls mapping.
@@ -278,7 +279,7 @@ int main(int argc, char** argv) {
         CHECK(r_prom.find("vllm:time_to_first_token_seconds_bucket{le=\"+Inf\",model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
         CHECK(r_prom.find("vllm:time_to_first_token_seconds_count{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
         CHECK(r_prom.find("vllm:e2e_request_latency_seconds_count{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
-        CHECK(r_prom.find("vllm:request_prefill_time_seconds_count{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
+        CHECK(r_prom.find("spark_cu_request_prefill_time_seconds_count{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
         CHECK(r_prom.find("vllm:request_decode_time_seconds_count{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
         CHECK(r_prom.find("vllm:request_prompt_tokens_count{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
         CHECK(r_prom.find("vllm:request_generation_tokens_count{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
@@ -396,7 +397,7 @@ int main(int argc, char** argv) {
         // 9a. OpenAI HTTP 400 when prompt + max_tokens > max_model_len (64)
         {
             const std::string body =
-                "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"max_tokens\":60,"
+                "{\"model\":\"m\",\"max_tokens\":60,"
                 "\"messages\":[{\"role\":\"user\",\"content\":\"Hello world!\"}]}";
             std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
                               "Content-Type: application/json\r\nContent-Length: " +
@@ -414,7 +415,7 @@ int main(int argc, char** argv) {
             std::string long_msg;
             for (int i = 0; i < 40; ++i) long_msg += "overflow token sequence ";
             const std::string body =
-                "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"max_tokens\":16,"
+                "{\"model\":\"m\",\"max_tokens\":16,"
                 "\"messages\":[{\"role\":\"user\",\"content\":\"" + long_msg + "\"}]}";
             std::string req = "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n"
                               "Content-Type: application/json\r\nContent-Length: " +
@@ -432,7 +433,7 @@ int main(int argc, char** argv) {
         // 9c. Reasoning effort & thinking budgets (chat_template_kwargs, sampling_params, output_config)
         {
             const std::string body =
-                "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"max_tokens\":16,"
+                "{\"model\":\"m\",\"max_tokens\":16,"
                 "\"chat_template_kwargs\":{\"reasoning_effort\":\"medium\"},"
                 "\"sampling_params\":{\"thinking_budget\":2500},"
                 "\"tool_choice\":\"none\","
@@ -460,7 +461,7 @@ int main(int argc, char** argv) {
         // 9d. Anthropic output_config.effort + image block + thinking.budget_tokens
         {
             const std::string body =
-                "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"max_tokens\":16,"
+                "{\"model\":\"m\",\"max_tokens\":16,"
                 "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":3333},"
                 "\"output_config\":{\"effort\":\"xhigh\"},"
                 "\"messages\":[{\"role\":\"user\",\"content\":["
@@ -490,7 +491,7 @@ int main(int argc, char** argv) {
             for (int i = 0; i < 4; ++i) {
                 clients.emplace_back([&, i]() {
                     const std::string body =
-                        "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"stream\":true,\"max_tokens\":16,"
+                        "{\"model\":\"m\",\"stream\":true,\"max_tokens\":16,"
                         "\"messages\":[{\"role\":\"user\",\"content\":\"Req " + std::to_string(i) + "\"}]}";
                     std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
                                       "Content-Type: application/json\r\nContent-Length: " +
@@ -556,7 +557,7 @@ int main(int argc, char** argv) {
 
             // /v1/completions with echo=true, logprobs=1 (SparkModelBench fidelity lane)
             const std::string f_body =
-                "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"prompt\":\"Hello world test\",\"max_tokens\":1,"
+                "{\"model\":\"m\",\"prompt\":\"Hello world test\",\"max_tokens\":1,"
                 "\"temperature\":0,\"echo\":true,\"logprobs\":1}";
             std::string f_req = "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
                                 "Content-Type: application/json\r\nContent-Length: " +
@@ -615,7 +616,7 @@ int main(int argc, char** argv) {
 
         {
             auto r = raw_http_call(port4, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
-            CHECK(r.find("vllm:request_prefill_time_seconds_count{model_name=\"" + escaped_model + "\"} 1") != std::string::npos);
+            CHECK(r.find("spark_cu_request_prefill_time_seconds_count{model_name=\"" + escaped_model + "\"} 1") != std::string::npos);
             CHECK(r.find("vllm:request_decode_time_seconds_count{model_name=\"" + escaped_model + "\"} 1") != std::string::npos);
             CHECK(r.find("vllm:e2e_request_latency_seconds_count{model_name=\"" + escaped_model + "\"} 1") != std::string::npos);
             CHECK(r.find("vllm:time_to_first_token_seconds_count{model_name=\"" + escaped_model + "\"} 1") != std::string::npos);
@@ -735,8 +736,8 @@ int main(int argc, char** argv) {
         srv7.stop();
         std::printf("[PASS] error requests do not diverge TTFT/e2e histogram counts\n");
     }
-    // 17. Namespace "vllm": spark metrics become vllm_* and the duplicating
-    //     vllm:* aliases (plus legacy bare aliases) are suppressed.
+    // 17. Namespace "vllm": spark metrics become vllm_* and the five
+    //     vllm:* aliases + two legacy bare aliases are hidden.
     {
         HttpServerConfig vcfg;
         vcfg.host = "127.0.0.1";
@@ -754,6 +755,7 @@ int main(int argc, char** argv) {
         CHECK(r.find("vllm:num_requests_waiting") == std::string::npos);
         CHECK(r.find("vllm:prompt_tokens_total") == std::string::npos);
         CHECK(r.find("vllm:num_requests_running") == std::string::npos);
+        CHECK(r.find("vllm:generation_tokens_total") == std::string::npos);
         CHECK(r.find("vllm:spec_decode_draft_acceptance_rate") == std::string::npos);
         CHECK(r.find("\nkv_pool_used_tokens ") == std::string::npos);
         CHECK(r.find("chonk_uptime_seconds") == std::string::npos);
