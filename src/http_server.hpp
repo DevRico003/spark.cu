@@ -68,6 +68,7 @@ struct GenerationStats {
     int32_t cached_prefix_tokens = 0;
     bool think_guard_closed      = false;
     bool rep_guard_stopped       = false;
+    bool cancelled               = false;
 };
 
 // Callback invoked by engine for each generated token ID.
@@ -325,6 +326,7 @@ private:
     uint64_t request_success_total_ = 0;
     std::map<std::string, uint64_t> finish_reason_counts_;
     double total_decode_ms_ = 0.0;
+    uint64_t decode_completion_tokens_ = 0;
     double last_prefill_tok_s_ = 0.0;
     double last_decode_tok_s_ = 0.0;
     MetricHistogram ttft_seconds_;
