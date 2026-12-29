@@ -308,15 +308,87 @@ bool decode_chunked_body(const std::string& raw, std::string& out) {
     return false;
 }
 
-bool read_http_request(int fd, HttpRequest& req, size_t max_body_bytes) {
+bool chunked_body_complete(std::string_view raw) {
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        const size_t crlf = raw.find("\r\n", pos);
+        if (crlf == std::string_view::npos) return false;
+        size_t size_end = crlf;
+        const size_t semi = raw.find(';', pos);
+        if (semi != std::string_view::npos && semi < crlf) size_end = semi;
+        size_t chunk_len = 0;
+        try {
+            chunk_len = static_cast<size_t>(std::stoull(std::string(raw.substr(pos, size_end - pos)), nullptr, 16));
+        } catch (...) {
+            return false;
+        }
+        pos = crlf + 2;
+        if (chunk_len == 0) return true;
+        if (chunk_len > raw.size() - pos || pos + chunk_len + 2 > raw.size()) return false;
+        if (raw.substr(pos + chunk_len, 2) != "\r\n") return false;
+        pos += chunk_len + 2;
+    }
+    return false;
+}
+
+bool send_100_continue(int fd) {
+    static constexpr std::string_view msg = "HTTP/1.1 100 Continue\r\n\r\n";
+    size_t sent = 0;
+    while (sent < msg.size()) {
+        ssize_t n = ::send(fd, msg.data() + sent, msg.size() - sent, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+// Returns >0 bytes read, 0 on clean EOF, -1 on error, -2 on timeout.
+ssize_t recv_with_timeout(int fd, char* buf, size_t len, int timeout_ms) {
+    if (timeout_ms <= 0) {
+        while (true) {
+            ssize_t n = ::recv(fd, buf, len, 0);
+            if (n < 0 && errno == EINTR) continue;
+            return n;
+        }
+    }
+    pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    while (true) {
+        int rc = ::poll(&pfd, 1, timeout_ms);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (rc == 0) return -2;
+        if (pfd.revents & POLLIN) {
+            ssize_t n = ::recv(fd, buf, len, 0);
+            if (n < 0 && errno == EINTR) continue;
+            return n;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return 0;
+        return -1;
+    }
+}
+
+// status_out: 0=EOF/unclassified, 400=bad request, 408=timeout, 413=payload too large
+bool read_http_request(int fd, HttpRequest& req, size_t max_body_bytes,
+                       int timeout_ms = 0, int* status_out = nullptr) {
+    if (status_out) *status_out = 0;
     std::string buf;
     buf.reserve(4096);
     char tmp[4096];
 
+    auto read_chunk = [&]() -> ssize_t {
+        return recv_with_timeout(fd, tmp, sizeof(tmp), timeout_ms);
+    };
+
     size_t header_end = std::string::npos;
     while (header_end == std::string::npos) {
-        if (buf.size() > 65536) return false;
-        ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        if (buf.size() > 65536) { if (status_out) *status_out = 400; return false; }
+        ssize_t n = read_chunk();
+        if (n == -2) { if (status_out) *status_out = 408; return false; }
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
             return false;
@@ -363,21 +435,29 @@ bool read_http_request(int fd, HttpRequest& req, size_t max_body_bytes) {
     const size_t body_start = header_end + 4;
     std::string body_raw = buf.substr(body_start);
 
+    auto expect_it = req.headers.find("expect");
+    if (expect_it != req.headers.end() &&
+        to_lower_ascii(expect_it->second).find("100-continue") != std::string::npos) {
+        if (!send_100_continue(fd)) return false;
+    }
+
     auto te_it = req.headers.find("transfer-encoding");
     bool is_chunked = (te_it != req.headers.end()
                        && to_lower_ascii(te_it->second).find("chunked") != std::string::npos);
 
     if (is_chunked) {
-        while (body_raw.find("0\r\n\r\n") == std::string::npos) {
-            if (body_raw.size() > max_body_bytes) return false;
-            ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        while (!chunked_body_complete(body_raw)) {
+            if (body_raw.size() > max_body_bytes) { if (status_out) *status_out = 413; return false; }
+            ssize_t n = read_chunk();
+            if (n == -2) { if (status_out) *status_out = 408; return false; }
             if (n <= 0) {
                 if (n < 0 && errno == EINTR) continue;
                 break;
             }
             body_raw.append(tmp, static_cast<size_t>(n));
         }
-        if (!decode_chunked_body(body_raw, req.body)) return false;
+        if (!decode_chunked_body(body_raw, req.body)) { if (status_out) *status_out = 400; return false; }
+        if (req.body.size() > max_body_bytes) { if (status_out) *status_out = 413; return false; }
         return true;
     }
 
@@ -385,15 +465,19 @@ bool read_http_request(int fd, HttpRequest& req, size_t max_body_bytes) {
     auto cl_it = req.headers.find("content-length");
     if (cl_it != req.headers.end()) {
         try {
-            content_length = static_cast<size_t>(std::stoull(cl_it->second));
+            size_t consumed = 0;
+            content_length = static_cast<size_t>(std::stoull(cl_it->second, &consumed));
+            if (consumed != cl_it->second.size()) throw std::invalid_argument("trailing");
         } catch (...) {
+            if (status_out) *status_out = 400;
             return false;
         }
     }
-    if (content_length > max_body_bytes) return false;
+    if (content_length > max_body_bytes) { if (status_out) *status_out = 413; return false; }
 
     while (body_raw.size() < content_length) {
-        ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        ssize_t n = read_chunk();
+        if (n == -2) { if (status_out) *status_out = 408; return false; }
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
             return false;
@@ -718,6 +802,11 @@ void HttpServer::stop() {
     if (was_running && accept_thread_.joinable()) {
         accept_thread_.join();
     }
+    // Wake any handler blocked in recv so stop() cannot hang on idle/partial clients.
+    {
+        std::lock_guard<std::mutex> lk(client_fds_mutex_);
+        for (int cfd : client_fds_) ::shutdown(cfd, SHUT_RDWR);
+    }
     // Wait cleanly for all active client handler threads to finish before destroying HttpServer
     std::unique_lock<std::mutex> lk(inflight_mutex_);
     inflight_cv_.wait(lk, [this]() { return inflight_handlers_ == 0; });
@@ -940,8 +1029,16 @@ void HttpServer::accept_loop() {
                 std::lock_guard<std::mutex> lk(inflight_mutex_);
                 ++inflight_handlers_;
             }
+            {
+                std::lock_guard<std::mutex> lk(client_fds_mutex_);
+                client_fds_.insert(cfd);
+            }
             std::thread([this, cfd]() {
                 handle_client(cfd);
+                {
+                    std::lock_guard<std::mutex> lk(client_fds_mutex_);
+                    client_fds_.erase(cfd);
+                }
                 ::close(cfd);
                 std::lock_guard<std::mutex> lk(inflight_mutex_);
                 --inflight_handlers_;
@@ -962,7 +1059,18 @@ void HttpServer::accept_loop() {
 
 void HttpServer::handle_client(int client_fd) {
     HttpRequest req;
-    if (!read_http_request(client_fd, req, cfg_.max_body_bytes)) {
+    int read_status = 0;
+    if (!read_http_request(client_fd, req, cfg_.max_body_bytes, cfg_.read_timeout_ms, &read_status)) {
+        if (read_status == 413) {
+            send_json_error(client_fd, 413, "Payload Too Large", "invalid_request_error",
+                            "request body exceeds max_body_bytes");
+        } else if (read_status == 408) {
+            send_json_error(client_fd, 408, "Request Timeout", "invalid_request_error",
+                            "timed out reading request");
+        } else if (read_status == 400) {
+            send_json_error(client_fd, 400, "Bad Request", "invalid_request_error",
+                            "malformed HTTP request");
+        }
         return;
     }
 
