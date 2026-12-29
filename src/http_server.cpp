@@ -177,6 +177,39 @@ std::string to_json_string(const json::Value& v) {
 // Low-Level Socket I/O Helpers
 // ---------------------------------------------------------------------------
 
+// Portable non-blocking TCP peer disconnect detector (Linux + macOS).
+// Detects peer FIN/EOF (`POLLRDHUP` / `recv(..., MSG_PEEK | MSG_DONTWAIT) == 0`) and
+// hard socket errors (`POLLHUP | POLLERR | POLLNVAL` or non-EAGAIN recv error) without
+// consuming unread bytes or misclassifying pipelined HTTP data (`recv > 0`).
+bool is_client_disconnected(int fd) {
+    if (fd < 0) return false;
+    pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+#ifdef POLLRDHUP
+    pfd.events |= POLLRDHUP;
+#endif
+    int rc = ::poll(&pfd, 1, 0);
+    if (rc < 0) {
+        return errno != EINTR;
+    }
+    if (rc == 0) return false;
+    short err_mask = POLLHUP | POLLERR | POLLNVAL;
+#ifdef POLLRDHUP
+    err_mask |= POLLRDHUP;
+#endif
+    if (pfd.revents & err_mask) return true;
+    if (pfd.revents & POLLIN) {
+        char peek_byte = 0;
+        ssize_t n = ::recv(fd, &peek_byte, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0) return true; // Peer sent FIN (EOF)
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            return true; // Hard socket error (e.g. ECONNRESET)
+        }
+    }
+    return false;
+}
+
 bool send_all(int fd, const char* data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
@@ -723,7 +756,8 @@ void HttpServer::stop() {
     inflight_cv_.wait(lk, [this]() { return inflight_handlers_ == 0; });
 }
 
-void HttpServer::dispatch_generation(const GenerationRequest& req,
+void HttpServer::dispatch_generation(int fd,
+                                     const GenerationRequest& req,
                                      const TokenEmitFn& emit_token,
                                      GenerationStats& stats) {
     // Measure TTFT / e2e on the handler thread. Merge after the call returns:
@@ -732,21 +766,31 @@ void HttpServer::dispatch_generation(const GenerationRequest& req,
     const auto t0 = std::chrono::steady_clock::now();
     bool first_token = true;
     double ttft_ms = -1.0;
+    ClientAliveFn is_alive = [this, fd]() -> bool {
+        return running_.load(std::memory_order_relaxed) && !is_client_disconnected(fd);
+    };
+    if (!is_alive()) {
+        stats.finish_reason = "stop";
+        stats.e2e_ms = 0.0;
+        return;
+    }
     TokenEmitFn timed_emit = [&](int32_t id) -> bool {
+        if (!is_alive()) return false;
         if (first_token) {
             first_token = false;
             ttft_ms = static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(
                                               std::chrono::steady_clock::now() - t0).count()) / 1000.0;
         }
-        return emit_token(id);
+        if (!emit_token(id)) return false;
+        return is_alive();
     };
     if (scheduler_ != nullptr) {
         // Concurrent non-blocking continuous batching path (NO gen_mutex_ lock!)
-        scheduler_->submit_and_stream_request(req, timed_emit, stats);
+        scheduler_->submit_and_stream_request(req, timed_emit, stats, is_alive);
     } else {
         std::unique_lock<std::mutex> gen_lock(gen_mutex_, std::defer_lock);
         if (cfg_.serialize_generation) gen_lock.lock();
-        if (generate_fn_) {
+        if (generate_fn_ && is_alive()) {
             generate_fn_(req, timed_emit, stats);
         }
     }
@@ -755,14 +799,28 @@ void HttpServer::dispatch_generation(const GenerationRequest& req,
     if (!first_token) stats.ttft_ms = ttft_ms;
 }
 
-bool HttpServer::dispatch_prompt_logprobs(const std::vector<int32_t>& prompt_ids,
+bool HttpServer::dispatch_prompt_logprobs(int fd,
+                                          const std::vector<int32_t>& prompt_ids,
                                           PromptLogprobsResult& out) {
+    ClientAliveFn is_alive = [this, fd]() -> bool {
+        return running_.load(std::memory_order_relaxed) && !is_client_disconnected(fd);
+    };
+    if (!is_alive()) {
+        out.ok = false;
+        out.error = "Client disconnected";
+        return false;
+    }
     if (scheduler_ != nullptr) {
-        return scheduler_->compute_prompt_logprobs(prompt_ids, out);
+        return scheduler_->compute_prompt_logprobs(prompt_ids, out, is_alive);
     }
     if (prompt_logprobs_fn_) {
         std::unique_lock<std::mutex> gen_lock(gen_mutex_, std::defer_lock);
         if (cfg_.serialize_generation) gen_lock.lock();
+        if (!is_alive()) {
+            out.ok = false;
+            out.error = "Client disconnected";
+            return false;
+        }
         return prompt_logprobs_fn_(prompt_ids, out);
     }
     out.ok = false;
@@ -1459,7 +1517,8 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
     // Teacher-forced prompt logprobs path (`echo=true, logprobs=1` or `prompt_logprobs>=0`)
     if ((want_echo && want_logprobs) || want_prompt_logprobs) {
         PromptLogprobsResult lp_res;
-        if (!dispatch_prompt_logprobs(req.prompt_ids, lp_res) || !lp_res.ok) {
+        if (!dispatch_prompt_logprobs(fd, req.prompt_ids, lp_res) || !lp_res.ok) {
+            if (is_client_disconnected(fd)) return;
             send_json_error(fd, 501, "Not Implemented", "server_error",
                             lp_res.error.empty() ? "prompt logprobs not supported" : lp_res.error);
             return;
@@ -1535,16 +1594,18 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
     if (!req.stream) {
         std::vector<int32_t> generated_ids;
         generated_ids.reserve(static_cast<size_t>(std::max(1, req.sampling.max_tokens)));
-        dispatch_generation(req, [&](int32_t id) -> bool {
+        dispatch_generation(fd, req, [&](int32_t id) -> bool {
             generated_ids.push_back(id);
             return running_.load(std::memory_order_relaxed);
         }, stats);
+        const bool client_gone = is_client_disconnected(fd);
         if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
-        if (stats.error.empty() && stats.completion_tokens == 0 && stats.finish_reason == "stop") {
+        if (!client_gone && stats.error.empty() && stats.completion_tokens == 0 && stats.finish_reason == "stop") {
             // EOS generated on step 1 still counts as 1 completion token in OpenAI /v1/completions.
             stats.completion_tokens = 1;
         }
         record_metrics(stats, req.request_id);
+        if (client_gone) return;
 
         if (!stats.error.empty()) {
             send_json_error(fd, 500, "Internal Server Error", "server_error", stats.error);
@@ -1596,7 +1657,7 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
         client_ok = send_all(fd, sse_buf);
     };
 
-    dispatch_generation(req, [&](int32_t token_id) -> bool {
+    dispatch_generation(fd, req, [&](int32_t token_id) -> bool {
         if (!client_ok || !running_.load(std::memory_order_relaxed)) return false;
         if (token_id == tokenizer_.special().eos && !req.sampling.ignore_eos) return false;
         piece.clear();
@@ -1605,6 +1666,7 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
         return client_ok;
     }, stats);
 
+    if (is_client_disconnected(fd)) client_ok = false;
     if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
     record_metrics(stats, req.request_id);
 
@@ -1870,12 +1932,13 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     if (!req.stream) {
         std::vector<int32_t> generated_ids;
         generated_ids.reserve(static_cast<size_t>(std::max(16, req.sampling.max_tokens)));
-        dispatch_generation(req, [&](int32_t id) -> bool {
+        dispatch_generation(fd, req, [&](int32_t id) -> bool {
             generated_ids.push_back(id);
             return running_.load(std::memory_order_relaxed);
         }, stats);
         if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
         record_metrics(stats, req.request_id);
+        if (is_client_disconnected(fd)) return;
 
         if (!stats.error.empty()) {
             send_json_error(fd, 500, "Internal Server Error", "server_error", stats.error);
@@ -1953,13 +2016,14 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         client_ok = send_all(fd, sse_buf);
     };
 
-    dispatch_generation(req, [&](int32_t token_id) -> bool {
+    dispatch_generation(fd, req, [&](int32_t token_id) -> bool {
         if (!client_ok || !running_.load(std::memory_order_relaxed)) return false;
         if (token_id == tokenizer_.special().eos && !req.sampling.ignore_eos) return false;
         parser.feed_token(token_id, emit_event);
         return client_ok;
     }, stats);
 
+    if (is_client_disconnected(fd)) client_ok = false;
     if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
     record_metrics(stats, req.request_id);
 
@@ -2205,12 +2269,13 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
     if (!req.stream) {
         std::vector<int32_t> generated_ids;
         generated_ids.reserve(static_cast<size_t>(std::max(16, req.sampling.max_tokens)));
-        dispatch_generation(req, [&](int32_t id) -> bool {
+        dispatch_generation(fd, req, [&](int32_t id) -> bool {
             generated_ids.push_back(id);
             return running_.load(std::memory_order_relaxed);
         }, stats);
         if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
         record_metrics(stats, req.request_id);
+        if (is_client_disconnected(fd)) return;
 
         if (!stats.error.empty()) {
             send_anthropic_error(fd, 500, "Internal Server Error", "api_error", stats.error);
@@ -2346,13 +2411,14 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         }
     };
 
-    dispatch_generation(req, [&](int32_t token_id) -> bool {
+    dispatch_generation(fd, req, [&](int32_t token_id) -> bool {
         if (!client_ok || !running_.load(std::memory_order_relaxed)) return false;
         if (token_id == tokenizer_.special().eos && !req.sampling.ignore_eos) return false;
         parser.feed_token(token_id, emit_event);
         return client_ok;
     }, stats);
 
+    if (is_client_disconnected(fd)) client_ok = false;
     if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
     record_metrics(stats, req.request_id);
 

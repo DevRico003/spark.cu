@@ -74,6 +74,9 @@ struct GenerationStats {
 // Return false to signal early stop (e.g., client disconnected or stop sequence hit).
 using TokenEmitFn = std::function<bool(int32_t token_id)>;
 
+// Non-blocking liveness probe (returns false when the client TCP connection has closed or server is stopping).
+using ClientAliveFn = std::function<bool()>;
+
 // Inference engine generation callback.
 using GenerateFn = std::function<void(const GenerationRequest& req,
                                       const TokenEmitFn& emit_token,
@@ -149,6 +152,13 @@ public:
     virtual void submit_and_stream_request(const GenerationRequest& req,
                                            const TokenEmitFn& emit_token,
                                            GenerationStats& stats_out) = 0;
+    virtual void submit_and_stream_request(const GenerationRequest& req,
+                                           const TokenEmitFn& emit_token,
+                                           GenerationStats& stats_out,
+                                           const ClientAliveFn& is_client_alive) {
+        (void)is_client_alive;
+        submit_and_stream_request(req, emit_token, stats_out);
+    }
     virtual uint64_t waiting_count() const = 0;
     // Schedulers with live counters replace the completed-request fallback.
     virtual void snapshot_tokens(TokenCounters&) const {}
@@ -159,6 +169,12 @@ public:
         out.ok = false;
         out.error = "Prompt logprobs not supported by this backend";
         return false;
+    }
+    virtual bool compute_prompt_logprobs(const std::vector<int32_t>& prompt_ids,
+                                         PromptLogprobsResult& out,
+                                         const ClientAliveFn& is_client_alive) {
+        (void)is_client_alive;
+        return compute_prompt_logprobs(prompt_ids, out);
     }
 };
 
@@ -267,11 +283,13 @@ private:
     void handle_chat_completions(int fd, const std::string& body);
     void handle_anthropic_messages(int fd, const std::string& body);
 
-    void dispatch_generation(const GenerationRequest& req,
+    void dispatch_generation(int fd,
+                             const GenerationRequest& req,
                              const TokenEmitFn& emit_token,
                              GenerationStats& stats);
 
-    bool dispatch_prompt_logprobs(const std::vector<int32_t>& prompt_ids,
+    bool dispatch_prompt_logprobs(int fd,
+                                  const std::vector<int32_t>& prompt_ids,
                                   PromptLogprobsResult& out);
 
     void init_histograms();

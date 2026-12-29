@@ -26,17 +26,24 @@ int main() {
         CHECK(effort_to_thinking_budget("minimal") == 768);
         CHECK(effort_to_thinking_budget("low") == 1536);
         CHECK(effort_to_thinking_budget("medium") == 3072);
-        CHECK(effort_to_thinking_budget("high") == 6144);
-        CHECK(effort_to_thinking_budget("xhigh") == 6144);
-        CHECK(effort_to_thinking_budget("max") == 8192);
-        CHECK(effort_to_thinking_budget("HIGH") == 6144);
+        CHECK(effort_to_thinking_budget("high") == 8192);
+        CHECK(effort_to_thinking_budget("xhigh") == 16384);
+        CHECK(effort_to_thinking_budget("max") == 32768);
+        CHECK(effort_to_thinking_budget("HIGH") == 8192);
+        CHECK(effort_to_thinking_budget("XHIGH") == 16384);
+        CHECK(effort_to_thinking_budget("MAX") == 32768);
+        CHECK(effort_to_thinking_budget("") == 8192);
         CHECK(effort_to_thinking_budget("none") == 0);
         CHECK(effort_to_thinking_budget("off") == 0);
+        CHECK(effort_to_thinking_budget("disabled") == 0);
 
         // Uncapped by large max_tokens
         CHECK(compute_effective_thinking_budget(-1, "low", 16384) == 1536);
-        CHECK(compute_effective_thinking_budget(-1, "max", 32768) == 8192);
+        CHECK(compute_effective_thinking_budget(-1, "high", 32768) == 8192);
+        CHECK(compute_effective_thinking_budget(-1, "xhigh", 65536) == 16384);
+        CHECK(compute_effective_thinking_budget(-1, "max", 65536) == 32768);
         // Capped at 0.75 * max_tokens
+        CHECK(compute_effective_thinking_budget(-1, "max", 32768) == 24576);
         CHECK(compute_effective_thinking_budget(-1, "high", 1000) == 750);
         CHECK(compute_effective_thinking_budget(-1, "max", 2048) == 1536);
         // Explicit override respected and still capped by 0.75 * max_tokens

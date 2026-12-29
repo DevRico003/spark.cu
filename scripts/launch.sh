@@ -25,9 +25,9 @@
 # Legacy Profiles:
 #   v9-lossless / v9-lossless-turbo / v9-exact / v7-lossless / v7-turbo / v6-crown / v6-lossless / v6-turbo
 #
-# Optional env vars / .env keys:
+# Optional env vars / .env keys (all runtime flags — no rebuild required to raise context >64K):
 #   SPARK_HOST=0.0.0.0 SPARK_METRICS_NAMESPACE=spark_cu SPARK_MAX_SEQ=1048576 SPARK_KV_TOKENS=2097152 SPARK_MAX_BATCH=8 SPARK_BATCH_MTP=8
-#   DFLASH_DIR=./models/NemoChonk-Nano-95B-A7B-DFlash2 SPARK_DFLASH_BLOCK=16 SPARK_NO_GLOBAL_SAM=0 SPARK_NO_VISION=0 SPARK_BITPLANE_INPLACE=0
+#   DFLASH_DIR=./models/NemoChonk-Nano-95B-A7B-DFlash2 SPARK_DFLASH_BLOCK=16 SPARK_NO_GLOBAL_SAM=0 SPARK_NO_VISION=0 SPARK_NO_THINK_GUARD=0 SPARK_BITPLANE_INPLACE=0
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -103,7 +103,7 @@ if [ -z "$MODEL_DIR" ]; then
   exit 1
 fi
 
-MODE="${1:-${SPARK_PROFILE:-v10-crown}}"
+MODE="${1:-${SPARK_PROFILE:-v11-crown}}"
 PORT="${2:-${SPARK_PORT:-8080}}"
 HOST="${SPARK_HOST:-0.0.0.0}"
 MAX_SEQ="${SPARK_MAX_SEQ:-1048576}"
@@ -223,6 +223,9 @@ esac
 EXTRA=()
 if [ "${SPARK_NO_VISION:-0}" = "1" ]; then
   EXTRA+=(--no-vision)
+fi
+if [ "${SPARK_NO_THINK_GUARD:-0}" = "1" ]; then
+  EXTRA+=(--no-think-guard)
 fi
 if [ "${SPARK_NO_GLOBAL_SAM:-0}" = "1" ]; then
   EXTRA+=(--no-global-sam)

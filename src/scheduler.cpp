@@ -37,22 +37,40 @@ void RequestHandle::cancel() {
     }
 }
 
-void RequestHandle::stream(const TokenEmitFn& emit_token, GenerationStats& stats_out) {
+void RequestHandle::stream(const TokenEmitFn& emit_token,
+                           GenerationStats& stats_out,
+                           const ClientAliveFn& is_client_alive) {
     std::vector<int32_t> local_batch;
     local_batch.reserve(16);
 
     while (true) {
+        if (is_client_alive && !state_->finished.load(std::memory_order_acquire) && !is_client_alive()) {
+            cancel();
+            break;
+        }
         local_batch.clear();
         bool done = false;
         {
             std::unique_lock<std::mutex> lk(state_->mu);
-            state_->cv.wait(lk, [&]() {
+            auto ready = [&]() {
                 return !state_->pending_tokens.empty() ||
                        state_->finished.load(std::memory_order_acquire) ||
                        !state_->client_alive.load(std::memory_order_acquire);
-            });
+            };
+            if (is_client_alive) {
+                state_->cv.wait_for(lk, std::chrono::milliseconds(100), ready);
+            } else {
+                state_->cv.wait(lk, ready);
+            }
             local_batch.swap(state_->pending_tokens);
             done = state_->finished.load(std::memory_order_acquire);
+        }
+
+        // Check client liveness outside ANY lock on every wakeup (100 ms timeout OR token batch)
+        // so disconnected queued, prefilling, buffering, and non-streaming clients cancel promptly!
+        if (is_client_alive && !done && !is_client_alive()) {
+            cancel();
+            break;
         }
 
         // Invoke emit_token completely outside ANY lock!
@@ -185,16 +203,24 @@ std::shared_ptr<RequestHandle> ContinuousBatchScheduler::submit(ScheduledRequest
 
 void ContinuousBatchScheduler::submit_and_stream(ScheduledRequest req,
                                                  const TokenEmitFn& emit_token,
-                                                 GenerationStats& stats_out) {
+                                                 GenerationStats& stats_out,
+                                                 const ClientAliveFn& is_client_alive) {
     // Use per-request queue so HTTP handler thread streams on its own socket without blocking GPU loop
     req.on_token = nullptr;
     auto handle = submit(std::move(req));
-    handle->stream(emit_token, stats_out);
+    handle->stream(emit_token, stats_out, is_client_alive);
 }
 
 void ContinuousBatchScheduler::submit_and_stream_request(const GenerationRequest& req,
                                                          const TokenEmitFn& emit_token,
                                                          GenerationStats& stats_out) {
+    submit_and_stream_request(req, emit_token, stats_out, nullptr);
+}
+
+void ContinuousBatchScheduler::submit_and_stream_request(const GenerationRequest& req,
+                                                         const TokenEmitFn& emit_token,
+                                                         GenerationStats& stats_out,
+                                                         const ClientAliveFn& is_client_alive) {
     ScheduledRequest sreq;
     sreq.request_id = req.request_id;
     sreq.prompt_ids = req.prompt_ids;
@@ -204,14 +230,25 @@ void ContinuousBatchScheduler::submit_and_stream_request(const GenerationRequest
         sreq.sampling.reasoning_effort = req.format_opts.reasoning_effort;
     }
     sreq.enable_think_guard = cfg_.enable_think_guard && req.enable_think_guard;
-    submit_and_stream(std::move(sreq), emit_token, stats_out);
+    submit_and_stream(std::move(sreq), emit_token, stats_out, is_client_alive);
 }
 
 bool ContinuousBatchScheduler::compute_prompt_logprobs(const std::vector<int32_t>& prompt_ids,
                                                        PromptLogprobsResult& out) {
+    return compute_prompt_logprobs(prompt_ids, out, nullptr);
+}
+
+bool ContinuousBatchScheduler::compute_prompt_logprobs(const std::vector<int32_t>& prompt_ids,
+                                                       PromptLogprobsResult& out,
+                                                       const ClientAliveFn& is_client_alive) {
     if (!running_.load(std::memory_order_acquire)) {
         out.ok = false;
         out.error = "Scheduler not running";
+        return false;
+    }
+    if (is_client_alive && !is_client_alive()) {
+        out.ok = false;
+        out.error = "Client disconnected";
         return false;
     }
     auto task = std::make_shared<PromptLogprobsTask>();
@@ -223,7 +260,24 @@ bool ContinuousBatchScheduler::compute_prompt_logprobs(const std::vector<int32_t
     queue_cv_.notify_one();
 
     std::unique_lock<std::mutex> lk(task->mu);
-    task->cv.wait(lk, [&]() { return task->done; });
+    while (!task->done) {
+        if (is_client_alive) {
+            task->cv.wait_for(lk, std::chrono::milliseconds(100), [&]() { return task->done; });
+            if (!task->done) {
+                lk.unlock();
+                const bool alive = is_client_alive();
+                lk.lock();
+                if (!alive) {
+                    task->client_alive.store(false, std::memory_order_release);
+                    out.ok = false;
+                    out.error = "Client disconnected";
+                    return false;
+                }
+            }
+        } else {
+            task->cv.wait(lk, [&]() { return task->done; });
+        }
+    }
     out = std::move(task->result);
     return out.ok;
 }
@@ -709,6 +763,10 @@ void ContinuousBatchScheduler::scheduler_loop() {
         return (v >= 2048 && v <= 32768);
     }();
     auto step_one_prefill_chunk = [&](PrefillingSlot& ps) -> int32_t {
+        if (!ps.state->client_alive.load(std::memory_order_acquire)) {
+            cancel_prefilling_slot(ps, "stop", true);
+            return 0;
+        }
         const int32_t rem = ps.prompt_tokens - ps.chunk_offset;
         // Interleave at fine `chunk_sz` (8192 tok ~0.75s) whenever decode streams are active;
         // run full 32768-tok chunks when solo unless SPARK_PREFILL_CHUNK was explicitly set.
@@ -760,6 +818,8 @@ void ContinuousBatchScheduler::scheduler_loop() {
                 ps.slot_id, std::move(ps.state), ps.prompt_tokens,
                 ps.cached_prefix_tokens, ps.accum_prefill_ms, pr.first_token);
             ps.slot_id = -1;
+        } else if (!ps.state->client_alive.load(std::memory_order_acquire)) {
+            cancel_prefilling_slot(ps, "stop", true);
         }
         return this_len;
     };
@@ -805,6 +865,16 @@ void ContinuousBatchScheduler::scheduler_loop() {
                 }
             }
             if (!lp_task) break;
+            if (!lp_task->client_alive.load(std::memory_order_acquire)) {
+                {
+                    std::lock_guard<std::mutex> lk(lp_task->mu);
+                    lp_task->result.ok = false;
+                    lp_task->result.error = "Client disconnected";
+                    lp_task->done = true;
+                }
+                lp_task->cv.notify_all();
+                continue;
+            }
             const int32_t sid = alloc_free_slot();
             if (sid < 0) {
                 std::lock_guard<std::mutex> lk(queue_mutex_);
