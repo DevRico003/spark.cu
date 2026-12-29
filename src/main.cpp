@@ -10,6 +10,7 @@
 #include "vision.hpp"
 #include "prefix_plan.hpp"
 #include "env_utils.hpp"
+#include "prefill_chunk.hpp"
 #include "content_hint.hpp"
 #include "cpu_affinity.hpp"
 
@@ -3832,6 +3833,8 @@ int main(int argc, char** argv) {
     std::string model_id = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
     std::string metrics_namespace = "spark_cu";
     chonk::EngineOptions opts;
+    std::vector<std::string> reordered_args_storage;
+    std::vector<char*> reordered_argv_storage;
     bool set_fast_lm = false, val_fast_lm = false;
     bool set_max_mtp = false; int val_max_mtp = 0;
     bool set_mtp_conf = false; float val_mtp_conf = 0.38f;
@@ -3923,6 +3926,43 @@ int main(int argc, char** argv) {
     bool set_stoch_draft_t_scale = false; float val_stoch_draft_t_scale = 0.80f;
     bool set_v11_pf_wht16_shadows = false; bool val_v11_pf_wht16_shadows = false;
 
+    // Apply --preset before all other flags regardless of argument order. Validate every
+    // preset name up front and move only the final preset pair to the front (last wins).
+    {
+        int last_preset = -1;
+        for (int i = 1; i < argc; ++i) {
+            if (std::string_view(argv[i]) == "--preset" && i + 1 < argc) {
+                try {
+                    (void)chonk::EngineOptions::from_preset(argv[i + 1]);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "ERROR: %s\n", e.what());
+                    return 1;
+                }
+                last_preset = i;
+                ++i;
+            }
+        }
+        if (last_preset > 0) {
+            std::vector<std::string> reordered;
+            std::vector<char*> reordered_argv;
+            reordered.reserve(static_cast<size_t>(argc) + 1);
+            reordered.emplace_back(argv[0]);
+            reordered.emplace_back("--preset");
+            reordered.emplace_back(argv[last_preset + 1]);
+            for (int i = 1; i < argc; ++i) {
+                if (i == last_preset || i == last_preset + 1) continue;
+                if (std::string_view(argv[i]) == "--preset" && i + 1 < argc) { ++i; continue; }
+                reordered.emplace_back(argv[i]);
+            }
+            reordered_argv.reserve(reordered.size() + 1);
+            for (auto& arg : reordered) reordered_argv.push_back(arg.data());
+            reordered_argv.push_back(nullptr);
+            argc = static_cast<int>(reordered.size());
+            argv = reordered_argv.data();
+            reordered_args_storage = std::move(reordered);
+            reordered_argv_storage = std::move(reordered_argv);
+        }
+    }
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
@@ -4457,9 +4497,8 @@ int main(int argc, char** argv) {
             sched_cfg.special_ids = tokenizer.special();
             sched_cfg.enable_think_guard = enable_think_guard;
             sched_cfg.prefill_chunk_tokens = chonk::kDefaultPrefillChunkTokens;
-            {
-                const int v = env_int("SPARK_PREFILL_CHUNK", 0);
-                if (v >= 2048 && v <= 32768) sched_cfg.prefill_chunk_tokens = v;
+            if (const int v = chonk::parse_prefill_chunk_env(); v > 0) {
+                sched_cfg.prefill_chunk_tokens = v;
             }
             sched_cfg.prefill_token_budget_per_tick = sched_cfg.prefill_chunk_tokens;
             sched_cfg.is_paragraph_boundary = [&](int32_t tok) {
