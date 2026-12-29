@@ -63,9 +63,9 @@ make -j
 hf download mistralai/NemoChonk-Nano-95B-A7B-Preview \
   --local-dir ./models/NemoChonk-Nano-95B-A7B-Preview
 
-# Public DFlash2 block drafter (recommended for Stock NemoChonk-Nano)
-hf download tlwu/NemoChonk-Nano-95B-A7B-DFlash2 \
-  --local-dir ./models/NemoChonk-Nano-95B-A7B-DFlash2
+# Recommended v12 Soft-KL K=32 DFlash2 block drafter (warm-started from tlwu; +11 tok/s @ temp=1.0)
+hf download andginja/NemoChonk-Nano-95B-A7B-DFlash2-v12 \
+  --local-dir ./models/NemoChonk-Nano-95B-A7B-DFlash2-v12
 
 # Public 100K-trace 3-Tap EAGLE-3 drafter
 hf download andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap \
@@ -84,7 +84,7 @@ Out of the box (`.env.example`), `./scripts/launch.sh` launches **`v12-crown`** 
 > Context length and KV pool capacity are **pure runtime flags** — you never need to recompile `spark-cu` for `>64K` jobs. Either set `SPARK_MAX_SEQ` / `SPARK_KV_TOKENS` in `.env` (used by `./scripts/launch.sh`, which defaults to `1048576` / `2097152`) or pass `--max-seq 1048576 --kv-tokens 2097152` directly to `./build/spark-cu --serve` (direct `--serve` defaults to `--max-seq 131072` when omitted).
 
 > **Important — Fine-tunes & Uncensored Checkpoints (e.g., `Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked`):**
-> `tlwu/NemoChonk-Nano-95B-A7B-DFlash2` was distilled on the **Stock** checkpoint's hidden states. When serving a fine-tune like `Blackfrost-Derisked`, leave `DFLASH_DIR=` empty in `.env` so `spark.cu` uses **3-Tap EAGLE-3 + SAM** (`~100–115 tok/s` thinking / `130+ tok/s` direct `:fast`, plus full `11.2K tok/s` prefill and `360+ tok/s` concurrency).
+> `andginja/NemoChonk-Nano-95B-A7B-DFlash2-v12` (and `tlwu/NemoChonk-Nano-95B-A7B-DFlash2`) were distilled on the **Stock** checkpoint's hidden states. When serving a fine-tune like `Blackfrost-Derisked`, leave `DFLASH_DIR=` empty in `.env` so `spark.cu` uses **3-Tap EAGLE-3 + SAM** (`~100–115 tok/s` thinking / `130+ tok/s` direct `:fast`, plus full `11.2K tok/s` prefill and `355+ tok/s` concurrency).
 
 ---
 

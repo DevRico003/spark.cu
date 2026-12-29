@@ -154,7 +154,7 @@ if [ -n "$DFLASH_DIR" ]; then
     DF_FLAGS=(--dflash "$DFLASH_DIR" --dflash-block "$DFLASH_BLOCK")
   else
     echo "[spark.cu] Note: DFLASH_DIR not found ($DFLASH_DIR); continuing without DFlash2." >&2
-    echo "           For peak Stock NemoChonk-Nano speed, download tlwu/NemoChonk-Nano-95B-A7B-DFlash2." >&2
+    echo "           For peak Stock NemoChonk-Nano speed, download andginja/NemoChonk-Nano-95B-A7B-DFlash2-v12 (or tlwu/NemoChonk-Nano-95B-A7B-DFlash2)." >&2
   fi
 fi
 
