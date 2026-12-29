@@ -942,4 +942,520 @@ inline cudaError_t launch_moe_route_entropy_k16(
     return cudaGetLastError();
 }
 
+// ============================================================================
+// 7. V12 PA-MoE-Spec: Survival-Weighted Prefix-Anchored Expert Budgeting +
+//    Zero-Drift Acceptance Guard (`SPARK_V12_PA_MOE_SPEC=1`)
+//    - Drop-in replacement for `build_moe_dedup_union_m16_kernel` emitting the
+//      exact same compact dedup tables (ZERO downstream W1/W2 kernel changes!).
+//    - When `d_token_survival == nullptr`: falls back BIT-FOR-BIT identically
+//      to `build_moe_dedup_union_m16_kernel` (0.0000 NLL delta on prefill/logprobs!).
+//    - When `d_token_survival != nullptr` (DFlash2 verify M <= 16):
+//        Pass 1 (Protected Prefix Anchor):
+//          t=0 ALWAYS keeps 100% exact k=10 experts (0.0000 drift on emitted anchor!).
+//          t=1..2 keep core k_min experts (capped only if e_budget < core count).
+//        Pass 2 (Survival-Weighted Submodular Budget):
+//          For all remaining candidate experts e not in core mask, compute
+//            Phi(e) = sum_{t=0}^{M-1} S_t^gamma * (w_{t,e} / sum_w(t))
+//          and select top experts by Phi(e) until unique count <= e_budget
+//          (e_budget <= 0 disables cap).
+//        Pass 3 (Free Union Reuse + Exact Energy Renorm + Drift Certificate):
+//          Every token t=0..M-1 reuses ALL experts in final_mask ∩ Top10(t)
+//          at zero marginal DRAM cost, renormalizes weights to original token sum,
+//          and accumulates `(1 - retained_mass / total_mass) / num_moe_layers`
+//          into optional `d_token_drift_accum[t]` (t < 16).
+//        Pass 4 (Compact Dedup Emission):
+//          Exact compact layout for downstream W1/W2 kernels.
+// ============================================================================
+
+__host__ __device__ __forceinline__ int compute_pa_spec_e_budget(
+    int moe_slot,
+    int edge_budget = 64,
+    int interior_budget = 44,
+    int num_moe_layers = 28) {
+    if (moe_slot < 0 || num_moe_layers < 8) return 0; // MTP or disabled
+    const bool is_edge = (moe_slot <= 4) || (moe_slot >= num_moe_layers - 4);
+    return is_edge ? edge_budget : interior_budget;
+}
+
+// 1-warp GPU helper computing cumulative survival probabilities:
+//   S_0 = 1.0,  S_t = prod_{j=1..t} p_top1(j)
+// where p_top1(j) = max_{k=0..31} d_dflash_probs_top32[(j - 1) * 32 + k].
+// Launch: <<<1, 32>>>
+__global__ void compute_dflash_survival_kernel(
+    const float* __restrict__ d_dflash_probs_top32, // [(M - 1) * 32]
+    int M,                                          // verify batch size (1..64)
+    float* __restrict__ d_survival_out) {           // [M]
+
+    const int lane = threadIdx.x;
+    if (M <= 0 || d_survival_out == nullptr) return;
+    if (M > 64) M = 64;
+
+    if (lane == 0) {
+        d_survival_out[0] = 1.0f;
+    }
+
+    float surv = 1.0f;
+    for (int t = 1; t < M; ++t) {
+        float p = 0.0f;
+        if (d_dflash_probs_top32 != nullptr) {
+            p = d_dflash_probs_top32[static_cast<size_t>(t - 1) * 32 + lane];
+            if (!isfinite(p) || p < 0.0f) p = 0.0f;
+            if (p > 1.0f) p = 1.0f;
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float other = __shfl_down_sync(0xFFFFFFFFu, p, off);
+            if (other > p) p = other;
+        }
+        if (lane == 0) {
+            surv *= p;
+            d_survival_out[t] = surv;
+        }
+    }
+}
+
+inline cudaError_t launch_compute_dflash_survival(
+    const float* d_dflash_probs_top32,
+    int M,
+    float* d_survival_out,
+    cudaStream_t stream = 0) {
+    if (M <= 0) return cudaSuccess;
+    if (d_survival_out == nullptr) return cudaErrorInvalidValue;
+    compute_dflash_survival_kernel<<<1, 32, 0, stream>>>(
+        d_dflash_probs_top32, M, d_survival_out);
+    return cudaGetLastError();
+}
+
+// Launch: <<<1, 32>>>
+__global__ void build_moe_dedup_union_m16_pa_spec_kernel(
+    const int32_t* __restrict__ topk_ids,              // [M * 10] (M <= 64, sorted descending by weight per token)
+    const float*   __restrict__ topk_w,                // [M * 10]
+    int32_t* __restrict__ d_num_unique,                // [1]
+    int32_t* __restrict__ d_u_exp,                     // [512]
+    int32_t* __restrict__ d_u_cnt,                     // [512]
+    int32_t* __restrict__ d_u_toks,                    // [512 * max_cnt_stride]
+    int32_t* __restrict__ d_u_slots,                   // [512 * max_cnt_stride]
+    float*   __restrict__ d_u_rws,                     // [512 * max_cnt_stride]
+    int M,
+    int E = 512,
+    int k_min = 6,
+    float tail_thresh = 0.075f,
+    float mass_thresh = 0.0f,
+    int max_cnt_stride = 16,
+    float ratio_thresh = 0.0f,
+    bool renorm = true,
+    const float* __restrict__ d_token_survival = nullptr, // [M], S_0 = 1.0, S_t = prod_{j=1..t} q_j
+    int e_budget = 0,                                     // e.g. 64 edge / 44 interior; <= 0 disables cap
+    float surv_gamma = 0.75f,                             // survival exponent gamma
+    float* __restrict__ d_token_drift_accum = nullptr,    // optional [16], accumulates (1 - retained/total)/num_moe_layers
+    int num_moe_layers = 28) {
+
+    __shared__ uint32_t kept_mask[16];  // 512-bit final kept expert mask
+    __shared__ uint32_t cand_mask[16];  // 512-bit union of all Top10(0..M-1) candidates
+    __shared__ float    s_phi[512];     // survival-weighted submodular score Phi(e)
+    __shared__ int16_t  exp_to_u[512];  // O(1) expert -> unique index
+    __shared__ int32_t  s_cnt[512];
+    __shared__ int16_t  s_cand_list[512];
+    __shared__ float    s_sum_orig[64];
+    __shared__ float    s_surv_pow[64];
+    __shared__ float    s_renorm[64];
+    __shared__ uint16_t s_keep_bits[64];
+    __shared__ int32_t  s_U;
+    __shared__ int32_t  s_core_cnt;
+    __shared__ int32_t  s_cand_cnt;
+    __shared__ int32_t  s_eff_budget;
+
+    const int lane = threadIdx.x; // launched <<<1, 32>>>
+    if (M <= 0) {
+        if (lane == 0) *d_num_unique = 0;
+        return;
+    }
+    const int T = (M > 64) ? 64 : M;
+    const int E_clamped = (E < 1) ? 1 : ((E > 512) ? 512 : E);
+
+    if (lane < 16) {
+        kept_mask[lane] = 0u;
+        cand_mask[lane] = 0u;
+    }
+    for (int e = lane; e < 512; e += 32) {
+        exp_to_u[e] = -1;
+        s_phi[e] = 0.0f;
+    }
+    __syncwarp();
+
+    const int km = (k_min < 1) ? 1 : ((k_min > 10) ? 10 : k_min);
+
+    if (d_token_survival == nullptr) {
+        // Exact bit-for-bit fallback to `build_moe_dedup_union_m16_kernel`
+        // (guaranteed 0.0000 NLL delta on prefill / logprobs / non-speculative paths!)
+        const bool use_mass  = (mass_thresh > 0.0f && mass_thresh < 1.0f);
+        const bool use_ratio = (ratio_thresh > 0.0f);
+        const bool prune_active = (km < 10) && (tail_thresh > 0.0f || use_mass || use_ratio);
+
+        for (int t = lane; t < T; t += 32) {
+            const int32_t* ids = topk_ids + t * 10;
+            const float*   ws  = topk_w   + t * 10;
+            float sum_orig = 0.0f;
+#pragma unroll
+            for (int r = 0; r < 10; ++r) {
+                const int e = ids[r];
+                if (e >= 0 && e < E_clamped) sum_orig += ws[r];
+            }
+            s_sum_orig[t] = sum_orig;
+            const float inv_sum = (sum_orig > 0.0f) ? (1.0f / sum_orig) : 0.0f;
+            const float min_ratio_w = ratio_thresh * ws[0];
+
+            if (!use_mass && !use_ratio) {
+                for (int r = 0; r < km; ++r) {
+                    const int e = ids[r];
+                    if (e >= 0 && e < E_clamped) {
+                        atomicOr(&kept_mask[e >> 5], 1u << (e & 31));
+                    }
+                }
+                for (int r = km; r < 10; ++r) {
+                    const int e = ids[r];
+                    if (e >= 0 && e < E_clamped) {
+                        if (!prune_active || (ws[r] * inv_sum >= tail_thresh)) {
+                            atomicOr(&kept_mask[e >> 5], 1u << (e & 31));
+                        }
+                    }
+                }
+            } else {
+                const float target_mass = mass_thresh * sum_orig;
+                float cum_w = 0.0f;
+                int k_core = 0;
+                for (int r = 0; r < 10; ++r) {
+                    if (r >= km) {
+                        if (use_mass && cum_w >= target_mass) break;
+                        if (use_ratio && ws[r] < min_ratio_w) break;
+                    }
+                    const int e = ids[r];
+                    if (e >= 0 && e < E_clamped) {
+                        atomicOr(&kept_mask[e >> 5], 1u << (e & 31));
+                        cum_w += ws[r];
+                    }
+                    k_core = r + 1;
+                    if (use_mass && k_core >= km && cum_w >= target_mass) {
+                        break;
+                    }
+                }
+                for (int r = k_core; r < 10; ++r) {
+                    const int e = ids[r];
+                    if (e >= 0 && e < E_clamped) {
+                        if (use_ratio && ws[r] < min_ratio_w) continue;
+                        if (!prune_active || (tail_thresh > 0.0f && (ws[r] * inv_sum >= tail_thresh))) {
+                            atomicOr(&kept_mask[e >> 5], 1u << (e & 31));
+                        }
+                    }
+                }
+            }
+        }
+        __syncwarp();
+
+        for (int t = lane; t < T; t += 32) {
+            const int32_t* ids = topk_ids + t * 10;
+            const float*   ws  = topk_w   + t * 10;
+            uint16_t orig_bits = 0u;
+            uint16_t keep_bits = 0u;
+            float sum_kept = 0.0f;
+#pragma unroll
+            for (int r = 0; r < 10; ++r) {
+                const int e = ids[r];
+                if (e >= 0 && e < E_clamped) {
+                    orig_bits |= static_cast<uint16_t>(1u << r);
+                    if (!prune_active || r < km || ((kept_mask[e >> 5] >> (e & 31)) & 1u)) {
+                        keep_bits |= static_cast<uint16_t>(1u << r);
+                        sum_kept += ws[r];
+                    }
+                }
+            }
+            s_keep_bits[t] = keep_bits;
+            s_renorm[t] = (!renorm || keep_bits == orig_bits)
+                ? 1.0f
+                : ((sum_kept > 0.0f) ? (s_sum_orig[t] / sum_kept) : 1.0f);
+
+            if (d_token_drift_accum != nullptr && t < 16 && num_moe_layers > 0) {
+                float drift = 0.0f;
+                const float sum_orig = s_sum_orig[t];
+                if (sum_orig > 0.0f && keep_bits != orig_bits) {
+                    drift = 1.0f - (sum_kept / sum_orig);
+                    if (drift < 0.0f) drift = 0.0f;
+                    if (drift > 1.0f) drift = 1.0f;
+                }
+                d_token_drift_accum[t] += drift / static_cast<float>(num_moe_layers);
+            }
+        }
+        __syncwarp();
+    } else {
+        // ====================================================================
+        // PA-MoE-Spec Path (`d_token_survival != nullptr`)
+        // ====================================================================
+
+        // Precompute per-token original weight sums, survival powers S_t^gamma, and candidate mask
+        for (int t = lane; t < T; t += 32) {
+            const int32_t* ids = topk_ids + t * 10;
+            const float*   ws  = topk_w   + t * 10;
+            float sum_orig = 0.0f;
+#pragma unroll
+            for (int r = 0; r < 10; ++r) {
+                const int e = ids[r];
+                if (e >= 0 && e < E_clamped) {
+                    sum_orig += ws[r];
+                    atomicOr(&cand_mask[e >> 5], 1u << (e & 31));
+                }
+            }
+            s_sum_orig[t] = sum_orig;
+
+            float sw = 1.0f;
+            if (t > 0) {
+                float s_raw = d_token_survival[t];
+                if (!isfinite(s_raw) || s_raw < 0.0f) s_raw = 0.0f;
+                if (s_raw > 1.0f) s_raw = 1.0f;
+                if (s_raw <= 0.0f) {
+                    sw = 0.0f;
+                } else if (surv_gamma == 1.0f) {
+                    sw = s_raw;
+                } else if (surv_gamma == 0.0f) {
+                    sw = 1.0f;
+                } else {
+                    sw = powf(s_raw, surv_gamma);
+                }
+            }
+            s_surv_pow[t] = sw;
+        }
+        __syncwarp();
+
+        // Deterministic bank-partitioned Phi(e) = sum_{t=0}^{T-1} S_t^gamma * (w_{t,e} / sum_orig[t])
+        // Lane `lane` exclusively owns experts e with (e & 31) == lane -> 0 atomics, 0 bank conflicts!
+        for (int t = 0; t < T; ++t) {
+            const float sw = s_surv_pow[t];
+            const float sum_orig = s_sum_orig[t];
+            if (sw > 0.0f && sum_orig > 0.0f) {
+                const int32_t* ids = topk_ids + t * 10;
+                const float*   ws  = topk_w   + t * 10;
+#pragma unroll
+                for (int r = 0; r < 10; ++r) {
+                    const int e = ids[r];
+                    if (e >= 0 && e < E_clamped && ((e & 31) == lane)) {
+                        const float tilde_w = ws[r] / sum_orig;
+                        s_phi[e] += sw * tilde_w;
+                    }
+                }
+            }
+        }
+        __syncwarp();
+
+        // Pass 1 (Protected Prefix Anchor):
+        //   t=0 ALWAYS retains 100% exact k=10 experts (zero corruption of anchor token!)
+        //   t=1..2 keep core k_min experts (bounded by eff_budget if e_budget is ultra-tight)
+        const bool cap_enabled = (e_budget > 0);
+        if (lane == 0) {
+            int core_cnt = 0;
+            // t = 0: 100% exact k=10
+            for (int r = 0; r < 10; ++r) {
+                const int e = topk_ids[r];
+                if (e >= 0 && e < E_clamped) {
+                    const uint32_t bit = 1u << (e & 31);
+                    if ((kept_mask[e >> 5] & bit) == 0u) {
+                        kept_mask[e >> 5] |= bit;
+                        ++core_cnt;
+                    }
+                }
+            }
+            const int eff_budget = cap_enabled
+                ? ((e_budget > core_cnt) ? e_budget : core_cnt)
+                : E_clamped;
+
+            // t = 1..2: core k_min experts in causal prefix order
+            const int prefix_end = (T < 3) ? T : 3;
+            for (int t = 1; t < prefix_end; ++t) {
+                const int32_t* ids = topk_ids + t * 10;
+                for (int r = 0; r < km; ++r) {
+                    const int e = ids[r];
+                    if (e >= 0 && e < E_clamped) {
+                        const uint32_t bit = 1u << (e & 31);
+                        if ((kept_mask[e >> 5] & bit) == 0u) {
+                            if (!cap_enabled || core_cnt < eff_budget) {
+                                kept_mask[e >> 5] |= bit;
+                                ++core_cnt;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Compact non-core active candidate experts (<= 160 for M <= 16)
+            int num_cands = 0;
+            for (int w = 0; w < 16; ++w) {
+                uint32_t rem = cand_mask[w] & ~kept_mask[w];
+                while (rem != 0u) {
+                    const int b = __ffs(static_cast<int>(rem)) - 1;
+                    rem &= (rem - 1u);
+                    const int e = (w << 5) + b;
+                    if (e < E_clamped) {
+                        s_cand_list[num_cands++] = static_cast<int16_t>(e);
+                    }
+                }
+            }
+            s_core_cnt = core_cnt;
+            s_cand_cnt = num_cands;
+            s_eff_budget = eff_budget;
+        }
+        __syncwarp();
+
+        // Pass 2 (Survival-Weighted Submodular Budget):
+        //   Select top experts by Phi(e) until total unique experts <= eff_budget
+        const int num_cands  = s_cand_cnt;
+        const int slots_left = s_eff_budget - s_core_cnt;
+        if (!cap_enabled || num_cands <= slots_left) {
+            for (int i = lane; i < num_cands; i += 32) {
+                const int e = static_cast<int>(s_cand_list[i]);
+                atomicOr(&kept_mask[e >> 5], 1u << (e & 31));
+            }
+            __syncwarp();
+        } else if (slots_left > 0) {
+            for (int iter = 0; iter < slots_left; ++iter) {
+                float best_phi = -1.0f;
+                int best_exp = 0x7FFFFFFF;
+                int best_idx = -1;
+                for (int i = lane; i < num_cands; i += 32) {
+                    const int e = static_cast<int>(s_cand_list[i]);
+                    if (e >= 0) {
+                        const float phi = s_phi[e];
+                        if (best_idx < 0 || phi > best_phi || (phi == best_phi && e < best_exp)) {
+                            best_phi = phi;
+                            best_exp = e;
+                            best_idx = i;
+                        }
+                    }
+                }
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float o_phi = __shfl_down_sync(0xFFFFFFFFu, best_phi, off);
+                    const int   o_exp = __shfl_down_sync(0xFFFFFFFFu, best_exp, off);
+                    const int   o_idx = __shfl_down_sync(0xFFFFFFFFu, best_idx, off);
+                    if (o_idx >= 0 && (best_idx < 0 || o_phi > best_phi || (o_phi == best_phi && o_exp < best_exp))) {
+                        best_phi = o_phi;
+                        best_exp = o_exp;
+                        best_idx = o_idx;
+                    }
+                }
+                if (lane == 0 && best_idx >= 0) {
+                    kept_mask[best_exp >> 5] |= (1u << (best_exp & 31));
+                    s_cand_list[best_idx] = -1;
+                }
+                __syncwarp();
+            }
+        }
+
+        // Pass 3 (Free Union Reuse + Exact Energy Renorm + Drift Certificate):
+        for (int t = lane; t < T; t += 32) {
+            const int32_t* ids = topk_ids + t * 10;
+            const float*   ws  = topk_w   + t * 10;
+            uint16_t orig_bits = 0u;
+            uint16_t keep_bits = 0u;
+            float sum_kept = 0.0f;
+#pragma unroll
+            for (int r = 0; r < 10; ++r) {
+                const int e = ids[r];
+                if (e >= 0 && e < E_clamped) {
+                    orig_bits |= static_cast<uint16_t>(1u << r);
+                    if ((kept_mask[e >> 5] >> (e & 31)) & 1u) {
+                        keep_bits |= static_cast<uint16_t>(1u << r);
+                        sum_kept += ws[r];
+                    }
+                }
+            }
+            s_keep_bits[t] = keep_bits;
+            const float sum_orig = s_sum_orig[t];
+            // Exact 1.0f when !renorm or unpruned (0-ULP preservation for t=0 and any unpruned token!)
+            s_renorm[t] = (!renorm || keep_bits == orig_bits)
+                ? 1.0f
+                : ((sum_kept > 0.0f) ? (sum_orig / sum_kept) : 1.0f);
+
+            if (d_token_drift_accum != nullptr && t < 16 && num_moe_layers > 0) {
+                float drift = 0.0f;
+                if (sum_orig > 0.0f && keep_bits != orig_bits) {
+                    drift = 1.0f - (sum_kept / sum_orig);
+                    if (drift < 0.0f) drift = 0.0f;
+                    if (drift > 1.0f) drift = 1.0f;
+                }
+                d_token_drift_accum[t] += drift / static_cast<float>(num_moe_layers);
+            }
+        }
+        __syncwarp();
+    }
+
+    // Pass 4: Compact dedup emission (exact layout for downstream W1/W2 kernels!)
+    if (lane == 0) {
+        int U = 0;
+        for (int t = 0; t < T; ++t) {
+            uint32_t bits = static_cast<uint32_t>(s_keep_bits[t]);
+            const float renorm_scale = s_renorm[t];
+            while (bits != 0u) {
+                const int r = __ffs(static_cast<int>(bits)) - 1;
+                bits &= (bits - 1u);
+                const int s = t * 10 + r;
+                const int e = topk_ids[s];
+                int u = static_cast<int>(exp_to_u[e]);
+                if (u < 0) {
+                    u = U++;
+                    exp_to_u[e] = static_cast<int16_t>(u);
+                    d_u_exp[u] = e;
+                    s_cnt[u] = 0;
+                }
+                const int c = s_cnt[u];
+                if (c < max_cnt_stride) {
+                    d_u_toks[u * max_cnt_stride + c]  = t;
+                    d_u_slots[u * max_cnt_stride + c] = s;
+                    d_u_rws[u * max_cnt_stride + c]   = topk_w[s] * renorm_scale;
+                    s_cnt[u] = c + 1;
+                }
+            }
+        }
+        s_U = U;
+        *d_num_unique = U;
+    }
+    __syncwarp();
+
+    const int U = s_U;
+    for (int u = lane; u < U; u += 32) {
+        d_u_cnt[u] = s_cnt[u];
+    }
+}
+
+inline cudaError_t launch_moe_dedup_union_m16_pa_spec(
+    const int32_t* topk_ids,
+    const float*   topk_w,
+    int32_t* d_num_unique,
+    int32_t* d_u_exp,
+    int32_t* d_u_cnt,
+    int32_t* d_u_toks,
+    int32_t* d_u_slots,
+    float*   d_u_rws,
+    int M,
+    int E = 512,
+    int k_min = 6,
+    float tail_thresh = 0.075f,
+    float mass_thresh = 0.0f,
+    int max_cnt_stride = 16,
+    float ratio_thresh = 0.0f,
+    bool renorm = true,
+    const float* d_token_survival = nullptr,
+    int e_budget = 0,
+    float surv_gamma = 0.75f,
+    float* d_token_drift_accum = nullptr,
+    int num_moe_layers = 28,
+    cudaStream_t stream = 0) {
+    if (E <= 0 || E > 512 || max_cnt_stride <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    build_moe_dedup_union_m16_pa_spec_kernel<<<1, 32, 0, stream>>>(
+        topk_ids, topk_w,
+        d_num_unique, d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
+        M, E, k_min, tail_thresh, mass_thresh, max_cnt_stride, ratio_thresh, renorm,
+        d_token_survival, e_budget, surv_gamma, d_token_drift_accum, num_moe_layers);
+    return cudaGetLastError();
+}
+
 } // namespace chonk::kernels
