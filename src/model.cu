@@ -5967,6 +5967,10 @@ void NemoChonkEngine::free_slot(int slot) {
 
 void NemoChonkEngine::reset_slot(int slot, bool sync) {
     if (slot < 0 || slot >= kMaxBatchSlots) return;
+    if (dflash_cache_slot_ == slot) {
+        dflash_cache_slot_ = -1;
+        dflash_cache_ctx_len_ = 0;
+    }
     for (int32_t pid : slot_pages_[slot]) release_kv_page(pid);
     slot_pages_[slot].clear();
     if (used_kv_pages_.load(std::memory_order_relaxed) == 0 && total_kv_pages_ > 0) {
@@ -6470,7 +6474,12 @@ bool NemoChonkEngine::save_prefix_snapshot_into(
 
     ensure_prefix_slot_allocated(pslot);
     auto& ps = prefix_snap_[pslot];
+    const bool was_empty = ps.tokens.empty();
     release_prefix_slot_pages(pslot);
+    // Invalidate metadata before GPU copies: if a copy fails, an old token pattern
+    // must never match partially rewritten/new pages.
+    ps.tokens.clear();
+    ps.mtp_valid = false;
     ps.page_ids.reserve(need_pages);
     for (int p = 0; p < need_pages; ++p) {
         int32_t pid = slot_pages_[seq_slot][p];
@@ -6552,7 +6561,6 @@ bool NemoChonkEngine::save_prefix_snapshot_into(
             static_cast<size_t>(3) * cfg_.dim * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
     }
     // Wave 5E: Drop blocking cudaStreamSynchronize(stream_) — all work on stream_ is strictly ordered!
-    const bool was_empty = ps.tokens.empty();
     ps.tokens = tokens;
     ps.mtp_valid = mtp_valid && (d_last_hidden != nullptr) && (!mtp_w_.has_3tap || d_last_taps != nullptr);
     ps.last_used_tick = ++prefix_lru_tick_;

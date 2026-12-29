@@ -319,6 +319,7 @@ private:
     };
 
     void scheduler_loop();
+    void fail_prompt_logprobs_queue(const std::string& reason);
     void wake_loop();
     // failed=true marks a backend/server-side failure (counted apart from completed/cancelled).
     void finish_slot(ActiveSlot& slot, const char* reason, bool cancelled, bool failed = false);

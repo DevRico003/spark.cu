@@ -2098,6 +2098,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                ss.observe_content_hint(tok_, emitted, n_emit);
                 eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, m_ver);
                 ss.mtp_pos += ss.n_sync;
                 for (int j = 0; j < n_emit; ++j) {
@@ -2151,6 +2152,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                ss.observe_content_hint(tok_, emitted, n_emit);
                 eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, k_drafted + 1);
                 eng_.peagle3_sync_slot(sd.slot_id, n_emit, ss.peagle3_ctx_len,
                                        eng_.peagle3_is_ar() ? verify_toks : nullptr, true);
@@ -2372,6 +2374,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                ss.observe_content_hint(tok_, emitted, n_emit);
                 if (use_tree_now) {
                     bool path_is_identity = true;
                     uint64_t packed_path = 0ULL;
@@ -2602,6 +2605,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                ss.observe_content_hint(tok_, emitted, n_emit);
 
                 int win_node = alt_won ? ((n_emit >= 2) ? alt_idx : 0) : (n_emit - 1);
                 const uint32_t tree_path = (alt_won && n_emit >= 2) ? (static_cast<uint32_t>(alt_idx) << 4) : 0u;
@@ -2663,6 +2667,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                ss.observe_content_hint(tok_, emitted, n_emit);
                 const int win_node = (n_emit >= 1 && commit_idx[n_emit - 1] >= 0) ? commit_idx[n_emit - 1] : 0;
                 // Truncate accepted_path to n_emit nibbles if clamped by max_rem/EOS
                 const uint32_t trunc_mask = (n_emit >= 3) ? 0xFFFu : ((n_emit == 2) ? 0xFFu : 0xFu);
@@ -2728,6 +2733,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                ss.observe_content_hint(tok_, emitted, n_emit);
                 int win_node = alt_won ? ((n_emit >= 2) ? 4 : 0) : (n_emit - 1);
                 const uint32_t tree_path = (alt_won && n_emit >= 2) ? (4u << 4) : 0u;
                 eng_.commit_gdp_tree_slot(sd.slot_id, n_emit, tree_path, win_node, 5);
@@ -3006,6 +3012,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                ss.observe_content_hint(tok_, emitted, n_emit);
                 if (used_tree == 0) {
                     eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, 5);
                 } else {
@@ -3081,6 +3088,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                ss.observe_content_hint(tok_, emitted, n_emit);
                 eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, k_drafted + 1);
                 ss.mtp_pos += ss.n_sync;
                 for (int j = 0; j < n_emit; ++j) {
@@ -3176,6 +3184,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                ss.observe_content_hint(tok_, emitted, n_emit);
                 eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, eff_k + 1);
                 ss.mtp_pos += ss.n_sync;
                 for (int j = 0; j < n_emit; ++j) {
