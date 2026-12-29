@@ -6471,7 +6471,9 @@ __host__ __device__ __forceinline__ void zpack_encode_block32_words(
     uint32_t is_nz    = 0u;
     int n_large = 0, n_esc = 0, nz = 0, n_large_nz = 0;
 
+#ifdef __CUDA_ARCH__
 #pragma unroll
+#endif
     for (int i = 0; i < 32; ++i) {
         const uint32_t nib = zpack_get_nib32(w_in, i);
         nibs[i] = static_cast<uint8_t>(nib);
@@ -6614,7 +6616,9 @@ __host__ __device__ __forceinline__ uint4 decode_e2m1_zpack_block(
         const uint32_t b2_hi    = (nbytes == 8u) ? u1 : u2;
         const uint32_t ext2     = (nbytes == 8u) ? 0u : u3;
         constexpr uint32_t kSmall4Lut = 0x02090100u; // {0x0, 0x1, 0x9, 0x2}
+#ifdef __CUDA_ARCH__
 #pragma unroll
+#endif
         for (int i = 0; i < 32; ++i) {
             const uint32_t b2 = ((i < 16) ? (b2_lo >> (2 * i)) : (b2_hi >> (2 * (i - 16)))) & 3u;
             uint32_t nib;
@@ -6636,7 +6640,9 @@ __host__ __device__ __forceinline__ uint4 decode_e2m1_zpack_block(
         const uint32_t e_hi     = (b2_hi & (b2_hi >> 1)) & 0x55555555u;
         const uint32_t n_esc_lo = zpack_popc32(e_lo);
         constexpr uint32_t kEsc3Lut = 0x00090100u; // {0x0, 0x1, 0x9, _}
+#ifdef __CUDA_ARCH__
 #pragma unroll
+#endif
         for (int i = 0; i < 32; ++i) {
             const uint32_t b2 = ((i < 16) ? (b2_lo >> (2 * i)) : (b2_hi >> (2 * (i - 16)))) & 3u;
             uint32_t nib;
@@ -6655,7 +6661,9 @@ __host__ __device__ __forceinline__ uint4 decode_e2m1_zpack_block(
         const uint32_t nz          = zpack_popc32(is_nz);
         const uint32_t is_large_nz = (nz == 32u) ? u1 : (u1 & ((1u << nz) - 1u));
         constexpr uint32_t kNz4Lut = 0x0A020901u; // {+0.5, -0.5, +1.0, -1.0}
+#ifdef __CUDA_ARCH__
 #pragma unroll
+#endif
         for (int i = 0; i < 32; ++i) {
             if (((is_nz >> i) & 1u) == 0u) continue;
             const uint32_t r  = zpack_popc32(is_nz & ((1u << i) - 1u));
