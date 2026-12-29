@@ -7,13 +7,20 @@
 
 namespace chonk {
 
+inline int default_mtp_adapt_max_batch() {
+    const char* e = std::getenv("SPARK_MTP_ADAPT_MAX_BATCH");
+    if (!e || !*e) return 8;
+    const int v = std::atoi(e);
+    return std::max(1, std::min(32, v));
+}
+
 struct MtpAdaptiveConfig {
     float alpha = 0.25f;        // EMA smoothing factor for per-slot draft acceptance
     float k2_threshold = 0.30f; // accepted-fraction EMA to allow depth >= 2
     float k3_threshold = 0.55f; // accepted-fraction EMA to allow depth >= 3
     int max_k = 3;              // engine-supported batched MTP draft depth cap
-    int max_raise_batch = 4;    // only B<=4 may raise above tuned base_k (B>=5 stays at base)
-    int max_raise_step = 1;     // raise above base_k by at most +1 (e.g. B=4 base 2 -> max 3)
+    int max_raise_batch = default_mtp_adapt_max_batch(); // B<=8 may raise above base_k (SPARK_MTP_ADAPT_MAX_BATCH)
+    int max_raise_step = 1;     // raise above base_k by at most +1 (e.g. B=4 base 2 -> max 3, B=8 base 1 -> max 2)
 };
 
 struct MtpAcceptanceEma {

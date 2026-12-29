@@ -2414,7 +2414,8 @@ inline cudaError_t launch_moe_w2_mlp768_det_v10(
     const int32_t* d_topk_ids = nullptr,  // optional: pass for zero-memset adaptive MoE!
     bool enable_pdl = false,
     cudaStream_t stream = nullptr,
-    const uint32_t* d_h_nz_mask = nullptr) // optional: 1-bit W1->W2 active mask [M * top_k, KG] (used iff tau<=0)
+    const uint32_t* d_h_nz_mask = nullptr, // optional: 1-bit W1->W2 active mask [M * top_k, KG]
+    bool nz_mask_tau_filtered = false)     // true when W1 already filtered d_h_nz_mask & h_mid by tau_eff
 {
     if (M_tokens <= 0 || D_lat != 768 || N_mid <= 0 || s2.KG > 128 || !slot_partials || !out_lat) {
         return cudaErrorInvalidValue;
@@ -2430,7 +2431,8 @@ inline cudaError_t launch_moe_w2_mlp768_det_v10(
 
     const uint32_t pdl_mode = enable_pdl ? 1u : 0u;
     const float tau_eff = (act_scale > 0.0f) ? (relu2_tau / act_scale) : relu2_tau;
-    const bool use_nz_mask = (d_h_nz_mask != nullptr && tau_eff == 0.0f && (N_mid & 31) == 0 && s2.KG == (N_mid >> 5));
+    const bool use_nz_mask = (d_h_nz_mask != nullptr && (tau_eff <= 0.0f || nz_mask_tau_filtered) &&
+                              (N_mid & 31) == 0 && s2.KG == (N_mid >> 5));
 
     v10_build_mlp768_chunks_kernel<<<1u, 128u, 0, stream>>>(d_num_unique, d_u_cnt);
     cudaError_t err = cudaGetLastError();

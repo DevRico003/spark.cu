@@ -453,7 +453,7 @@ __global__ void build_moe_dedup_union_m4_kernel(
 //    Launch: <<<1, 32>>>
 // ============================================================================
 __global__ void build_moe_dedup_union_m16_kernel(
-    const int32_t* __restrict__ topk_ids, // [T * 10] (T <= 64, sorted descending by weight per token)
+    int32_t* __restrict__ topk_ids, // [T * 10] (T <= 64, sorted descending by weight; pruned slots set to -1 if mark_pruned_ids)
     const float*   __restrict__ topk_w,   // [T * 10]
     int32_t* __restrict__ d_num_unique,   // [1]
     int32_t* __restrict__ d_u_exp,        // [512]
@@ -467,7 +467,8 @@ __global__ void build_moe_dedup_union_m16_kernel(
     float mass_thresh = 0.0f,
     int max_cnt_stride = 16,
     float ratio_thresh = 0.0f,
-    bool renorm = true) {
+    bool renorm = true,
+    bool mark_pruned_ids = false) {
 
     __shared__ uint32_t kept_mask[16];  // 512-bit batch-union mask
     __shared__ int16_t  exp_to_u[512];  // O(1) expert -> unique index
@@ -576,6 +577,15 @@ __global__ void build_moe_dedup_union_m16_kernel(
         s_renorm[t] = (!renorm || keep_bits == orig_bits)
             ? 1.0f
             : ((sum_kept > 0.0f) ? (s_sum_orig[t] / sum_kept) : 1.0f);
+        if (mark_pruned_ids && keep_bits != orig_bits) {
+            int32_t* id_mut = topk_ids + t * 10;
+#pragma unroll
+            for (int r = 0; r < 10; ++r) {
+                if (((keep_bits >> r) & 1u) == 0u) {
+                    id_mut[r] = -1;
+                }
+            }
+        }
     }
     __syncwarp();
 
